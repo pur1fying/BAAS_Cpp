@@ -1,25 +1,55 @@
-//
-// Created by Administrator on 2025/5/17.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_BASE_HANDLER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_BASE_HANDLER_H_
 
+#include <map>
 #include <string>
 
-#include "BAAS.h"
+#include "BAASLogger.h"
 #include "core_defines.h"
-#include "module/auto_fight/auto_fight_d.h"
+#include "module/auto_fight/BattleSnapshot.h"
+#include "procedure/ProcedureContext.h"
 
 BAAS_NAMESPACE_BEGIN
 
-class base_handler {
-
+class BattleActionContext {
 public:
+    using NameIndexMap = std::map<std::string, int>;
 
-    base_handler (
-            BAAS* baas,
-            auto_fight_d* data,
+    virtual ~BattleActionContext() = default;
+
+    [[nodiscard]] virtual BAASLogger* logger() const noexcept = 0;
+
+    [[nodiscard]] virtual const NameIndexMap& skill_name_indices() const noexcept = 0;
+
+    [[nodiscard]] virtual const NameIndexMap& object_name_indices() const noexcept = 0;
+
+    [[nodiscard]] virtual BattleSnapshot& snapshot() noexcept = 0;
+
+    [[nodiscard]] virtual const BattleSnapshot& snapshot() const noexcept = 0;
+
+    virtual void ensure_running() = 0;
+
+    virtual void solve_procedure(const std::string& name, bool skip_first_screenshot = true) = 0;
+
+    virtual void solve_procedure(
+            const std::string& name,
+            ProcedureResult& out,
+            bool skip_first_screenshot = true
+    ) = 0;
+
+    virtual void solve_procedure(
+            const std::string& name,
+            const ProcedurePatch& patch,
+            bool skip_first_screenshot = true
+    ) = 0;
+
+    virtual void update_cost_synchronously() = 0;
+};
+
+class base_handler {
+public:
+    base_handler(
+            BattleActionContext& ctx,
             std::string desc
     );
 
@@ -30,17 +60,11 @@ public:
     virtual void display();
 
 protected:
-
-    BAAS* baas;
-
-    BAASLogger* logger;
-
-    auto_fight_d* data;
-
+    BattleActionContext& ctx;
+    BAASLogger* logger = nullptr;
     std::string desc;
-
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_BASE_HANDLER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_BASE_HANDLER_H_

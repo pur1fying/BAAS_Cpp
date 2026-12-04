@@ -1,141 +1,199 @@
-//
-// Created by pc on 2025/4/23.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_AUTO_FIGHT_D_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_AUTO_FIGHT_D_H_
+
 #include <cstdint>
 #include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include <opencv2/opencv.hpp>
+#include <opencv2/core.hpp>
 
 #include "core_defines.h"
+#include "feature/FeatureCache.h"
+#include "feature/FeatureContext.h"
+#include "module/auto_fight/BattleSnapshot.h"
 #include "module/auto_fight/RuntimeState.h"
 #include "yolo/yolo_d.h"
 
 BAAS_NAMESPACE_BEGIN
 
-class BaseDataUpdater;
-
-struct slot_skill{
-    std::optional<int>         index;     // skill index
-    std::optional<int>         cost;      // skill real cost
-    std::optional<bool>        is_active; // skill active state
-
-    void reset() noexcept
-    {
-        index.reset();
-        cost.reset();
-        is_active.reset();
-    }
-};
-
 struct template_info {
     cv::Mat template_image;
     cv::Vec3b mean_rgb;
-    // time cost in each slot
     std::vector<double> estimated_match_template_time_cost;
 };
 
 struct skill_template {
-
-    std::string name;    // skill name
-
+    std::string name;
     std::vector<template_info> skill_active_templates;
-
     std::vector<template_info> skill_inactive_templates;
 };
 
-// Be careful with this struct because it will be modified / read by several threads
-struct auto_fight_d {
+// Static workflow catalog built once during AutoFight::init_workflow().
+struct BattleCatalog {
+    std::string battle_type;
+    int slot_count = 0;
+    std::string server;
+    std::string language;
+    std::string image_resource_prefix;
 
-    std::mutex data_mutex;
-
-    uint64_t round_cnt = 0;
-
-    uint8_t last_updated_data_idx;
-
-    uint64_t last_updated_data_round;
-
-    std::vector<int> last_rel_skill_slot_idx;
-
-    std::vector<std::unique_ptr<BaseDataUpdater>> d_updaters;
-
-    // data updaters
-    uint64_t d_updater_mask = 0;
-    uint64_t default_d_updater_mask;
-
-    // boss health
-    std::optional<long long> boss_current_health;
-    std::optional<long long> boss_max_health;
-    /*
-     * 0b010: update current health
-     * 0b001: update max health
-     * 0b100: update both
-     */
-    std::uint8_t boss_health_update_flag = 0b010;
-
-    // phase 1, 2, 3
-    std::optional<uint8_t>   acceleration_state;
-    // auto on / off
-    std::optional<bool>      auto_state;
-
-    // cost able to release skill
-    std::optional<double>    cost;
-
-    // use vector since there is fight with 6 skills
-    std::vector<slot_skill>  skills;
-    // record last detected skill in each slot, will not be reset before condition judgement
-    std::vector<slot_skill>  skill_last_detect;
-    // search skill template until skill activate is detected
-    std::map<int, bool>      stop_when_skill_is_activate;
-
-    std::vector<std::vector<int>> each_slot_possible_templates;
     std::vector<skill_template> all_possible_skills;
-    uint32_t skill_cost_update_flag = 0b000000; // max skill is 6
     std::map<std::string, int> skill_name_to_index_map;
-    int slot_count;
 
-    // fight auto over time
-    std::optional<int>    fight_left_time_ms;
-
-    // room close time
-    std::optional<int>       room_left_time_second;
-
-    // YOLO Detected position
     std::vector<std::string> all_possible_obj_names;
     std::vector<int> all_possible_obj_idx;
     std::map<std::string, int> obj_name_to_index_map;
-    // last appeared position of each object, will not be reset before condition judgement
-    std::map<int, std::optional<yolo_single_res>> obj_last_appeared_pos;
 
-
-    std::string battle_type;
-
-    yolo_d yolo_pra;
-
-    void reset_all() noexcept
+    void clear()
     {
-        cost.reset();
-        auto_state.reset();
-        room_left_time_second.reset();
-        boss_max_health.reset();
-        fight_left_time_ms.reset();
-        acceleration_state.reset();
-        boss_current_health.reset();
-        for (auto& skill : skills)       skill.reset();
-        for (auto& skill : skill_last_detect) skill.reset();
-        for (auto& [_, pos] : obj_last_appeared_pos) pos.reset();
+        battle_type.clear();
+        slot_count = 0;
+        server.clear();
+        language.clear();
+        image_resource_prefix.clear();
+        all_possible_skills.clear();
+        skill_name_to_index_map.clear();
+        all_possible_obj_names.clear();
+        all_possible_obj_idx.clear();
+        obj_name_to_index_map.clear();
     }
 };
 
+// Immutable per-round snapshot shared via std::shared_ptr<const UpdaterRoundRequest> across workers.
+struct UpdaterRoundRequest : UpdaterScheduleFlags {
+    std::uint64_t round_id = 0;
+    cv::Mat screenshot;
+    FeatureContext feature_context;
+    std::vector<slot_skill> prior_skills;
+
+    [[nodiscard]] FeatureContext make_feature_context() const
+    {
+        FeatureContext ctx = feature_context;
+        ctx.screenshot = screenshot;
+        return ctx;
+    }
+};
+
+struct CostUpdateResult {
+    double cost = 0.0;
+};
+
+struct BossHealthUpdateResult {
+    bool update_current = false;
+    bool update_max = false;
+    std::optional<long long> current_health;
+    std::optional<long long> max_health;
+};
+
+struct SkillNameDetectedEntry {
+    int slot_idx = 0;
+    int skill_idx = 0;
+    bool is_active = false;
+    bool activated_existing = false;
+};
+
+struct SkillNameUpdateResult {
+    std::vector<SkillNameDetectedEntry> entries;
+};
+
+struct SkillCostUpdateResult {
+    std::vector<std::pair<int, std::optional<int>>> slot_costs;
+};
+
+struct AccPhaseUpdateResult {
+    std::optional<std::uint8_t> phase;
+};
+
+struct AutoStateUpdateResult {
+    std::optional<bool> auto_on;
+};
+
+struct ObjectPositionUpdateResult {
+    std::map<int, DetectedObjectPosition> positions;
+    std::vector<DetectedObjectPosition> raw_detections;
+};
+
+struct BattleTimeUpdateResult {
+    std::optional<int> fight_left_time_ms;
+};
+
+using UpdaterResult = std::variant<
+        std::monostate,
+        CostUpdateResult,
+        BossHealthUpdateResult,
+        SkillNameUpdateResult,
+        SkillCostUpdateResult,
+        AccPhaseUpdateResult,
+        AutoStateUpdateResult,
+        ObjectPositionUpdateResult,
+        BattleTimeUpdateResult>;
+
+struct CompletedUpdate {
+    std::uint8_t updater_idx = 0;
+    std::uint64_t round_id = 0;
+    UpdaterResult result;
+};
+
+inline void apply_updater_result(BattleSnapshot& snapshot, const UpdaterResult& result)
+{
+    std::visit([&snapshot](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            return;
+        } else if constexpr (std::is_same_v<T, CostUpdateResult>) {
+            snapshot.cost = value.cost;
+        } else if constexpr (std::is_same_v<T, BossHealthUpdateResult>) {
+            if (value.update_current) {
+                snapshot.boss_current_health = value.current_health;
+            }
+            if (value.update_max) {
+                snapshot.boss_max_health = value.max_health;
+            }
+        } else if constexpr (std::is_same_v<T, SkillNameUpdateResult>) {
+            for (const auto& entry : value.entries) {
+                if (entry.activated_existing) {
+                    snapshot.skills[entry.slot_idx].is_active = true;
+                    continue;
+                }
+                snapshot.skills[entry.slot_idx].index = entry.skill_idx;
+                snapshot.skills[entry.slot_idx].is_active = entry.is_active;
+                for (int j = 0; j < snapshot.slot_count; ++j) {
+                    if (snapshot.skill_last_detect[j].index.has_value() &&
+                        snapshot.skill_last_detect[j].index.value() == entry.skill_idx) {
+                        snapshot.skill_last_detect[j].reset();
+                        break;
+                    }
+                }
+                snapshot.skill_last_detect[entry.slot_idx].index = entry.skill_idx;
+                snapshot.skill_last_detect[entry.slot_idx].is_active = entry.is_active;
+            }
+        } else if constexpr (std::is_same_v<T, SkillCostUpdateResult>) {
+            for (const auto& [slot_idx, cost] : value.slot_costs) {
+                if (cost.has_value()) {
+                    snapshot.skills[slot_idx].cost = cost.value();
+                    snapshot.skill_last_detect[slot_idx].cost = cost.value();
+                } else {
+                    snapshot.skills[slot_idx].cost = std::nullopt;
+                }
+            }
+        } else if constexpr (std::is_same_v<T, AccPhaseUpdateResult>) {
+            snapshot.acceleration_state = value.phase;
+        } else if constexpr (std::is_same_v<T, AutoStateUpdateResult>) {
+            snapshot.auto_state = value.auto_on;
+        } else if constexpr (std::is_same_v<T, ObjectPositionUpdateResult>) {
+            snapshot.last_raw_yolo_detections = value.raw_detections;
+            for (const auto& [cls_idx, pos] : value.positions) {
+                snapshot.obj_last_appeared_pos[cls_idx] = pos;
+            }
+        } else if constexpr (std::is_same_v<T, BattleTimeUpdateResult>) {
+            snapshot.fight_left_time_ms = value.fight_left_time_ms;
+        }
+    }, result);
+}
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_AUTO_FIGHT_D_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_AUTO_FIGHT_D_H_

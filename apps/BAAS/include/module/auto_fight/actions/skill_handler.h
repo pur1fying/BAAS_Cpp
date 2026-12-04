@@ -1,7 +1,3 @@
-//
-// Created by Administrator on 2025/5/17.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_SKILL_HANDLER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_SKILL_HANDLER_H_
 
@@ -9,16 +5,14 @@
 #include <memory>
 #include <vector>
 
-#include "base_handler.h"
-#include "module/auto_fight/workflow/ActionConfig.h"
+#include "module/auto_fight/actions/base_handler.h"
 #include "module/auto_fight/conditions/CostCondition.h"
+#include "module/auto_fight/workflow/ActionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class skill_handler : public base_handler {
-
 public:
-
     static constexpr auto AUTO = SkillReleaseOp::AUTO;
     static constexpr auto NAME = SkillReleaseOp::NAME;
     static constexpr auto LAST_REL_IDX = SkillReleaseOp::LAST_RELEASE_POSITION;
@@ -32,8 +26,7 @@ public:
     static constexpr auto NO_CHECK = SkillCheckOp::NONE;
 
     skill_handler(
-            BAAS* baas,
-            auto_fight_d* data,
+            BattleActionContext& ctx,
             const ActionStepConfig& config
     );
 
@@ -42,14 +35,13 @@ public:
     void display() noexcept override;
 
 private:
-
-    void _get_l_r_slot_idx(int& _slot_idx);
+    void _get_l_r_slot_idx(int& slot_idx);
 
     void _rel_skill(int slot_idx, int x, int y);
 
-    void _get_skill_n_slot_idx(int& _slot_idx);
+    void _get_skill_n_slot_idx(int& slot_idx);
 
-    void _calc_target_p(int& _x, int& _y);
+    void _calc_target_p(int& x, int& y);
 
     void _execute_prepare();
 
@@ -59,29 +51,19 @@ private:
 
     bool _C_decrease_check_loop();
 
-    uint64_t _skill_n_idx;
-
-    int _l_r_idx;
-
+    std::uint64_t _skill_n_idx = 0;
+    int _l_r_idx = 0;
     SkillReleaseOp _r_op;
-
     SkillTargetOp _t_op;
-
     std::vector<int> _obj_idx;
-
-    int _fixed_x, _fixed_y;
-
+    int _fixed_x = 0;
+    int _fixed_y = 0;
     SkillCheckOp _c_op;
-
-    double _c_v;
-
-    long long _c_timeout;
-
+    double _c_v = 0.0;
+    long long _c_timeout = 5000;
     std::unique_ptr<BaseCondition> _cost_cond;
-
 };
-
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_SKILL_HANDLER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_SKILL_HANDLER_H_

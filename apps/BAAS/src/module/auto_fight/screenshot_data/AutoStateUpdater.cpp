@@ -1,18 +1,20 @@
 #include "module/auto_fight/screenshot_data/AutoStateUpdater.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
-#include "BAAS.h"
+#include "BAASExceptions.h"
 
 BAAS_NAMESPACE_BEGIN
 
 AutoStateUpdater::AutoStateUpdater(
-        BAAS* baas,
-        auto_fight_d* data
+        BAASLogger* logger,
+        const FeatureContext& cost_ctx
 )
-    : BaseDataUpdater(baas, data)
+    : BaseDataUpdater(logger),
+      _time_cost(0.0)
 {
     const std::vector<std::string> feature_names = {
         "fight_auto_off",
@@ -20,11 +22,11 @@ AutoStateUpdater::AutoStateUpdater(
         "fight_auto_off2on_r_white",
         "fight_auto_off2on_l_white"
     };
-    _time_cost = 0.0;
-    const FeatureContext cost_ctx = baas->make_feature_context(false);
     for (const auto& feature_name : feature_names) {
         if (!BAASFeature::contains(feature_name)) {
-            logger->BAASError("AutoStateUpdater Required Feature [ " + feature_name + " ] not exist.");
+            if (this->logger) {
+                this->logger->BAASError("AutoStateUpdater Required Feature [ " + feature_name + " ] not exist.");
+            }
             throw ValueError("Required Feature [ " + feature_name + " ] not exist.");
         }
         const BaseFeature& feature = BAASFeature::get_feature(feature_name);
@@ -33,45 +35,44 @@ AutoStateUpdater::AutoStateUpdater(
     }
 }
 
-void AutoStateUpdater::update()
+UpdaterResult AutoStateUpdater::update(const UpdaterRoundRequest& req)
 {
-    const FeatureContext ctx = baas->make_feature_context(false);
+    const FeatureContext ctx = req.make_feature_context();
     FeatureMatchResult match_output;
     for (std::size_t i = 0; i < auto_features.size(); ++i) {
         const BaseFeature& feature = auto_features[i].get();
         if (feature.appear(ctx, match_output)) {
-            logger->BAASInfo(feature.get_name() + "  matched");
-            result = (i != 0);
-            return;
+            if (logger) {
+                logger->BAASInfo(feature.get_name() + "  matched");
+            }
+            return AutoStateUpdateResult{i != 0};
         }
     }
-    result = std::nullopt;
+    return AutoStateUpdateResult{std::nullopt};
 }
 
-double AutoStateUpdater::estimated_time_cost()
+double AutoStateUpdater::estimated_time_cost(const UpdaterScheduleFlags&) const
 {
     return _time_cost;
 }
 
-constexpr std::string AutoStateUpdater::data_name()
+std::string AutoStateUpdater::data_name() const
 {
     return "Auto_State";
 }
 
-void AutoStateUpdater::display_data()
+void AutoStateUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!data->auto_state.has_value()) {
+    if (!logger) {
+        return;
+    }
+    if (!snapshot.auto_state.has_value()) {
         logger->BAASInfo("Auto      : [  UnKnown ]");
-    } else if (data->auto_state.value()) {
+    } else if (snapshot.auto_state.value()) {
         logger->BAASInfo("Auto      : [    On    ]");
     } else {
         logger->BAASInfo("Auto      : [    OFF   ]");
     }
-}
-
-void AutoStateUpdater::write_result_into_data()
-{
-    data->auto_state = result;
 }
 
 BAAS_NAMESPACE_END

@@ -1,0 +1,72 @@
+{
+  "base_commit": "14070d5a79b82fb6fd8ec6a6539fef371e9b6aed",
+  "output_sha256": "34aead64078c7cfd0284eb763371bec0da18a650efdf4e3a9037824ec6d4de0c",
+  "exact_base_blobs": {
+    "apps/BAAS/src/module/auto_fight/auto_fight.cpp": "4f4c2de003c8dfe3c70a5d9233f9868963d6c0b3"
+  },
+  "support_sha256": {
+    "cmake/AutoFightWorkflow.cmake": "853f3c19ef4671eca0937ae8db228a0ff83853225a7c192c34875ff962bd4780",
+    "tests/auto_fight_workflow/workflow_base_oracle/extract_workflow_oracle_sources.cmake": "a6bd8ef6e65bb211a03cd4dd81bf4729f75929b645d145b8359e0a2061ed8d9e",
+    "tests/auto_fight_workflow/workflow_base_oracle/harness/workflow_dispatch_shim.h": "c80e206a761b87615897daa3cbe2fdf488e4457806dc7840b668085f3d87a234",
+    "tests/auto_fight_workflow/workflow_base_oracle/harness/workflow_harness_prelude.h": "7110ec69ea218798ccb27bf7e8b9bd276c7ef58c2d46a19afdd896e71f350cbb",
+    "tests/auto_fight_workflow/workflow_base_oracle/harness/workflow_harness_main.cpp": "6e53c20fed2cde989b3a7bba82142af44649432d93023011b7bca588659ebfde",
+    "tests/auto_fight_workflow/workflow_base_oracle/regenerate_workflow_oracle.ps1": "fb7ca8653a31582c7e43400d1b81ab11e24ef71402172fe0848306837d1dd76f",
+    "tests/auto_fight_workflow/workflow_base_oracle/verify_workflow_oracle.ps1": "2ae48234a77a1db88c1cc79c9df1a70086d912b123e75afe9238087985a3a31f",
+    "tests/auto_fight_workflow/real_corpus_catalog.json": "9fda5252ff992dc8251bd627b221ae5f86265d1f5da908f6927f4510f66baf04",
+    "apps/BAAS/resource/image/CN/zh-cn/image_info/skill_active.json": "70e874c32af59b53d603679755f0dabc3d0d5afcca3f9b2d4f466ab21ecf2c7e"
+  },
+  "section_ids": {
+    "state_cases": [
+      "minimal_terminal",
+      "ordered_all_ports",
+      "missing_states",
+      "states_wrong_kind",
+      "state_wrong_kind",
+      "missing_start_precedes_bad_state",
+      "undefined_start_precedes_bad_state",
+      "action_fail_validated_but_unassigned",
+      "undefined_action_fail",
+      "transition_condition_first_error",
+      "transition_next_after_condition",
+      "default_after_transitions"
+    ],
+    "transition_cases": [
+      "first_satisfied_transition_wins",
+      "all_dissatisfied_then_default"
+    ],
+    "axis_cases": [
+      "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+      "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json",
+      "apps/BAAS/resource/auto_fight_workflow/test.json"
+    ]
+  },
+  "upstream_oracles": {
+    "action_output": {
+      "path": "tests/auto_fight_workflow/base_oracle/base-386f4379-action-oracle.json",
+      "sha256": "59ceaa593c8f59bed590b7d54eb1a62dc415298ac6c309ae01b6e56eecfd6321"
+    },
+    "action_provenance": {
+      "path": "tests/auto_fight_workflow/base_oracle/base-386f4379-action-oracle.provenance.json",
+      "sha256": "f6f5cb3d9c48b24232b8661f8cae00db5f5cce32b3487fc1fb869f0843fa1dc6"
+    },
+    "condition_output": {
+      "path": "tests/auto_fight_workflow/condition_base_oracle/base-167c4e5-condition-oracle.json",
+      "sha256": "5dd842bbed22227b60f970c6503d1db51b5d60e332f86d1e4161dc79f7170dce"
+    },
+    "condition_provenance": {
+      "path": "tests/auto_fight_workflow/condition_base_oracle/base-167c4e5-condition-oracle.provenance.json",
+      "sha256": "023d155ca82d4c124ca169796b446256f94233e0a5fa23daa2b84ce8fb3d6131"
+    }
+  },
+  "resource_catalog": {
+    "identity": "base-bootstrap-catalog-v1",
+    "snapshot_path": "tests/auto_fight_workflow/real_corpus_catalog.json",
+    "snapshot_sha256": "9fda5252ff992dc8251bd627b221ae5f86265d1f5da908f6927f4510f66baf04",
+    "skill_template_path": "apps/BAAS/resource/image/CN/zh-cn/image_info/skill_active.json",
+    "skill_template_sha256": "70e874c32af59b53d603679755f0dabc3d0d5afcca3f9b2d4f466ab21ecf2c7e"
+  },
+  "generation_time_executable_information": {
+    "sha256": "a7c7041d6de688174dc85c45d6fc37068edf57cfc27ac9ee73ca9c0408538551",
+    "reproducible": false
+  }
+}

@@ -88,7 +88,7 @@ void parse_skill_target(
     }
     config.target_objects = std::move(*names);
     if (formation.front) {
-        for (std::size_t i = 0; i < config.target_objects.size(); ++i) {
+        for (std::size_t i = 0; i < config.target_objects.size() && !stop_parsing(result, mode); ++i) {
             const auto& name = config.target_objects[i];
             if (!contains(*formation.front, name)) {
                 error(result, mode, "RESOURCE_NOT_FOUND", child_path(objects_path, std::to_string(i)),
@@ -169,10 +169,12 @@ void parse_skill(
                 "Unknown skill release operation.", *op, {"auto", "name", "l_rel_p"});
         return;
     }
-    if (config.release_op != SkillReleaseOp::AUTO) {
+    if (!stop_parsing(result, mode) && config.release_op != SkillReleaseOp::AUTO) {
         parse_skill_target(input, config, path, formation, result, mode);
     }
-    parse_skill_check(input, config, path, result, mode);
+    if (!stop_parsing(result, mode)) {
+        parse_skill_check(input, config, path, result, mode);
+    }
 }
 
 } // namespace

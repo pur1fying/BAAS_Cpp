@@ -1,0 +1,57 @@
+{
+  "base_commit": "167c4e59b21d65cd480fa205d4f9fd124ca8d36c",
+  "base_source_blobs": {
+    "apps/BAAS/include/module/auto_fight/conditions/AndCombinedCondition.h": "ce589a243f778a475622277e24fffc08610b7f31",
+    "apps/BAAS/include/module/auto_fight/conditions/BaseCondition.h": "5344686328ec18b3d139e4e97b39f62481846738",
+    "apps/BAAS/include/module/auto_fight/conditions/BattleTimeCondition.h": "e51705c07c5585fa27d60e912c4e7ba37406bf18",
+    "apps/BAAS/include/module/auto_fight/conditions/BossHealthCondition.h": "6692db264e1e95a4085bb7d3270d8986db6e210d",
+    "apps/BAAS/include/module/auto_fight/conditions/CostCondition.h": "cfc6360f4be45916925e49d053e903ad47cad687",
+    "apps/BAAS/include/module/auto_fight/conditions/OrCombinedCondition.h": "bfccaad93eabb86ca7950683b7f7df617867695c",
+    "apps/BAAS/include/module/auto_fight/conditions/SkillNameCondition.h": "07d8af017659a28cbb7f845919ef36780f0caed8",
+    "apps/BAAS/include/module/auto_fight/constants.h": "eca838825fd4a6de2478eef1f05060e5c84bc84a",
+    "apps/BAAS/src/module/auto_fight/auto_fight.cpp": "22707dd2115e4f8dbc36ef4e7c9eed1f7d5669b3",
+    "apps/BAAS/src/module/auto_fight/conditions/AndCombinedCondition.cpp": "fcaa904b21ec42fdc6c015ee907b31ade620b2b1",
+    "apps/BAAS/src/module/auto_fight/conditions/BaseCondition.cpp": "cff83bb4ddf33614a069162a0294ff501c95ac69",
+    "apps/BAAS/src/module/auto_fight/conditions/BattleTimeCondition.cpp": "982ea8311b25aac6ba1f5b2f603bb3528c856488",
+    "apps/BAAS/src/module/auto_fight/conditions/BossHealthCondition.cpp": "aed6b48c799fc9a71e3c181541c226c023270db2",
+    "apps/BAAS/src/module/auto_fight/conditions/CostCondition.cpp": "2739ce579fcce109b0adee2daa8cceaf13927afb",
+    "apps/BAAS/src/module/auto_fight/conditions/OrCombinedCondition.cpp": "cdf2e68f14f0df1c9622b5218b5309a1975ccaa8",
+    "apps/BAAS/src/module/auto_fight/conditions/SkillNameCondition.cpp": "72543e0d83de9d1d3991fe3c0a17408cd59b8cdf",
+    "apps/BAAS/src/module/auto_fight/constants.cpp": "092c9e23d31887fdfdb5aaac43290e9f658ed801"
+  },
+  "generator_sources_sha256": {
+    "cmake/AutoFightWorkflow.cmake": "853f3c19ef4671eca0937ae8db228a0ff83853225a7c192c34875ff962bd4780",
+    "tests/auto_fight_workflow/condition_base_oracle/extract_condition_oracle_sources.cmake": "d1ee26faf1741c2a762807db5850b495e2b4c252683786008cdefb55fb327e4b",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/condition_dispatch_shim.h": "c10114313b78584815fbb40c69d6cb3132cb5c8224e866350fdbd4c62068cab2",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/condition_harness_main.cpp": "7cb684bd649721035b4b0b497cc152499511bf4568e1a1e837e14201c9978817",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/condition_harness_prelude.h": "07d1d4296c7e5919c5a1ebc11402221f0709c141d75fcb258ffd57f1cab07d24",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/BAAS.h": "78c16b321e12150472e40822dde3d48227db67e7cda1fbb9ff17b2381adc07da",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/BAASLogger.h": "88f094880820f3ad8e8a6e090776583221c8ad42c2ec8b442e2a69ca38610769",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/config/BAASConfig.h": "aeefe462db113219ed70ddb4c5d5609f45c6d8a962b447feff55eec3ba676f95",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/core_defines.h": "e4d1425e906119f702f6b2717e1f05871bab78530056804b0d248eea5e384518",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/module/auto_fight/auto_fight_d.h": "cb7c29dc25304f4c1df5ae43dd1ce2a95155679d7d3c013b2f198252cfa88ee6",
+    "tests/auto_fight_workflow/condition_base_oracle/harness/include/module/auto_fight/screenshot_data/BattleTimeUpdater.h": "0fa9896cf2d13de400fb3b29b8a1b224e0b5d2a030096765eb0762cd352557e3",
+    "tests/auto_fight_workflow/condition_base_oracle/regenerate_condition_oracle.ps1": "6af5637eb2dd396d6956dce53cd3461b39785779408702a2d122848cc4896519",
+    "tests/auto_fight_workflow/condition_base_oracle/verify_condition_oracle.ps1": "47bf6a2d8ceea13e29cf5da60c2b29312f6e708bcf27df4e6657802efaa318dd"
+  },
+  "output_sha256": "5dd842bbed22227b60f970c6503d1db51b5d60e332f86d1e4161dc79f7170dce",
+  "reproducible_gates": [
+    "base_commit",
+    "base_source_blobs",
+    "generator_sources_sha256",
+    "compiler_runtime_identity",
+    "output_sha256"
+  ],
+  "generation_time_executable_information": {
+    "policy": "informational_only_msvc_link_output_is_not_bit_reproducible",
+    "sha256": "e3bd77472f73020c40e00cf8c6907cc0a0bb8fbc1a618f63acc009e07a438e39"
+  },
+  "compiler": 194334810,
+  "nlohmann": {
+    "major": 3,
+    "minor": 11,
+    "patch": 3
+  },
+  "platform": "windows-msvc-x64",
+  "generation_command": "cmake --build --preset workflow-core-windows-msvc-debug --target BAAS_auto_fight_workflow_condition_base_oracle_generator; pwsh -File tests/auto_fight_workflow/condition_base_oracle/regenerate_condition_oracle.ps1"
+}

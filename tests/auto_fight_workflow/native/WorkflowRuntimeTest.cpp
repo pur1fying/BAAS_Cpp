@@ -24,10 +24,20 @@ public:
     explicit FixedCondition(std::optional<bool> value) : _value(value)
     {
     }
-    std::optional<bool> try_match() override
+
+    std::optional<bool> try_match(const baas::BattleSnapshot&) override
     {
         return _value;
     }
+
+    void reset_state() override
+    {
+    }
+
+    void set_d_update_flag(baas::UpdaterScheduleFlags&) const override
+    {
+    }
+
 private:
     std::optional<bool> _value;
 };
@@ -61,7 +71,7 @@ int main()
     std::vector<std::unique_ptr<BaseCondition>> conditions;
     conditions.push_back(std::make_unique<FixedCondition>(true));
     conditions.push_back(std::make_unique<FixedCondition>(false));
-    conditions[0]->and_conditions = {1};
+    conditions[0]->set_and_cond({1});
     std::vector<std::optional<bool>> matched(2), self_matched(2);
     std::vector<bool> checked(2);
     require(evaluate_baas_condition_recursive(conditions, 0, matched, self_matched, checked) == false);

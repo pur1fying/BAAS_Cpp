@@ -3,37 +3,32 @@
 
 #include <cstdint>
 #include <functional>
-#include <optional>
 #include <string>
 #include <vector>
 
-#include "BaseDataUpdater.h"
 #include "feature/BAASFeature.h"
+#include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class AccelerationPhaseUpdater : public BaseDataUpdater {
 public:
-    explicit AccelerationPhaseUpdater(
-            BAAS* baas,
-            auto_fight_d* data
+    AccelerationPhaseUpdater(
+            BAASLogger* logger,
+            const FeatureContext& cost_ctx
     );
 
-    void update() override;
+    UpdaterResult update(const UpdaterRoundRequest& req) override;
 
-    double estimated_time_cost() override;
+    double estimated_time_cost(const UpdaterScheduleFlags& flags) const override;
 
-    constexpr std::string data_name() override;
+    std::string data_name() const override;
 
-    void display_data() override;
-
-    void write_result_into_data() override;
+    void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
     double _time_cost = 0.0;
     std::vector<std::reference_wrapper<const BaseFeature>> acc_features;
-    cv::Mat origin_screenshot;
-    std::optional<std::uint8_t> result;
 };
 
 BAAS_NAMESPACE_END

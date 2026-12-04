@@ -1,0 +1,434 @@
+{
+  "axis_cases": [
+    {
+      "accepted": true,
+      "named_actions": 16,
+      "path": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+      "steps": 33
+    },
+    {
+      "accepted": true,
+      "named_actions": 2,
+      "path": "apps/BAAS/resource/auto_fight_workflow/test.json",
+      "steps": 3
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_REQUIRED",
+        "field": "actions",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Workflow json must contain [ actions ]."
+        ]
+      },
+      "path": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json"
+    }
+  ],
+  "base_commit": "386f4379dfd191c34b14af67c4c5e177dd7a96d2",
+  "behavior_cases": [
+    {
+      "accepted": true,
+      "handler": {
+        "desc": "acc",
+        "op": "3",
+        "type": "acc"
+      },
+      "id": "acc_snapshot",
+      "input": {
+        "desc": "acc",
+        "op": "3",
+        "t": "acc"
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "desc": "auto",
+        "op": "opposite",
+        "type": "auto"
+      },
+      "id": "auto_snapshot",
+      "input": {
+        "desc": "auto",
+        "op": "opposite",
+        "t": "auto"
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "desc": "restart",
+        "type": "restart"
+      },
+      "id": "restart_snapshot",
+      "input": {
+        "desc": "restart",
+        "t": "restart"
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "desc": "",
+        "timeout": 3.0,
+        "type": "skip_animation"
+      },
+      "id": "skip_wrong_kind_fallback",
+      "input": {
+        "desc": 9,
+        "t": "skip_animation",
+        "timeout": "slow"
+      }
+    },
+    {
+      "accepted": false,
+      "catalog": {
+        "objects": [
+          "Mika"
+        ],
+        "skills": [
+          "Mika"
+        ]
+      },
+      "first_failure": {
+        "code": "RESOURCE_NOT_FOUND",
+        "field": "skill_n",
+        "legacy_exception": "std::exception",
+        "legacy_logs": [
+          "[ Action Skill ] [ skill_n ] : \"Unknown\" not found in all possible skills.",
+          "Error action name : [ case ]",
+          "Invalid [ Action Skill ] [ skill_n ]."
+        ]
+      },
+      "id": "combined_invalid_skill_resource_first",
+      "input": {
+        "check": 9,
+        "op": "name",
+        "skill_n": "Unknown",
+        "t": "skill",
+        "target": 7
+      }
+    },
+    {
+      "accepted": false,
+      "catalog": {
+        "objects": [
+          "Mika"
+        ],
+        "skills": [
+          "Mika"
+        ]
+      },
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "target",
+        "legacy_exception": "std::exception",
+        "legacy_logs": [
+          "[ Action skill ] [ /target ] must be an object.",
+          "Error action name : [ case ]",
+          "[ Action skill ] [ /target ] TypeError"
+        ]
+      },
+      "id": "combined_invalid_target_before_check",
+      "input": {
+        "check": 9,
+        "op": "name",
+        "skill_n": "Mika",
+        "t": "skill",
+        "target": 7
+      }
+    },
+    {
+      "accepted": true,
+      "catalog": {
+        "objects": [
+          "Mika"
+        ],
+        "skills": [
+          "Mika"
+        ]
+      },
+      "handler": {
+        "check_op": "none",
+        "desc": "",
+        "fixed_x": 1,
+        "fixed_y": 0,
+        "release_op": "name",
+        "skill_index": 7,
+        "target_op": "fixed",
+        "type": "skill"
+      },
+      "id": "fixed_large_integer_handler_fields",
+      "input": {
+        "op": "name",
+        "skill_n": "Mika",
+        "t": "skill",
+        "target": {
+          "op": "fixed",
+          "x": 4294967297,
+          "y": 9223372036854775808
+        }
+      },
+      "resource_indices": {
+        "objects": {
+          "Mika": 11
+        },
+        "skills": {
+          "Mika": 7
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "catalog": {
+        "objects": [
+          "Mika",
+          "Eimi"
+        ],
+        "skills": [
+          "Mika"
+        ]
+      },
+      "handler": {
+        "check_op": "none",
+        "desc": "",
+        "object_indices": [
+          11,
+          13,
+          11
+        ],
+        "release_op": "name",
+        "skill_index": 7,
+        "target_op": "yolo_c_p",
+        "type": "skill"
+      },
+      "id": "duplicate_yolo_resource_order",
+      "input": {
+        "op": "name",
+        "skill_n": "Mika",
+        "t": "skill",
+        "target": {
+          "obj": [
+            "Mika",
+            "Eimi",
+            "Mika"
+          ],
+          "op": "yolo_c_p"
+        }
+      },
+      "resource_indices": {
+        "objects": {
+          "Eimi": 13,
+          "Mika": 11
+        },
+        "skills": {
+          "Mika": 7
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "check_op": "none",
+        "desc": "",
+        "fixed_x": 1,
+        "fixed_y": 2,
+        "last_release_index": 2,
+        "release_op": "l_rel_p",
+        "target_op": "fixed",
+        "type": "skill"
+      },
+      "id": "last_release_uint32_wrap",
+      "input": {
+        "l_rel_idx": 4294967298,
+        "op": "l_rel_p",
+        "t": "skill",
+        "target": {
+          "op": "fixed",
+          "x": 1,
+          "y": 2
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "check_op": "C_decrease",
+        "check_timeout": 5000,
+        "check_value": 9.223372036854776e+18,
+        "desc": "",
+        "release_op": "auto",
+        "type": "skill"
+      },
+      "id": "check_wrong_timeout_and_uint64_value",
+      "input": {
+        "check": {
+          "op": "C_decrease",
+          "timeout": "later",
+          "value": 9223372036854775808
+        },
+        "op": "auto",
+        "t": "skill"
+      }
+    },
+    {
+      "accepted": true,
+      "handler": {
+        "check_op": "C_decrease",
+        "check_timeout": 0,
+        "check_value": 1.0,
+        "desc": "",
+        "execute_result": true,
+        "release_check_passed": false,
+        "release_op": "auto",
+        "type": "skill"
+      },
+      "id": "release_check_false_is_discarded",
+      "input": {
+        "check": {
+          "op": "C_decrease",
+          "timeout": 0,
+          "value": 1
+        },
+        "op": "auto",
+        "t": "skill"
+      }
+    }
+  ],
+  "compiler": 194334810,
+  "initialization_order": [
+    "action_structural_precheck",
+    "condition_precheck",
+    "state_precheck",
+    "condition_typed_init",
+    "action_typed_init",
+    "state_typed_init"
+  ],
+  "nlohmann": {
+    "major": 3,
+    "minor": 11,
+    "patch": 3
+  },
+  "numeric_conversions": [
+    {
+      "double": -1.0,
+      "id": "negative",
+      "int32": -1,
+      "int64": -1,
+      "wire": -1
+    },
+    {
+      "double": 1.75,
+      "id": "fraction",
+      "int32": 1,
+      "int64": 1,
+      "wire": 1.75
+    },
+    {
+      "double": 2147483648.0,
+      "id": "int_max_plus_1",
+      "int32": -2147483648,
+      "int64": 2147483648,
+      "wire": 2147483648
+    },
+    {
+      "double": 4294967296.0,
+      "id": "uint32_max_plus_1",
+      "int32": 0,
+      "int64": 4294967296,
+      "wire": 4294967296
+    },
+    {
+      "double": 4294967297.0,
+      "id": "uint32_max_plus_2",
+      "int32": 1,
+      "int64": 4294967297,
+      "wire": 4294967297
+    },
+    {
+      "double": 4294967298.0,
+      "id": "uint32_max_plus_3",
+      "int32": 2,
+      "int64": 4294967298,
+      "wire": 4294967298
+    },
+    {
+      "double": 9.223372036854776e+18,
+      "id": "int64_max",
+      "int32": -1,
+      "int64": 9223372036854775807,
+      "wire": 9223372036854775807
+    },
+    {
+      "double": 9.223372036854776e+18,
+      "id": "int64_max_plus_1",
+      "int32": 0,
+      "int64": -9223372036854775808,
+      "wire": 9223372036854775808
+    }
+  ],
+  "platform": "windows-msvc-x64",
+  "sequence_cases": [
+    {
+      "accepted": true,
+      "id": "named_and_step_order",
+      "input": {
+        "empty": [],
+        "ordered": [
+          {
+            "op": "1",
+            "t": "acc"
+          },
+          {
+            "op": "off",
+            "t": "auto"
+          },
+          {
+            "t": "restart"
+          },
+          {
+            "op": "3",
+            "t": "acc"
+          }
+        ]
+      },
+      "named_order": [
+        "empty",
+        "ordered"
+      ],
+      "step_types": [
+        [],
+        [
+          "acc",
+          "auto",
+          "restart",
+          "acc"
+        ]
+      ]
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "later_bad_shape",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "Workflow [ single action ] config must be an array.",
+          "Error action key : [ later_bad_shape ]"
+        ]
+      },
+      "id": "all_array_shape_before_step_parse",
+      "input": {
+        "earlier_bad_step": [
+          {
+            "t": "missing"
+          }
+        ],
+        "later_bad_shape": {
+          "t": "restart"
+        }
+      }
+    }
+  ]
+}

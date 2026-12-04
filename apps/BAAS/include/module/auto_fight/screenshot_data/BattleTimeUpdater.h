@@ -1,58 +1,43 @@
-//
-// Created by Administrator on 2026/2/17.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BATTLETIMEUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BATTLETIMEUPDATER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "BaseDataUpdater.h"
+#include "BAASTypes.h"
+#include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 #include "module/auto_fight/workflow/WorkflowModel.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BattleTimeUpdater : public BaseDataUpdater {
-
 public:
+    BattleTimeUpdater(
+            BAASLogger* logger,
+            const RecognitionConfig& config
+    );
 
-    explicit BattleTimeUpdater(BAAS* baas, auto_fight_d* data,
-            const RecognitionConfig& config);
+    UpdaterResult update(const UpdaterRoundRequest& req) override;
 
-    void update() override;
+    double estimated_time_cost(const UpdaterScheduleFlags& flags) const override;
 
-    double estimated_time_cost() override;
+    std::string data_name() const override;
 
-    constexpr std::string data_name() override;
-
-    void display_data() override;
-
-    virtual void write_result_into_data();
+    void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
-
-    std::optional<int> ocr_result_to_int(int start, int end);
+    static std::optional<int> ocr_result_to_int(const std::string& text, std::size_t start, std::size_t end);
 
     static const std::vector<std::string> supported_time_formats;
 
-    uint8_t time_format;
-
-    TextLine ocr_result;
-
+    std::uint8_t time_format = 0;
     BAASRectangle ocr_region;
-
     std::string ocr_model_name;
-
-    long long last_recognize_timestamp;
-
-    cv::Mat origin_screenshot, cropped_image;
-
-    std::optional<int>    result;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BATTLETIMEUPDATER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BATTLETIMEUPDATER_H_

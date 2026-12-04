@@ -30,7 +30,7 @@ void parse_ocr_region(
         error(result, mode, "FIELD_RANGE", location, "OCR region requires four coordinates.", *value, 4);
         return;
     }
-    for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < 4 && !stop_parsing(result, mode); ++i) {
         const auto& coordinate = (*value)[i];
         // Original BAASRectangle uses json.get<int>(), which also accepts bool.
         if (coordinate.is_boolean()) {
@@ -52,6 +52,9 @@ void parse_ocr_config(
         WorkflowParseErrorMode mode
 )
 {
+    if (stop_parsing(result, mode)) {
+        return;
+    }
     const auto object = input.find(section_name);
     if (object == input.end() || !object->is_object()) {
         // Legacy JSON-pointer lookup falls back when an optional section has no fields.
@@ -63,9 +66,15 @@ void parse_ocr_config(
         parse_ocr_region(*object, "max_ocr_region", config.max_region, path, result, mode);
     }
     parse_ocr_region(*object, "ocr_region", config.region, path, result, mode);
+    if (stop_parsing(result, mode)) {
+        return;
+    }
     const auto* model = find_json_string_field(*object, "ocr_model_name", false, path, result, mode);
     if (model) {
         config.model = model->get<std::string>();
+    }
+    if (stop_parsing(result, mode)) {
+        return;
     }
     if (!contains(workflow_resources().ocr_models, config.model)) {
         error(result, mode, "RESOURCE_NOT_FOUND", child_path(path, "ocr_model_name"),
@@ -89,11 +98,14 @@ void parse_formation(
     if (names) {
         formation.all_appeared_skills = strings(*names, "/formation/all_appeared_skills", result, mode);
     }
+    if (stop_parsing(result, mode)) {
+        return;
+    }
     if (formation.all_appeared_skills) {
         std::set<std::string> unique;
         const auto& resources = workflow_resources();
         const auto profile = resources.skills.find(options.EmulatorServer + "." + options.EmulatorLanguage);
-        for (std::size_t i = 0; i < formation.all_appeared_skills->size(); ++i) {
+        for (std::size_t i = 0; i < formation.all_appeared_skills->size() && !stop_parsing(result, mode); ++i) {
             const auto& name = (*formation.all_appeared_skills)[i];
             const auto path = child_path("/formation/all_appeared_skills", std::to_string(i));
             if (!unique.insert(name).second) {
@@ -105,6 +117,9 @@ void parse_formation(
             }
         }
     }
+    if (stop_parsing(result, mode)) {
+        return;
+    }
     const auto slot = object->find("slot_count");
     formation.slot_count = slot == object->end() ? 3 : json_number_to_int32_or_default(*slot, 3);
     const auto cost_regions = workflow_resources().skill_cost_regions.size();
@@ -112,6 +127,9 @@ void parse_formation(
         error(result, mode, "FIELD_VALUE", "/formation/slot_count",
                 "Slot count must match the packaged skill-cost OCR regions.",
                 *formation.slot_count, cost_regions, "workflow.resource");
+    }
+    if (stop_parsing(result, mode)) {
+        return;
     }
     const auto* front = find_json_array_field(
             *object, "front", true, "/formation", result, mode);
@@ -144,6 +162,9 @@ void parse_workflow_basic_info(
     if (*result.battle_type != "normal" && *result.battle_type != "infinite_assault") {
         error(result, mode, "FIELD_ENUM", "/battle_type", "Unknown battle type.",
                 *result.battle_type, {"normal", "infinite_assault"});
+        if (stop_parsing(result, mode)) {
+            return;
+        }
     }
     parse_formation(input, result, options);
     if (stop_parsing(result, mode)) {
@@ -152,6 +173,9 @@ void parse_workflow_basic_info(
 
     result.boss_health = resources.boss_health;
     parse_ocr_config(input, "BossHealth", *result.boss_health, result, mode);
+    if (stop_parsing(result, mode)) {
+        return;
+    }
 
     YoloConfig yolo;
     auto setting = input.find("yolo_setting");
@@ -174,18 +198,24 @@ void parse_workflow_basic_info(
         }
     }
     result.yolo = yolo;
+    if (stop_parsing(result, mode)) {
+        return;
+    }
     const auto selected = resources.models.find(yolo.model);
     if (selected == resources.models.end()) {
         error(result, mode, "RESOURCE_NOT_FOUND", "/yolo_setting/model",
                 "YOLO model is not in embedded resources.", yolo.model);
     } else if (result.formation.front) {
-        for (std::size_t i = 0; i < result.formation.front->size(); ++i) {
+        for (std::size_t i = 0; i < result.formation.front->size() && !stop_parsing(result, mode); ++i) {
             const auto& name = (*result.formation.front)[i];
             if (!contains(selected->second.classes, name)) {
                 error(result, mode, "RESOURCE_NOT_FOUND", child_path("/formation/front", std::to_string(i)),
                         "Object is not a class in the selected YOLO result.", name, selected->second.classes);
             }
         }
+    }
+    if (stop_parsing(result, mode)) {
+        return;
     }
 
     RecognitionConfig time;

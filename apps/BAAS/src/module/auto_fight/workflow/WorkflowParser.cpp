@@ -47,6 +47,9 @@ WorkflowModel parse_workflow(
             input, "actions", true, "", result, mode);
     if (actions) {
         for (const auto& [name, value] : actions->items()) {
+            if (stop_parsing(result, mode)) {
+                return result;
+            }
             result.actions.emplace(name, std::nullopt);
             if (!value.is_array()) {
                 error(result, mode, "FIELD_KIND", child_path("/actions", name),
@@ -54,10 +57,16 @@ WorkflowModel parse_workflow(
             }
         }
     }
+    if (stop_parsing(result, mode)) {
+        return result;
+    }
     const auto* conditions = find_json_object_field(
             input, "conditions", true, "", result, mode);
     if (conditions) {
         for (const auto& [name, value] : conditions->items()) {
+            if (stop_parsing(result, mode)) {
+                return result;
+            }
             result.conditions.emplace(name, std::nullopt);
             if (!value.is_object()) {
                 error(result, mode, "FIELD_KIND", child_path("/conditions", name),
@@ -65,10 +74,16 @@ WorkflowModel parse_workflow(
             }
         }
     }
+    if (stop_parsing(result, mode)) {
+        return result;
+    }
     const auto* states = find_json_object_field(
             input, "states", true, "", result, mode);
     if (states) {
         for (const auto& [name, value] : states->items()) {
+            if (stop_parsing(result, mode)) {
+                return result;
+            }
             result.states.emplace(name, std::nullopt);
             if (!value.is_object()) {
                 error(result, mode, "FIELD_KIND", child_path("/states", name),
@@ -90,6 +105,9 @@ WorkflowModel parse_workflow(
             }
         }
     }
+    if (stop_parsing(result, mode)) {
+        return result;
+    }
     if (actions) {
         for (const auto& [name, value] : actions->items()) {
             if (stop_parsing(result, mode)) {
@@ -107,6 +125,9 @@ WorkflowModel parse_workflow(
             }
         }
     }
+    if (stop_parsing(result, mode)) {
+        return result;
+    }
     const auto* start = find_json_string_field(
             input, "start_state", true, "", result, mode);
     if (start) {
@@ -115,6 +136,9 @@ WorkflowModel parse_workflow(
             error(result, mode, "REFERENCE_NOT_FOUND", "/start_state",
                     "Start state is not defined.", *start, nullptr, "workflow.reference");
         }
+    }
+    if (stop_parsing(result, mode)) {
+        return result;
     }
     if (states) {
         for (const auto& [name, value] : states->items()) {

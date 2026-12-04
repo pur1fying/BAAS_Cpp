@@ -77,7 +77,7 @@ void parse_numeric(
                 "Range must contain exactly two numbers.", *values, 2);
         return;
     }
-    for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t i = 0; i < 2 && !stop_parsing(result, mode); ++i) {
         const auto& value = (*values)[i];
         if (!value.is_number()) {
             error(result, mode, "FIELD_KIND", child_path(child_path(path, "range"), std::to_string(i)),

@@ -23,7 +23,7 @@ void validate_graph(WorkflowModel& result, WorkflowParseErrorMode mode)
         for (const auto& [key, references] : {
                 std::pair{std::string{"and"}, &condition->and_conditions},
                 std::pair{std::string{"or"}, &condition->or_conditions}}) {
-            for (std::size_t i = 0; i < references->size(); ++i) {
+            for (std::size_t i = 0; i < references->size() && !stop_parsing(result, mode); ++i) {
                 const auto& reference = (*references)[i];
                 const auto path = child_path(child_path(child_path("/conditions", name), key),
                         std::to_string(i));
@@ -37,6 +37,9 @@ void validate_graph(WorkflowModel& result, WorkflowParseErrorMode mode)
                 }
             }
         }
+    }
+    if (stop_parsing(result, mode)) {
+        return;
     }
 
     // Iterative DFS: cycles in condition dependencies are invalid; state cycles are allowed.

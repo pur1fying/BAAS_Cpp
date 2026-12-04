@@ -7,6 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
+option(BUILD_TESTING "Build Workflow Core CTest suites" ON)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
 
 # A header-only include directory also supports dependency-isolated builds.
 if(BAAS_WORKFLOW_JSON_INCLUDE_DIR)

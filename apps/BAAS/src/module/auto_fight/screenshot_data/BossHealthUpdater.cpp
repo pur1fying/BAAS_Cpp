@@ -1,71 +1,81 @@
-//
-// Created by pc on 2025/4/26.
-//
-
 #include "module/auto_fight/screenshot_data/BossHealthUpdater.h"
 
+#include <optional>
 #include <string>
 
-#include "config/BAASStaticConfig.h"
 #include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 BossHealthUpdater::BossHealthUpdater(
-        BAAS* baas,
-        auto_fight_d* data,
+        BAASLogger* logger,
         const RecognitionConfig& config
-) : BaseDataUpdater(baas, data)
+)
+    : BaseDataUpdater(logger),
+      ocr_model_name(config.model),
+      ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
+      current_ocr_region(config.current_region[0], config.current_region[1],
+              config.current_region[2], config.current_region[3]),
+      max_ocr_region(config.max_region[0], config.max_region[1],
+              config.max_region[2], config.max_region[3])
 {
-    ocr_model_name = config.model;
-    ocr_region = BAASRectangle(config.region[0], config.region[1], config.region[2], config.region[3]);
-    current_ocr_region = BAASRectangle(config.current_region[0], config.current_region[1],
-            config.current_region[2], config.current_region[3]);
-    max_ocr_region = BAASRectangle(config.max_region[0], config.max_region[1],
-            config.max_region[2], config.max_region[3]);
     BAASOCR::shared().init({ocr_model_name});
 }
 
-void BossHealthUpdater::update()
+UpdaterResult BossHealthUpdater::update(const UpdaterRoundRequest& req)
 {
-    baas->get_latest_screenshot(origin_screenshot);
-
-    if (this->data->boss_health_update_flag & 0b100) {
-        _update_all();
-        return;
+    BossHealthUpdateResult out;
+    if (req.boss_health_flags & 0b100) {
+        _update_all(req.screenshot, out);
+        return out;
     }
 
-    // current
-    if (this->data->boss_health_update_flag & 0b10) _update_current_health();
+    if (req.boss_health_flags & 0b010) {
+        out.update_current = true;
+        out.current_health = _update_current_health(req.screenshot);
+    }
 
-    // max
-    if (this->data->boss_health_update_flag & 0b01) _update_max_health();
+    if (req.boss_health_flags & 0b001) {
+        out.update_max = true;
+        out.max_health = _update_max_health(req.screenshot);
+    }
 
+    return out;
 }
 
-double BossHealthUpdater::estimated_time_cost()
+double BossHealthUpdater::estimated_time_cost(const UpdaterScheduleFlags&) const
 {
     return 1e8;
 }
 
-void BossHealthUpdater::display_data()
+void BossHealthUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if(!data->boss_current_health.has_value()) logger->BAASInfo("Boss_C_Health : No Value.");
-    else logger->BAASInfo("Boss_C_Health : [ " + std::to_string(data->boss_current_health.value()) + " ]");
+    if (!logger) {
+        return;
+    }
+    if (!snapshot.boss_current_health.has_value()) {
+        logger->BAASInfo("Boss_C_Health : No Value.");
+    } else {
+        logger->BAASInfo("Boss_C_Health : [ " + std::to_string(snapshot.boss_current_health.value()) + " ]");
+    }
 
-    if(!data->boss_max_health.has_value()) logger->BAASInfo("Boss_M_Health : No Value.");
-    else logger->BAASInfo("Boss_M_Health : [ " + std::to_string(data->boss_max_health.value()) + " ]");
+    if (!snapshot.boss_max_health.has_value()) {
+        logger->BAASInfo("Boss_M_Health : No Value.");
+    } else {
+        logger->BAASInfo("Boss_M_Health : [ " + std::to_string(snapshot.boss_max_health.value()) + " ]");
+    }
 }
 
-constexpr std::string BossHealthUpdater::data_name()
+std::string BossHealthUpdater::data_name() const
 {
     return "BossHealth";
 }
 
-void BossHealthUpdater::_update_current_health()
+std::optional<long long> BossHealthUpdater::_update_current_health(const cv::Mat& screenshot) const
 {
-    cropped_image = BAASImageUtil::crop(origin_screenshot, current_ocr_region);
+    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, current_ocr_region);
+    TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
@@ -74,12 +84,13 @@ void BossHealthUpdater::_update_current_health()
             logger,
             "0123456789"
     );
-    result_current_health = std::stoll(ocr_result.text);
+    return std::stoll(ocr_result.text);
 }
 
-void BossHealthUpdater::_update_max_health()
+std::optional<long long> BossHealthUpdater::_update_max_health(const cv::Mat& screenshot) const
 {
-    cropped_image = BAASImageUtil::crop(origin_screenshot, max_ocr_region);
+    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, max_ocr_region);
+    TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
@@ -88,12 +99,15 @@ void BossHealthUpdater::_update_max_health()
             nullptr,
             "0123456789"
     );
-    result_max_health = std::stoll(ocr_result.text);
+    return std::stoll(ocr_result.text);
 }
 
-void BossHealthUpdater::_update_all()
+void BossHealthUpdater::_update_all(const cv::Mat& screenshot, BossHealthUpdateResult& out) const
 {
-    cropped_image = BAASImageUtil::crop(origin_screenshot, ocr_region);
+    out.update_current = true;
+    out.update_max = true;
+    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, ocr_region);
+    TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
@@ -102,23 +116,15 @@ void BossHealthUpdater::_update_all()
             nullptr,
             "0123456789/"
     );
-    std::string text = ocr_result.text;
-    auto p = text.find('/');
+    const std::string& text = ocr_result.text;
+    const auto p = text.find('/');
     if (p == std::string::npos) {
-        result_current_health = std::nullopt;
-        result_max_health = std::nullopt;
+        out.current_health = std::nullopt;
+        out.max_health = std::nullopt;
     } else {
-        result_current_health = std::stoll(text.substr(0, p));
-        result_max_health = std::stoll(text.substr(p + 1));
+        out.current_health = std::stoll(text.substr(0, p));
+        out.max_health = std::stoll(text.substr(p + 1));
     }
 }
 
-void BossHealthUpdater::write_result_into_data()
-{
-    data->boss_current_health = result_current_health;
-    data->boss_max_health = result_max_health;
-}
-
 BAAS_NAMESPACE_END
-
-

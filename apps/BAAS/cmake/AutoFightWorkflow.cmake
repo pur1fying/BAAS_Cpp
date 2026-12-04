@@ -61,3 +61,76 @@ add_library(BAAS_auto_fight_workflow_native STATIC
         "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowFileParser.cpp")
 add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
 target_link_libraries(BAAS_auto_fight_workflow_native PUBLIC BAAS::AutoFightWorkflowCore)
+
+option(BAAS_BUILD_WORKFLOW_FUZZER "Build libFuzzer harness for Workflow Core" OFF)
+if(BAAS_BUILD_WORKFLOW_FUZZER)
+    add_executable(BAAS_workflow_fuzzer
+            "${BAAS_PROJECT_PATH}/fuzz/auto_fight_workflow/WorkflowFuzzer.cpp")
+    target_link_libraries(BAAS_workflow_fuzzer PRIVATE BAAS::AutoFightWorkflowCore)
+    target_compile_options(BAAS_workflow_fuzzer PRIVATE -fsanitize=fuzzer)
+    target_link_options(BAAS_workflow_fuzzer PRIVATE -fsanitize=fuzzer)
+endif()
+
+if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
+    function(_baas_configure_workflow_test_binary target_name)
+        set_target_properties(${target_name} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/bin"
+                RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/tests/bin"
+                RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/tests/bin"
+                RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/tests/bin"
+                RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}/tests/bin"
+        )
+        if(COMMAND baas_copy_conan_runtime_dlls)
+            baas_copy_conan_runtime_dlls(${target_name})
+        endif()
+    endfunction()
+
+    add_executable(BAAS_workflow_parser_test
+            "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/WorkflowParserTest.cpp")
+    target_link_libraries(BAAS_workflow_parser_test PRIVATE BAAS::AutoFightWorkflowNative)
+    target_include_directories(BAAS_workflow_parser_test PRIVATE
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow")
+    target_compile_definitions(BAAS_workflow_parser_test PRIVATE
+            BAAS_WORKFLOW_SOURCE_ROOT="${BAAS_PROJECT_PATH}")
+    _baas_configure_workflow_test_binary(BAAS_workflow_parser_test)
+    add_test(NAME BAASWorkflowParserTest COMMAND BAAS_workflow_parser_test)
+
+    add_executable(BAAS_workflow_runtime_test
+            "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/WorkflowRuntimeTest.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/RuntimeState.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/AndCombinedCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/BaseCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/BattleTimeCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/BossHealthCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/ConditionFactory.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/CostCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/OrCombinedCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/SkillNameCondition.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/conditions/condition_runtime_evaluator.cpp")
+    target_link_libraries(BAAS_workflow_runtime_test PRIVATE BAAS::AutoFightWorkflowCore)
+    _baas_configure_workflow_test_binary(BAAS_workflow_runtime_test)
+    add_test(NAME BAASWorkflowRuntimeTest COMMAND BAAS_workflow_runtime_test)
+
+    set(_baas_workflow_core_sources_copy "${BAAS_WORKFLOW_CORE_SOURCES}")
+    list(JOIN _baas_workflow_core_sources_copy "|" _baas_workflow_core_sources_joined)
+    add_test(
+            NAME BAASWorkflowDependencyBoundaryTest
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/dependency_boundary_test.py"
+                    "${BAAS_PROJECT_PATH}"
+                    "${CMAKE_BINARY_DIR}"
+                    "${CMAKE_CXX_COMPILER}"
+                    "${CMAKE_GENERATOR}"
+                    "$<JOIN:$<TARGET_PROPERTY:BAAS_auto_fight_workflow_core,INCLUDE_DIRECTORIES>,|>"
+                    "$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Release>"
+                    "${CMAKE_MAKE_PROGRAM}"
+                    "${_baas_workflow_core_sources_joined}"
+    )
+
+    add_test(
+            NAME BAASWorkflowResourceGeneratorTest
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/resource_generator_test.py"
+                    "${BAAS_PROJECT_PATH}"
+    )
+endif()

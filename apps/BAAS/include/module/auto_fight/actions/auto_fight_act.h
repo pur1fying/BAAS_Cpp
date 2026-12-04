@@ -1,6 +1,3 @@
-//
-// Created by Administrator on 2025/5/17.
-//
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_AUTO_FIGHT_ACT_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_AUTO_FIGHT_ACT_H_
 
@@ -11,22 +8,17 @@
 #include <string>
 #include <vector>
 
-#include "module/auto_fight/workflow/ActionConfig.h"
-#include "module/auto_fight/auto_fight_d.h"
+#include "module/auto_fight/RuntimeState.h"
 #include "module/auto_fight/actions/base_handler.h"
+#include "module/auto_fight/workflow/ActionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class auto_fight_act {
-
 public:
+    explicit auto_fight_act(BattleActionContext& ctx);
 
-    auto_fight_act(
-            BAAS* baas,
-            auto_fight_d* data
-    );
-
-    bool _execute(uint64_t act_id);
+    bool _execute(std::uint64_t act_id);
 
     inline auto act_find(const std::string& act_name)
     {
@@ -38,12 +30,12 @@ public:
         return act_name_idx_map.end();
     }
 
-    inline uint64_t size()
+    inline std::uint64_t size() const noexcept
     {
         return act_name_idx_map.size();
-     }
+    }
 
-    const WorkflowNameIndex& name_indices() const
+    const WorkflowNameIndex& name_indices() const noexcept
     {
         return act_name_idx_map;
     }
@@ -51,21 +43,12 @@ public:
     void _init_all_act(const std::map<std::string, std::optional<ActionConfig>>& actions);
 
 private:
-    BAAS* baas;
-
-    BAASLogger* logger;
-
-    auto_fight_d* data;
-
-
-    std::map<std::string, uint64_t> act_name_idx_map;
-
-    // each act is a list of handle
+    BattleActionContext& ctx;
+    BAASLogger* logger = nullptr;
+    std::map<std::string, std::uint64_t> act_name_idx_map;
     std::vector<std::vector<std::unique_ptr<base_handler>>> all_act;
-
 };
-
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_AUTO_FIGHT_ACT_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_AUTO_FIGHT_ACT_H_

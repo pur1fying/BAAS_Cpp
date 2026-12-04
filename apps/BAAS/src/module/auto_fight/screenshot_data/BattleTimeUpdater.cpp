@@ -1,19 +1,13 @@
-//
-// Created by Administrator on 2026/2/17.
-//
-//
-// Created by pc on 2025/4/26.
-//
-
 #include "module/auto_fight/screenshot_data/BattleTimeUpdater.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "config/BAASStaticConfig.h"
 #include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
+#include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -22,23 +16,22 @@ const std::vector<std::string> BattleTimeUpdater::supported_time_formats = {
     "mm:ss"
 };
 
-
 BattleTimeUpdater::BattleTimeUpdater(
-        BAAS* baas,
-        auto_fight_d* data,
+        BAASLogger* logger,
         const RecognitionConfig& config
-) : BaseDataUpdater(baas, data)
+)
+    : BaseDataUpdater(logger),
+      time_format(config.time_format),
+      ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
+      ocr_model_name(config.model)
 {
-    ocr_model_name = config.model;
-    ocr_region = BAASRectangle(config.region[0], config.region[1], config.region[2], config.region[3]);
-    time_format = config.time_format;
     BAASOCR::shared().init({ocr_model_name});
 }
 
-void BattleTimeUpdater::update()
+UpdaterResult BattleTimeUpdater::update(const UpdaterRoundRequest& req)
 {
-    baas->get_latest_screenshot(origin_screenshot);
-    cropped_image = BAASImageUtil::crop(origin_screenshot, ocr_region);
+    cv::Mat cropped_image = BAASImageUtil::crop(req.screenshot, ocr_region);
+    TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
@@ -49,80 +42,75 @@ void BattleTimeUpdater::update()
     );
 
     switch (time_format) {
-        // 01:44.900
         case 0: {
-            auto p_1 = ocr_result.text.find(':');
-            auto p_2 = ocr_result.text.find('.', p_1);
+            const auto p_1 = ocr_result.text.find(':');
+            const auto p_2 = ocr_result.text.find('.', p_1);
             if (p_1 == std::string::npos || p_2 == std::string::npos) {
-                result = std::nullopt;
-                return;
+                return BattleTimeUpdateResult{std::nullopt};
             }
-            auto minute = ocr_result_to_int(0, p_1);
-            auto second = ocr_result_to_int(p_1 + 1, p_2);
-            auto millisecond = ocr_result_to_int(p_2 + 1, ocr_result.text.size());
+            const auto minute = ocr_result_to_int(ocr_result.text, 0, p_1);
+            const auto second = ocr_result_to_int(ocr_result.text, p_1 + 1, p_2);
+            const auto millisecond = ocr_result_to_int(ocr_result.text, p_2 + 1, ocr_result.text.size());
             if (!minute.has_value() || !second.has_value() || !millisecond.has_value()) {
-                result = std::nullopt;
-                return;
+                return BattleTimeUpdateResult{std::nullopt};
             }
-
-            result = minute.value() * 60 * 1000 + second.value() * 1000 + millisecond.value();
-            break;
+            return BattleTimeUpdateResult{*minute * 60 * 1000 + *second * 1000 + *millisecond};
         }
-
-        // 02:15
         case 1: {
-            auto p = ocr_result.text.find(':');
+            const auto p = ocr_result.text.find(':');
             if (p == std::string::npos) {
-                result = std::nullopt;
-                return;
+                return BattleTimeUpdateResult{std::nullopt};
             }
-
-            auto minute = ocr_result_to_int(0, p);
-            auto second = ocr_result_to_int(p + 1, ocr_result.text.size());
+            const auto minute = ocr_result_to_int(ocr_result.text, 0, p);
+            const auto second = ocr_result_to_int(ocr_result.text, p + 1, ocr_result.text.size());
             if (!minute.has_value() || !second.has_value()) {
-                result = std::nullopt;
-                return;
+                return BattleTimeUpdateResult{std::nullopt};
             }
-
-            result = minute.value() * 60 * 1000 + second.value() * 1000;
-            break;
+            return BattleTimeUpdateResult{*minute * 60 * 1000 + *second * 1000};
         }
     }
 
+    return BattleTimeUpdateResult{std::nullopt};
 }
 
-std::optional<int> BattleTimeUpdater::ocr_result_to_int(int start, int end)
+std::optional<int> BattleTimeUpdater::ocr_result_to_int(
+        const std::string& text,
+        std::size_t start,
+        std::size_t end
+)
 {
     int value = 0;
-    for (int i = start; i < end; ++i)  {
-        if (ocr_result.text[i] >= '0' && ocr_result.text[i] <= '9')
-            value = value * 10 + (ocr_result.text[i] - '0');
-        else return std::nullopt;
+    for (std::size_t i = start; i < end; ++i) {
+        if (text[i] >= '0' && text[i] <= '9') {
+            value = value * 10 + (text[i] - '0');
+        } else {
+            return std::nullopt;
+        }
     }
     return value;
 }
 
-double BattleTimeUpdater::estimated_time_cost()
+double BattleTimeUpdater::estimated_time_cost(const UpdaterScheduleFlags&) const
 {
     return 5e7;
 }
 
-void BattleTimeUpdater::display_data()
+void BattleTimeUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if(!data->fight_left_time_ms.has_value()) logger->BAASInfo("BattleTime : No Value.");
-    else logger->BAASInfo("BattleTime : [ " + BAASStringUtil::format_battle_time_ms(data->fight_left_time_ms.value()) + " ]");
+    if (!logger) {
+        return;
+    }
+    if (!snapshot.fight_left_time_ms.has_value()) {
+        logger->BAASInfo("BattleTime : No Value.");
+    } else {
+        logger->BAASInfo("BattleTime : [ " +
+                BAASStringUtil::format_battle_time_ms(snapshot.fight_left_time_ms.value()) + " ]");
+    }
 }
 
-constexpr std::string BattleTimeUpdater::data_name()
+std::string BattleTimeUpdater::data_name() const
 {
     return "BattleTime";
 }
 
-void BattleTimeUpdater::write_result_into_data()
-{
-    data->fight_left_time_ms = result;
-}
-
 BAAS_NAMESPACE_END
-
-

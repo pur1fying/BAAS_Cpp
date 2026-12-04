@@ -2,37 +2,32 @@
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
 
 #include <functional>
-#include <optional>
 #include <string>
 #include <vector>
 
-#include "BaseDataUpdater.h"
 #include "feature/BAASFeature.h"
+#include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class AutoStateUpdater : public BaseDataUpdater {
 public:
-    explicit AutoStateUpdater(
-            BAAS* baas,
-            auto_fight_d* data
+    AutoStateUpdater(
+            BAASLogger* logger,
+            const FeatureContext& cost_ctx
     );
 
-    void update() override;
+    UpdaterResult update(const UpdaterRoundRequest& req) override;
 
-    double estimated_time_cost() override;
+    double estimated_time_cost(const UpdaterScheduleFlags& flags) const override;
 
-    constexpr std::string data_name() override;
+    std::string data_name() const override;
 
-    void display_data() override;
-
-    void write_result_into_data() override;
+    void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
     double _time_cost = 0.0;
     std::vector<std::reference_wrapper<const BaseFeature>> auto_features;
-    cv::Mat origin_screenshot;
-    std::optional<bool> result;
 };
 
 BAAS_NAMESPACE_END

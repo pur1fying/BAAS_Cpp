@@ -34,6 +34,9 @@ std::optional<StateConfig> parse_state(
         WorkflowModel& result, WorkflowParseErrorMode mode
 )
 {
+    if (stop_parsing(result, mode)) {
+        return std::nullopt;
+    }
     if (!input.is_object()) {
         error(result, mode, "FIELD_KIND", path, "State must be an object.", input, "object");
         return std::nullopt;
