@@ -81,35 +81,77 @@ if(BUILD_BAAS_DEV_TOOLS)
     list(APPEND BAAS_APP_MODULE_SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/BAASDevelopUtils.cpp")
 endif()
 
-add_executable(
-        BAAS_APP
-        main.cpp
+add_library(
+        BAAS_auto_fight_runtime
+        STATIC
         ${BAAS_APP_MODULE_SOURCES}
 )
 
-if(BUILD_BAAS_DEV_TOOLS)
-    target_compile_definitions(
-            BAAS_APP
-            PRIVATE
-            BAAS_ENABLE_DEV_TOOLS
-    )
-endif()
-
-target_link_libraries(
-        BAAS_APP
-        PRIVATE
-        BAAS::Runtime
-        BAAS::YoloEngine
-        BAAS::Ipc
-        BAAS::AutoFightWorkflowNative
-)
-
 target_include_directories(
-        BAAS_APP
-        PRIVATE
+        BAAS_auto_fight_runtime
+        PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}/include
         ${BAAS_PROJECT_PATH}/include
         ${CMAKE_BINARY_DIR}
 )
 
+target_link_libraries(
+        BAAS_auto_fight_runtime
+        PUBLIC
+        BAAS::Runtime
+        BAAS::YoloEngine
+        BAAS::AutoFightWorkflowNative
+)
+
+if(BUILD_BAAS_DEV_TOOLS)
+    target_compile_definitions(
+            BAAS_auto_fight_runtime
+            PUBLIC
+            BAAS_ENABLE_DEV_TOOLS
+    )
+endif()
+
+add_executable(
+        BAAS_APP
+        main.cpp
+)
+
+target_link_libraries(
+        BAAS_APP
+        PRIVATE
+        BAAS_auto_fight_runtime
+        BAAS::Ipc
+)
+
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
+
+if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
+    set(_baas_autofight_test_dir "${CMAKE_BINARY_DIR}/tests/bin")
+    add_executable(
+            AutoFightExecutionTest
+            "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/AutoFightExecutionTest.cpp"
+    )
+    set_target_properties(
+            AutoFightExecutionTest
+            PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${_baas_autofight_test_dir}"
+    )
+    baas_link_runtime_target(
+            AutoFightExecutionTest
+            SCOPE PRIVATE
+            DESTINATION "${_baas_autofight_test_dir}"
+            LIBRARIES
+            BAAS_auto_fight_runtime
+            PACKAGES
+            baas-opencv
+            baas-onnxruntime
+            baas-ffmpeg
+            baas-lz4
+            baas-spdlog
+            baas-simdutf
+    )
+    add_test(
+            NAME BAAS_auto_fight_execution_test
+            COMMAND AutoFightExecutionTest
+    )
+endif()

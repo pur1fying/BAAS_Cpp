@@ -71,9 +71,7 @@ bool skill_handler::execute()
 
     const bool release_check_passed = _execute_release_check();
     _execute_postprocess();
-    // Preserve historical behavior: a failed post-release check is logged only.
-    (void)release_check_passed;
-    return true;
+    return release_check_passed;
 }
 
 void skill_handler::display() noexcept

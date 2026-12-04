@@ -21,8 +21,9 @@ state_info::state_info(
     if (config.default_transition) {
         default_trans = states.at(*config.default_transition);
     }
-    // Preserve the old executable: failure edges are validated but not installed.
-    act_fail_trans = std::nullopt;
+    if (config.action_fail_transition) {
+        act_fail_trans = states.at(*config.action_fail_transition);
+    }
 }
 
 BAAS_NAMESPACE_END

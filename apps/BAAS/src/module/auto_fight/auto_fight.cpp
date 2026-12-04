@@ -761,6 +761,8 @@ void AutoFight::_start_state_transition_loop()
                     logger->BAASInfo("Execute State [ Action Fail Transition ]");
                 }
                 _state_trans_next_state_idx = all_states[_curr_state_idx].act_fail_trans.value();
+                _execute_state_transition();
+                continue;
             }
         }
 

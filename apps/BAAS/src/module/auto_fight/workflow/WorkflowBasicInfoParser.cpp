@@ -221,27 +221,23 @@ void parse_workflow_basic_info(
     RecognitionConfig time;
     time.model = resources.time_ocr_model;
     time.time_format = resources.default_time_format;
-    // Historical defect: presence is checked under BattleTime, but the value
-    // is read from BossHealth/current_ocr_region. Fix separately from this refactor.
+    std::int32_t raw_time_format = static_cast<std::int32_t>(time.time_format);
     const auto section = input.find("BattleTime");
-    if (section != input.end() && section->is_object() && section->contains("time_format")) {
-        time.time_format = 0;
-        const auto health = input.find("BossHealth");
-        if (health != input.end() && health->is_object()) {
-            const auto value = health->find("current_ocr_region");
-            if (value != health->end()) {
-                if (value->is_boolean()) {
-                    time.time_format = value->get<bool>() ? 1 : 0;
-                } else {
-                    time.time_format = static_cast<std::uint8_t>(json_number_to_int32_or_default(*value, 0));
-                }
+    if (section != input.end() && section->is_object()) {
+        const auto value = section->find("time_format");
+        if (value != section->end()) {
+            if (value->is_boolean()) {
+                raw_time_format = value->get<bool>() ? 1 : 0;
+            } else {
+                raw_time_format = json_number_to_int32_or_default(*value, 0);
             }
         }
     }
-    if (time.time_format >= resources.time_regions.size()) {
+    if (raw_time_format < 0 || static_cast<std::size_t>(raw_time_format) >= resources.time_regions.size()) {
         error(result, mode, "FIELD_RANGE", "/BattleTime/time_format", "Unsupported time format.",
-                time.time_format, {0, 1});
+                raw_time_format, {0, 1});
     } else {
+        time.time_format = static_cast<std::uint8_t>(raw_time_format);
         time.region = resources.time_regions[time.time_format];
     }
     parse_ocr_config(input, "BattleTime", time, result, mode);

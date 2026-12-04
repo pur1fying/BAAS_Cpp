@@ -38,8 +38,8 @@ private:
     int _range_max = 0;
     std::string _time_str;
     std::optional<int> _last_recorded_time;
-    int _time_increment;
-    bool is_first_frame;
+    int _time_increment = 0;
+    bool is_first_frame = true;
 };
 
 BAAS_NAMESPACE_END

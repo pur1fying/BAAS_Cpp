@@ -260,10 +260,32 @@ void new_contract()
     input["yolo_setting"] = {{"nms_type", "no"}, {"update_interval", -10}};
     input["BossHealth"]["ocr_region"] = {-10, true, 4.5, -6};
     auto root = parse_workflow(input.dump(), options());
-    require(!root.has_errors() && root.battle_time->time_format == 0, "legacy time-format defect retained");
+    require(!root.has_errors() && root.battle_time->time_format == 1, "BattleTime time_format parsed from BattleTime");
+    require(root.battle_time->region == workflow_resources().time_regions.at(1), "time_format 1 selects mm:ss region");
     require(root.boss_health->region == OcrRegion{-10, 1, 4, -6}, "legacy rectangle conversion");
     require(root.yolo->update_interval == -10 && root.yolo->nms_type == NmsType::NONE,
             "no invented updater range");
+
+    auto default_time = minimal();
+    default_time["BossHealth"]["current_ocr_region"] = {1, 1, 2, 2};
+    const auto default_time_parsed = parse_workflow(default_time.dump(), options());
+    require(!default_time_parsed.has_errors() && default_time_parsed.battle_time->time_format == 0 &&
+            default_time_parsed.battle_time->region == workflow_resources().time_regions.at(0),
+            "default time_format 0 isolated from BossHealth");
+
+    auto custom_time = minimal();
+    custom_time["BattleTime"] = {{"time_format", 1}, {"ocr_region", {11, 22, 33, 44}}};
+    const auto custom_time_parsed = parse_workflow(custom_time.dump(), options());
+    require(!custom_time_parsed.has_errors() && custom_time_parsed.battle_time->time_format == 1 &&
+            custom_time_parsed.battle_time->region == OcrRegion{11, 22, 33, 44},
+            "explicit BattleTime ocr_region overrides format preset region");
+
+    auto bad_time_format = minimal();
+    bad_time_format["BattleTime"]["time_format"] = 2;
+    const auto bad_time_parsed = parse_workflow(bad_time_format.dump(), options());
+    require(bad_time_parsed.has_errors() && bad_time_parsed.Errors[0].code == "FIELD_RANGE" &&
+            bad_time_parsed.Errors[0].path == "/BattleTime/time_format",
+            "out-of-range BattleTime time_format rejected");
     auto wrong_slots = minimal();
     wrong_slots["formation"]["slot_count"] = workflow_resources().skill_cost_regions.size() + 1;
     const auto slot_result = parse_workflow(wrong_slots.dump(), options());
