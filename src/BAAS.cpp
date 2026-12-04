@@ -415,13 +415,13 @@ void BAAS::_init_procedures()
 
 int BAAS::_load_procedure_from_json(const filesystem::path &j_path)
 {
-    BAASConfig _feature(j_path, (BAASLogger *) BAASGlobalLogger);
+    BAASConfig _feature(j_path, BAASGlobalLogger);
     json j = _feature.get_config();
     assert(j.is_object());
     BAASConfig temp;
     int loaded = 0;
     for (auto &i: j.items()) {
-        temp = BAASConfig(i.value(), (BAASLogger*) BAASGlobalLogger);
+        temp = BAASConfig(i.value(), BAASGlobalLogger);
         auto it = procedures.find(i.key());
         if (it != procedures.end()) {
             BAASGlobalLogger->BAASError("Procedure [ " + i.key() + " ] already exists");

@@ -5,6 +5,8 @@
 #ifndef BAAS_FEATURE_BASEFEATURE_H_
 #define BAAS_FEATURE_BASEFEATURE_H_
 
+#include <opencv2/opencv.hpp>
+
 #include "config/BAASConfig.h"
 
 // used to create different feature and combine them

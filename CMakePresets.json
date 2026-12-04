@@ -92,17 +92,6 @@
       }
     },
     {
-      "name": "conan-windows-msvc-release-isa",
-      "displayName": "Conan Windows MSVC Release ISA",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/conan-windows-msvc-release-isa",
-      "cacheVariables": {
-        "BUILD_APP_ISA": "ON",
-        "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-isa/generators/conan_toolchain.cmake"
-      }
-    },
-    {
       "name": "conan-windows-msvc-release-nms",
       "displayName": "Conan Windows MSVC Release NMS Benchmark",
       "generator": "Ninja",
@@ -117,28 +106,23 @@
   "buildPresets": [
     {
       "name": "conan-windows-msvc-release-baas",
-      "configurePreset": "conan-windows-msvc-release-baas",
-      "targets": ["BAAS_APP"]
+      "configurePreset": "conan-windows-msvc-release-baas"
     },
     {
       "name": "conan-windows-msvc-release-baas-cuda",
-      "configurePreset": "conan-windows-msvc-release-baas-cuda",
-      "targets": ["BAAS_APP"]
+      "configurePreset": "conan-windows-msvc-release-baas-cuda"
     },
     {
       "name": "conan-windows-msvc-release-ocr",
-      "configurePreset": "conan-windows-msvc-release-ocr",
-      "targets": ["BAAS_ocr_server"]
+      "configurePreset": "conan-windows-msvc-release-ocr"
     },
     {
       "name": "conan-linux-gcc-release-ocr",
-      "configurePreset": "conan-linux-gcc-release-ocr",
-      "targets": ["BAAS_ocr_server"]
+      "configurePreset": "conan-linux-gcc-release-ocr"
     },
     {
       "name": "conan-macos-appleclang-release-ocr",
-      "configurePreset": "conan-macos-appleclang-release-ocr",
-      "targets": ["BAAS_ocr_server"]
+      "configurePreset": "conan-macos-appleclang-release-ocr"
     },
     {
       "name": "conan-android-clang-release-ocr-arm64-v8a",
@@ -151,14 +135,46 @@
       "targets": ["BAAS_ocr_server"]
     },
     {
-      "name": "conan-windows-msvc-release-isa",
-      "configurePreset": "conan-windows-msvc-release-isa",
-      "targets": ["ISA"]
-    },
-    {
       "name": "conan-windows-msvc-release-nms",
       "configurePreset": "conan-windows-msvc-release-nms",
       "targets": ["baas_nms_benchmark"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "conan-windows-msvc-release-baas",
+      "configurePreset": "conan-windows-msvc-release-baas",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-windows-msvc-release-baas-cuda",
+      "configurePreset": "conan-windows-msvc-release-baas-cuda",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-windows-msvc-release-ocr",
+      "configurePreset": "conan-windows-msvc-release-ocr",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-linux-gcc-release-ocr",
+      "configurePreset": "conan-linux-gcc-release-ocr",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-macos-appleclang-release-ocr",
+      "configurePreset": "conan-macos-appleclang-release-ocr",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

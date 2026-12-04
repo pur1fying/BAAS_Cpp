@@ -1,130 +1,129 @@
-//
-// Created by pc on 2024/9/28.
-//
+#ifndef BAAS_CPP_BAASEXTERNALIPC_H_
+#define BAAS_CPP_BAASEXTERNALIPC_H_
 
-#ifndef BAAS_BAASEXTERNALIPC_H_
-#define BAAS_BAASEXTERNALIPC_H_
-
+#include <cstddef>
 #include <map>
-#include <string>
 #include <memory>
+#include <mutex>
+#include <string>
 
-#include "core_defines.h"
+#include "BAASExceptions.h"
 #include "BAASExport.h"
+#include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN
 
-size_t query_shm_size(void *p_buf_ptr);
+#ifdef _WIN32
+std::size_t query_shm_size(void* p_buf_ptr);
+#elif UNIX_LIKE_PLATFORM
+std::size_t query_shm_size(int shm_fd);
+#endif
 
-struct shm_core{    // metadata of shm
-
+struct shm_core {
 public:
     shm_core() = default;
 
-    explicit shm_core(const std::string& name, size_t size, const unsigned char *data = nullptr);
+    shm_core(
+            const std::string& name,
+            std::size_t size,
+            const unsigned char* data = nullptr
+    );
 
     int put_data(
-            const unsigned char *data,
-            size_t sz,
-            size_t offset = 0
+            const unsigned char* data,
+            std::size_t sz,
+            std::size_t offset = 0
     ) const noexcept;
 
     void safe_release() noexcept;
 
-    inline unsigned char *get_data() const noexcept{
+    [[nodiscard]] inline unsigned char* get_data() const noexcept
+    {
 #ifdef _WIN32
-        return (unsigned char *)pBuf;
+        return static_cast<unsigned char*>(pBuf);
 #elif UNIX_LIKE_PLATFORM
-        return (unsigned char *)shm_address;
-#endif // _WIN32
+        return static_cast<unsigned char*>(shm_address);
+#else
+        return nullptr;
+#endif
     }
+
 #ifdef _WIN32
-    void *hMapFile;
-
-    void *pBuf;
+    void* hMapFile = nullptr;
+    void* pBuf = nullptr;
 #elif UNIX_LIKE_PLATFORM
-    int shm_fd = 0;
-
-    void * shm_address = nullptr;
-#endif // _WIN32
+    int shm_fd = -1;
+    void* shm_address = nullptr;
+    bool created_by_self = false;
+#endif
     std::string shm_name;
-
-    size_t size = 0;
+    std::size_t size = 0;
 };
-
-/*
- * for BAAS to exchange image data between different processes
- * 1. Every shm is used by one BAAS instance
- * 2. every instance will write into shm in only one thread
- * 3. Max Image Size is fixed, so shm size is fixed
- */
 
 class Shared_Memory {
 public:
-    static void * get_shared_memory(
+    static void* get_shared_memory(
             const std::string& name,
-            size_t size = 0,
-            const unsigned char *data = nullptr
+            std::size_t size = 0,
+            const unsigned char* data = nullptr
     );
 
     static int set_shared_memory_data(
             const std::string& name,
-            size_t size,
-            const unsigned char *data,
-            size_t offset = 0
+            std::size_t size,
+            const unsigned char* data,
+            std::size_t offset = 0
     ) noexcept;
 
     static int release_shared_memory(const std::string& name) noexcept;
 
-    static size_t get_shared_memory_size(const std::string& name) noexcept;
+    static std::size_t get_shared_memory_size(const std::string& name) noexcept;
 
     static int get_shared_memory_data(
             const std::string& name,
             unsigned char* put_data_ptr,
-            size_t size = 0,
-            size_t offset = 0
+            std::size_t size = 0,
+            std::size_t offset = 0
     ) noexcept;
 
-    static unsigned char *get_data_ptr(const std::string &name) noexcept;
+    static unsigned char* get_data_ptr(const std::string& name) noexcept;
 
     static void release_all() noexcept;
 
+    ~Shared_Memory() noexcept;
+
+    Shared_Memory(const Shared_Memory&) = delete;
+    Shared_Memory& operator=(const Shared_Memory&) = delete;
+
 private:
     explicit Shared_Memory(
-            const std::string &name,
-            size_t size = 0,
-            const unsigned char *data = nullptr
+            const std::string& name,
+            std::size_t size = 0,
+            const unsigned char* data = nullptr
     );
 
-    inline int put_data(
-            const unsigned char *data,
-            size_t size,
-            size_t offset = 0
+    int put_data(
+            const unsigned char* data,
+            std::size_t size,
+            std::size_t offset = 0
     ) const noexcept;
 
-    inline void release() noexcept;
+    void release() noexcept;
 
-    inline unsigned char *get_data() const noexcept;
+    [[nodiscard]] unsigned char* get_data() const noexcept;
 
     shm_core shm;
 
     static std::map<std::string, std::unique_ptr<Shared_Memory>> shm_map;
-public:
-    ~Shared_Memory();
-
+    static std::mutex shm_map_mutex;
 };
 
-class Shared_Memory_Error : public std::exception {
+class Shared_Memory_Error : public BAASException {
 public:
-    explicit Shared_Memory_Error(const char *message) : message(message) {}
-
-    const char *what() const noexcept override
+    explicit Shared_Memory_Error(const std::string& message)
+        : BAASException(message)
     {
-        return message;
     }
-
-private:
-    const char *message;
 };
 
 BAAS_NAMESPACE_END
@@ -132,32 +131,33 @@ BAAS_NAMESPACE_END
 #ifdef __cplusplus
 extern "C" {
 #endif
-BAAS_API void * get_shared_memory(
-        const char *name,
-        size_t size = 0,
-        const unsigned char *data = nullptr
+
+BAAS_API void* get_shared_memory(
+        const char* name,
+        std::size_t size,
+        const unsigned char* data
 );
 
 BAAS_API int set_shared_memory_data(
-        const char *name,
-        size_t size,
-        const unsigned char *data
+        const char* name,
+        std::size_t size,
+        const unsigned char* data
 );
 
-BAAS_API int release_shared_memory(const char *name);
+BAAS_API int release_shared_memory(const char* name);
 
-BAAS_API bool shared_memory_exists(const char *name);
+BAAS_API bool shared_memory_exists(const char* name);
 
-BAAS_API size_t get_shared_memory_size(const char *name);
+BAAS_API std::size_t get_shared_memory_size(const char* name);
 
 BAAS_API int get_shared_memory_data(
-        const char *name,
-        unsigned char *data,
-        size_t size = 0
+        const char* name,
+        unsigned char* data,
+        std::size_t size
 );
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif //BAAS_BAASEXTERNALIPC_H_
+#endif // BAAS_CPP_BAASEXTERNALIPC_H_

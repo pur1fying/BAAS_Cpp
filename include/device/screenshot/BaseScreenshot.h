@@ -5,6 +5,8 @@
 #ifndef BAAS_DEVICE_SCREENSHOT_BASESCREENSHOT_H_
 #define BAAS_DEVICE_SCREENSHOT_BASESCREENSHOT_H_
 
+#include <opencv2/opencv.hpp>
+
 #include "device/BAASConnection.h"
 
 BAAS_NAMESPACE_BEGIN

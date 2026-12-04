@@ -1,15 +1,10 @@
-//
-// Created by pc on 2024/11/5.
-//
-
-#include <fstream>
-
-#include "BAASGlobals.h"
-#include "config/BAASConfig.h"
 #include "config/BAASGlobalSetting.h"
 
-using namespace std;
-using json = nlohmann::json;
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "BAASGlobals.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -25,65 +20,80 @@ BAASGlobalSetting* BAASGlobalSetting::getGlobalSetting()
     return globalSetting;
 }
 
-BAASGlobalSetting::BAASGlobalSetting() : BAASConfig(
-        BAAS_CONFIG_DIR / "global_setting.json",
-        (BAASLogger*) BAASGlobalLogger
-)
+BAASGlobalSetting::BAASGlobalSetting()
+    : BAASConfig(
+              BAAS_CONFIG_DIR / "global_setting.json",
+              BAASGlobalLogger
+      )
 {
-    create_modify_history_file();
     update_global_setting();
     save();
 }
 
 void BAASGlobalSetting::check_global_setting_exist()
 {
+    if (default_global_setting == nullptr) {
+        throw RuntimeError("default_global_setting is not initialized.");
+    }
     std::filesystem::path global_setting_path = BAAS_CONFIG_DIR / "global_setting.json";
     if (!std::filesystem::exists(global_setting_path)) {
-        BAASGlobalLogger->sub_title("Write Default Global Setting");
-        std::ofstream ofs(BAAS_CONFIG_DIR / "global_setting.json");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->sub_title("Write Default Global Setting");
+        }
+        if (global_setting_path.has_parent_path()) {
+            std::filesystem::create_directories(global_setting_path.parent_path());
+        }
+        std::ofstream ofs(global_setting_path);
         ofs << default_global_setting->get_config().dump(4);
         ofs.close();
     }
     if (!std::filesystem::exists(global_setting_path)) {
-        BAASGlobalLogger->BAASError("Failed to write default global setting.");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("Failed to write default global setting.");
+        }
         throw PathError("Global Setting Do Not Exist");
     }
 }
 
-
 void BAASGlobalSetting::update_global_setting()
 {
-    logger->BAASInfo("Global config update");
-    my_flatten();
-    default_global_setting->my_flatten();
-
-    vector<pair<string, json>> keys;
-    // remove not exist key
-    json default_config = default_global_setting->get_config();
-    for (auto &it: config.items())
-        if (!default_config.contains(it.key())) {
-            logger->BAASInfo("Remove [ " + it.key() + " ]");
-            keys.push_back({it.key(), {}});
-        }
-    for (auto &it: keys) removeByKey(it.first);
-
-    // insert new key
-    keys.clear();
-    for (auto &it: default_config.items())
-        if (!config.contains(it.key())) {
-            logger->BAASInfo("Add [ " + it.key() + " ]");
-            keys.emplace_back(it.key(), it.value());
-        }
-    for (auto &it: keys) updateByKey(it.first, it.second);
-    my_unflatten();
-    default_global_setting->my_unflatten();
+    if (default_global_setting == nullptr) {
+        throw RuntimeError("default_global_setting is not initialized.");
+    }
+    update_global_setting(*default_global_setting);
 }
 
-void BAASGlobalSetting::create_modify_history_file()
+void BAASGlobalSetting::update_global_setting(const BAASConfig& reference_setting)
 {
-    modify_history_path = GlobalLogger::get_folder_path() / "global_setting_change.json";
-    std::ofstream modify_record_file(modify_history_path);
-    modify_record_file << json::object({}).dump(4);
+    if (logger != nullptr) {
+        logger->BAASInfo("Global config update");
+    }
+    nlohmann::json flat_current = flatten_json(config);
+    const nlohmann::json flat_default = flatten_json(reference_setting.get_config());
+
+    std::vector<std::string> keys_to_remove;
+    for (const auto& item : flat_current.items()) {
+        if (!flat_default.contains(item.key())) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Remove [ " + item.key() + " ]");
+            }
+            keys_to_remove.push_back(item.key());
+        }
+    }
+    for (const auto& key : keys_to_remove) {
+        flat_current.erase(key);
+    }
+
+    for (const auto& item : flat_default.items()) {
+        if (!flat_current.contains(item.key())) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Add [ " + item.key() + " ]");
+            }
+            flat_current[item.key()] = item.value();
+        }
+    }
+
+    config = unflatten_json(flat_current);
 }
 
 BAAS_NAMESPACE_END

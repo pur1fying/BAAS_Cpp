@@ -1,13 +1,13 @@
-//
-// Created by pc on 2024/5/31.
-//
+#ifndef BAAS_CPP_APPS_BAAS_BAASDEVELOPUTILS_H_
+#define BAAS_CPP_APPS_BAAS_BAASDEVELOPUTILS_H_
 
-#ifndef BAAS_BAASDEVELOPUTILS_H_
-#define BAAS_BAASDEVELOPUTILS_H_
-
-#include "BAASTypes.h"
+#include <cstdint>
+#include <filesystem>
+#include <string>
 
 #include <opencv2/opencv.hpp>
+
+#include "BAASTypes.h"
 
 #define SKILL1_FULL BAASRectangle(857, 601, 935, 652)
 #define SKILL1_LEFT BAASRectangle(857, 601, 898, 652)
@@ -37,37 +37,43 @@ struct screenshot_extract_params {
     double interval = 0.5;
     int img_count = 10;
     bool random = false;
-    double duration = 60;
+    double duration = 60.0;
 
-    screenshot_extract_params(
-            const std::filesystem::path& img_folder,
-            double pre_wait = 0.0,
-            double interval = 0.5,
-            int img_count = 10,
-            bool random = false,
-            double duration = 60
-    ) : img_folder(img_folder), pre_wait(pre_wait), interval(interval), img_count(img_count), random(random), duration(duration) {}
-
+    explicit screenshot_extract_params(
+            const std::filesystem::path& folder,
+            double pre_wait_sec = 0.0,
+            double interval_sec = 0.5,
+            int count = 10,
+            bool is_random = false,
+            double duration_sec = 60.0
+    )
+        : img_folder(folder),
+          pre_wait(pre_wait_sec),
+          interval(interval_sec),
+          img_count(count),
+          random(is_random),
+          duration(duration_sec)
+    {
+    }
 };
 
 class BAASDevelopUtils {
-
 public:
-
     static void shotStudentSkill(
             BAAS* baas,
-            const std::string &name = "student",
-            const BAASRectangle &r = SKILL1_FULL,
-            const int type = SKILL_FULL
+            const std::filesystem::path& output_skill_dir,
+            const std::string& name = "student",
+            const BAASRectangle& r = SKILL1_FULL,
+            int type = SKILL_FULL
     );
 
     static void extract_image_rgb_range(
-            const cv::Mat &img,
-            const std::string &name,
-            const BAASRectangle &r,
-            const cv::Scalar &min_,
-            const cv::Scalar &max_,
-            const uint8_t cut_edge = true
+            const cv::Mat& img,
+            const std::string& name,
+            const BAASRectangle& r,
+            const cv::Scalar& min_,
+            const cv::Scalar& max_,
+            std::uint8_t cut_edge = true
     );
 
     static void fight_screenshot_extract(
@@ -79,4 +85,5 @@ public:
 };
 
 BAAS_NAMESPACE_END
-#endif //BAAS_BAASDEVELOPUTILS_H_
+
+#endif // BAAS_CPP_APPS_BAAS_BAASDEVELOPUTILS_H_

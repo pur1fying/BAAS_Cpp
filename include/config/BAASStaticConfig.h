@@ -1,9 +1,8 @@
-//
-// Created by pc on 2024/7/20.
-//
+#ifndef BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_
+#define BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_
 
-#ifndef BAAS_CONFIG_BAASSTATICCONFIG_H_
-#define BAAS_CONFIG_BAASSTATICCONFIG_H_
+#include <string>
+#include <vector>
 
 #include "config/BAASConfig.h"
 
@@ -11,14 +10,14 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASStaticConfig : public BAASConfig {
 public:
-    static BAASStaticConfig* getStaticConfig();
+    static const BAASStaticConfig* getStaticConfig();
 
-    inline std::vector<std::string> adb_binary_dirs() noexcept
+    [[nodiscard]] inline std::vector<std::string> adb_binary_dirs() const noexcept
     {
         return get("adb_binary_dirs", std::vector<std::string>{});
     }
 
-    inline std::vector<std::string> valid_packages() noexcept
+    [[nodiscard]] inline std::vector<std::string> valid_packages() const noexcept
     {
         return get("valid_packages", std::vector<std::string>{});
     }
@@ -29,8 +28,8 @@ private:
     static BAASStaticConfig* staticConfig;
 };
 
-extern BAASStaticConfig* static_config;
+extern const BAASStaticConfig* static_config;
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CONFIG_BAASSTATICCONFIG_H_
+#endif // BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_

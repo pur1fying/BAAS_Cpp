@@ -6,7 +6,7 @@
 
 #include <string>
 
-#include "module/auto_fight/BAASAutoFight.h"
+#include "BAAS.h"
 
 BAAS_NAMESPACE_BEGIN
 

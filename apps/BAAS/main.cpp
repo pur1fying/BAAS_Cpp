@@ -4,7 +4,9 @@
 #include "ocr/BAASOCR.h"
 #include "feature/BAASFeature.h"
 #include "queue"
+#ifdef BAAS_ENABLE_DEV_TOOLS
 #include "BAASDevelopUtils.h"
+#endif
 #include <iostream>
 
 #include "BAASImageResource.h"
@@ -82,11 +84,14 @@ int main(int argc, char **argv)
 
     }
     catch (const std::exception& e) {
-        BAASGlobalLogger->BAASInfo(e.what());
-
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError(e.what());
+        } else {
+            std::cerr << e.what() << std::endl;
+        }
+        return 1;
     }
 
-    system("pause");
     return 0;
 }
 //

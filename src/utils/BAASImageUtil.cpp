@@ -21,7 +21,9 @@ bool BAASImageUtil::checkImageBroken(const std::string &path)
     }
     cv::Mat image = cv::imread(path);
     if (image.empty()) {
-        BAASGlobalLogger->BAASError("Broken Image Path : " + path);
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("Broken Image Path : " + path);
+        }
         return false;
     }
     return true;
@@ -213,10 +215,14 @@ bool BAASImageUtil::save(
     imwrite(savePath, image);
     if (check) {
         if (!filesystem::exists(path)) {
-            BAASGlobalLogger->BAASError("FAIL Save image : [ " + savePath + " ]");
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->BAASError("FAIL Save image : [ " + savePath + " ]");
+            }
             return false;
         }
-        BAASGlobalLogger->BAASInfo("SUCCESS Save image : [ " + savePath + " ]");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASInfo("SUCCESS Save image : [ " + savePath + " ]");
+        }
         return true;
     } else return true;
 }
@@ -500,60 +506,6 @@ void BAASImageUtil::pixel2string(
 )
 {
     str = "[ " + to_string(pixel[2]) + ", " + to_string(pixel[1]) + ", " + to_string(pixel[0]) + " ]";
-}
-
-BAASPoint::BAASPoint(
-        int xx,
-        int yy
-)
-{
-    x = xx;
-    y = yy;
-}
-
-BAASPoint::BAASPoint()
-{
-    x = 0;
-    y = 0;
-}
-
-BAASPoint BAASPoint::rotate(
-        int r,
-        int angle
-) const
-{
-    double radian = angle * numbers::pi / 180;
-    return {int(x - r * sin(radian)), int(y - r * cos(radian))};
-}
-
-BAASRectangle::BAASRectangle()
-{
-    ul.x = 0;
-    ul.y = 0;
-    lr.x = 0;
-    lr.y = 0;
-}
-
-BAASRectangle::BAASRectangle(
-        int x1,
-        int y1,
-        int x2,
-        int y2
-)
-{
-    ul.x = x1;
-    ul.y = y1;
-    lr.x = x2;
-    lr.y = y2;
-}
-
-BAASRectangle::BAASRectangle(
-        BAASPoint p1,
-        BAASPoint p2
-)
-{
-    ul = p1;
-    lr = p2;
 }
 
 BAAS_NAMESPACE_END

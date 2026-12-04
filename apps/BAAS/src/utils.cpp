@@ -1,15 +1,11 @@
-//
-// Created by pc on 2025/4/20.
-//
 #include "utils.h"
 
-#include "config.h"
 #include "BAASGlobals.h"
-#include "ocr/BAASOCR.h"
+#include "BAASImageResource.h"
+#include "config.h"
 #include "feature/BAASFeature.h"
+#include "ocr/BAASOCR.h"
 #include "utils/BAASSystemUtil.h"
-
-#include "module/auto_fight/BAASAutoFight.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -22,9 +18,9 @@ void init_globals()
     BAASSystemUtil::initWinsock();
     init_path();
 
-    BAAS_AUTO_FIGHT_WORKFLOW_DIR = BAAS_RESOURCE_DIR / "auto_fight_workflow";
-
-    BAAS_YOLO_MODEL_DIR = BAAS_RESOURCE_DIR / "yolo_models";
+    const RuntimePaths& paths = runtime_paths();
+    BAAS_AUTO_FIGHT_WORKFLOW_DIR = paths.workflow_dir;
+    BAAS_YOLO_MODEL_DIR = paths.yolo_model_dir;
 
     BAASGlobalLogger = GlobalLogger::getGlobalLogger();
     log_git_info();
@@ -42,7 +38,6 @@ void init_globals()
     config_template = new BAASUserConfig(CONFIG_TYPE_DEFAULT_CONFIG);
     default_global_setting = new BAASConfig(CONFIG_TYPE_DEFAULT_GLOBAL_SETTING);
 
-    // check config dir
     BAASGlobalLogger->sub_title("Config Dir");
     BAASGlobalLogger->Path(BAAS_CONFIG_DIR);
     if (!std::filesystem::exists(BAAS_CONFIG_DIR)) {
@@ -51,10 +46,6 @@ void init_globals()
     }
     BAASGlobalSetting::check_global_setting_exist();
     global_setting = BAASGlobalSetting::getGlobalSetting();
-}
-
-void register_baas_module(BAAS* baas) {
-    baas->register_module_implement_func("AutoFight", baas::BAASAutoFight::implement);
 }
 
 BAAS_NAMESPACE_END

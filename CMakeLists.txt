@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 get_filename_component(BAAS_PROJECT_PATH "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
 
@@ -36,7 +37,6 @@ if(TARGET_OS_NAME STREQUAL "Android")
     baas_setup_android_ndk()
 endif()
 
-
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Version.cmake")
 project(BAAS VERSION ${BAAS_VERSION})
 
@@ -70,21 +70,27 @@ message(STATUS "Commit      : ${GIT_COMMIT_TITLE}")
 message(STATUS "Date        : ${GIT_COMMIT_DATE}")
 message(STATUS "Build time  : ${BUILD_TIME}")
 
+# app & test options
+option(BUILD_APP_BAAS                    "Build BAAS app"                                           OFF)
+option(BUILD_BAAS_OCR                    "Build the OCR server app"                                 OFF)
+option(BUILD_TESTING                     "Build BAAS CTest unit tests"                              OFF)
+option(BUILD_BAAS_BENCHMARKS             "Build Google Benchmark suites"                            OFF)
+option(BUILD_BAAS_NMS_BENCHMARK          "Build BAAS vs OpenCV dnn NMS Google Benchmark executable" OFF)
+option(BUILD_BAAS_DEV_TOOLS              "Build developer image extraction utilities in BAAS_APP"   OFF)
+option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan"  OFF)
 
-# app options
-option(BUILD_APP_BAAS               "Build BAAS app          "  OFF)
-option(BUILD_APP_ISA                "Build ISA  app          "  OFF)
-
-# other
-option(BUILD_BAAS_OCR           "build the ocr server app"               OFF)
-option(BUILD_BAAS_NMS_BENCHMARK "Build BAAS vs OpenCV dnn NMS Google Benchmark executable" OFF)
-option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
 
 check_app_options(
         BUILD_APP_BAAS
-        BUILD_APP_ISA
         BUILD_BAAS_OCR
 )
+
+if(BUILD_BAAS_BENCHMARKS)
+    baas_request_dependencies(benchmark)
+endif()
 
 if(BUILD_BAAS_NMS_BENCHMARK)
     baas_request_dependencies(benchmark opencv_dnn)
@@ -92,7 +98,7 @@ endif()
 
 if(BUILD_APP_BAAS)
     option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
-    baas_request_dependencies(opencv ffmpeg lz4 nlohmann_json cpp_httplib spdlog simdutf benchmark)
+    baas_request_dependencies(opencv ffmpeg lz4 nlohmann_json cpp_httplib spdlog simdutf)
     if(BAAS_APP_USE_CUDA)
         baas_request_dependencies(
                 onnxruntime PROVIDER cuda
@@ -100,13 +106,6 @@ if(BUILD_APP_BAAS)
     else()
         baas_request_dependencies(onnxruntime)
     endif()
-endif()
-
-if(BUILD_APP_ISA)
-    baas_request_dependencies(opencv ffmpeg lz4 nlohmann_json cpp_httplib spdlog simdutf benchmark)
-    baas_request_dependencies(
-            onnxruntime PROVIDER cuda
-    )
 endif()
 
 if(BUILD_BAAS_OCR)
@@ -121,6 +120,10 @@ if(BUILD_BAAS_OCR)
     endif()
 endif()
 
+if(BUILD_TESTING)
+    baas_request_dependencies(opencv nlohmann_json spdlog simdutf)
+endif()
+
 baas_request_dependencies(nlohmann_json)
 
 baas_load_requested_dependencies()
@@ -128,58 +131,32 @@ baas_load_requested_dependencies()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-include_directories(
-        ${BAAS_PROJECT_PATH}/include
-)
-
-file(
-        GLOB_RECURSE
-        BAAS_CORE_HEADERS
-        ${CMAKE_CURRENT_LIST_DIR}/include/*.h
-)
-
-file(
-        GLOB_RECURSE
-        BAAS_CORE_SOURCES
-        ${CMAKE_CURRENT_LIST_DIR}/src/*.cpp
-)
-
-list(FILTER BAAS_CORE_SOURCES EXCLUDE REGEX "/src/auto_fight/authoring/.*\\.cpp$")
-
-if(TARGET_OS_NAME STREQUAL "Windows")
-    list(REMOVE_ITEM BAAS_CORE_SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/simdutf.cpp")
-endif()
-
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/NmsBenchmark.cmake")
+
+if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInfraTargets.cmake")
+endif()
 
 if(BUILD_APP_BAAS)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")
 endif()
-# Authoring/schema remain source-only until migrated to the new parser API.
 
-set(BAAS_APP_BAAS_CPP_DIR  "${CMAKE_CURRENT_LIST_DIR}/apps/BAAS")
-set(BAAS_APP_ISA_DIR       "${CMAKE_CURRENT_LIST_DIR}/apps/ISA")
-set(BAAS_OCR_SERVER_DIR    "${CMAKE_CURRENT_LIST_DIR}/apps/ocr_server")
+set(BAAS_APP_BAAS_CPP_DIR "${CMAKE_CURRENT_LIST_DIR}/apps/BAAS")
+set(BAAS_OCR_SERVER_DIR   "${CMAKE_CURRENT_LIST_DIR}/apps/ocr_server")
 
 # --------------  BAAS APP  ------------------
-if (BUILD_APP_BAAS)
+if(BUILD_APP_BAAS)
     add_subdirectory(apps/BAAS)
 endif()
 
-# --------------  ISA APP  -------------------
-if (BUILD_APP_ISA)
-    add_subdirectory(apps/ISA)
-endif()
-
 # --------------  OCR SERVER  ----------------
-if (BUILD_BAAS_OCR)
+if(BUILD_BAAS_OCR)
     add_subdirectory(apps/ocr_server)
 endif()
 
-add_library(
-        BAAS_ipc
-        SHARED
-        ${BAAS_PROJECT_PATH}/src/BAASExternalIPC.cpp
-)
+# --------------  UNIT TESTS  ----------------
+if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
+    add_subdirectory(tests/infra)
+endif()
 
 baas_install_required_runtime_resources()

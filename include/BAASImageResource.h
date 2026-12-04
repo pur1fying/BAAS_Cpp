@@ -1,11 +1,18 @@
 //
 // Created by pc on 2024/5/29.
 //
-#ifndef BAAS_BAASIMAGERESOURCE_H_
-#define BAAS_BAASIMAGERESOURCE_H_
+#ifndef BAAS_CPP_BAASIMAGERESOURCE_H_
+#define BAAS_CPP_BAASIMAGERESOURCE_H_
+
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include <opencv2/opencv.hpp>
 
+#include "BAASExceptions.h"
 #include "BAASTypes.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -151,21 +158,16 @@ private:
 };
 
 
-class GetResourceError : public std::exception {
+class GetResourceError : public BAASException {
 public:
-    explicit GetResourceError(const std::string& msg) : msg(msg) {}
-
-    const char* what() const noexcept override
+    explicit GetResourceError(const std::string& msg)
+        : BAASException(msg)
     {
-        return msg.c_str();
     }
-
-private:
-    std::string msg;
 };
 
 extern BAASImageResource* resource;
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_BAASIMAGERESOURCE_H_
+#endif // BAAS_CPP_BAASIMAGERESOURCE_H_

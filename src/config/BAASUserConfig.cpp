@@ -1,63 +1,82 @@
-//
-// Created by pc on 2024/7/18.
-//
-
 #include "config/BAASUserConfig.h"
 
-using namespace std;
-using json = nlohmann::json;
+#include <cassert>
+#include <string>
+#include <vector>
 
 BAAS_NAMESPACE_BEGIN
 
-BAASUserConfig* config_template = nullptr;
+const BAASUserConfig* config_template = nullptr;
 
 void BAASUserConfig::config_update()
 {
-    logger->sub_title("User Config Key Update.");
-    my_flatten();
-    config_template->my_flatten();
+    if (config_template == nullptr) {
+        throw RuntimeError("config_template is not initialized.");
+    }
+    config_update(*config_template);
+}
 
-    vector<pair<string, json>> keys;
-    // remove not exist key
-    for (auto &it: config.items())
-        if (!config_template->config.contains(it.key())) {
-            logger->BAASInfo("Remove [ " + it.key() + " ]");
-            keys.push_back({it.key(), {}});
-        }
-    for (auto &it: keys) removeByKey(it.first);
+void BAASUserConfig::config_update(const BAASConfig& reference_template)
+{
+    if (logger != nullptr) {
+        logger->sub_title("User Config Key Update.");
+    }
+    nlohmann::json flat_current = flatten_json(config);
+    const nlohmann::json flat_default = flatten_json(reference_template.get_config());
 
-    // insert new key
-    keys.clear();
-    for (auto &it: config_template->config.items())
-        if (!config.contains(it.key())) {
-            logger->BAASInfo("Add [ " + it.key() + " ]");
-            keys.emplace_back(it.key(), it.value());
+    std::vector<std::string> keys_to_remove;
+    for (const auto& item : flat_current.items()) {
+        if (!flat_default.contains(item.key())) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Remove [ " + item.key() + " ]");
+            }
+            keys_to_remove.push_back(item.key());
         }
-    for (auto &it: keys) updateByKey(it.first, it.second);
-    my_unflatten();
-    config_template->my_unflatten();
+    }
+    for (const auto& key : keys_to_remove) {
+        flat_current.erase(key);
+    }
+
+    for (const auto& item : flat_default.items()) {
+        if (!flat_current.contains(item.key())) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Add [ " + item.key() + " ]");
+            }
+            flat_current[item.key()] = item.value();
+        }
+    }
+
+    config = unflatten_json(flat_current);
 }
 
 void BAASUserConfig::update_name()
 {
-    logger->BAASInfo("User Config Name Update");
-    my_flatten();
-    string t;
-    for (auto &it: config_name_change->get_config().items()) {
-        assert(it.value().is_string());
-        t = it.value();
-        if (config.contains(it.key())) {
-            updateByKey(it.value(), config[it.key()]);
-            removeByKey(it.key());
-        } else {
-            if (!config.contains(t)) {
-                logger->BAASWarn("Didn't find either new( " + t + " ) or old( " + it.key() + " ) key in config :");
-                logger->Path(path, 3);
-            }
-        }
+    if (config_name_change == nullptr) {
+        throw RuntimeError("config_name_change is not initialized.");
     }
-    my_unflatten();
+    update_name(*config_name_change);
 }
 
+void BAASUserConfig::update_name(const BAASConfig& name_mapping)
+{
+    if (logger != nullptr) {
+        logger->BAASInfo("User Config Name Update");
+    }
+    nlohmann::json flat_current = flatten_json(config);
+    for (const auto& item : name_mapping.get_config().items()) {
+        assert(item.value().is_string());
+        const std::string target_key = item.value().get<std::string>();
+        if (flat_current.contains(item.key())) {
+            flat_current[target_key] = flat_current[item.key()];
+            flat_current.erase(item.key());
+        } else if (!flat_current.contains(target_key) && logger != nullptr) {
+            logger->BAASWarn(
+                    "Didn't find either new( " + target_key + " ) or old( " + item.key() + " ) key in config :"
+            );
+            logger->Path(path, 3);
+        }
+    }
+    config = unflatten_json(flat_current);
+}
 
 BAAS_NAMESPACE_END

@@ -1,4 +1,4 @@
-#include "utils/BAASImageUtil.h"
+#include "utils/BAASImageNms.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -34,7 +34,7 @@ inline float rect_iou(const cv::Rect &a, const cv::Rect &b)
 
 } // namespace
 
-void BAASImageUtil::nms_boxes(
+void nms_boxes(
         const std::vector<cv::Rect> &boxes,
         const std::vector<float> &scores,
         float score_threshold,

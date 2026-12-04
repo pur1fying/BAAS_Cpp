@@ -44,7 +44,7 @@ BAASNemu::BAASNemu(BAASConnection* connection)
 
 BAASNemu::BAASNemu(string& installPath)
 {
-    logger = (BAASLogger*) BAASGlobalLogger;
+    logger = BAASGlobalLogger;
     mumu_install_path = installPath;
     instance_id = 0;
     display_id = 0;

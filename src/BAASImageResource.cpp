@@ -192,7 +192,7 @@ int BAASImageResource::load_from_json(
 )
 {
     int successfully_loaded_cnt = 0;
-    BAASConfig info(json_path, (BAASLogger *) BAASGlobalLogger);
+    BAASConfig info(json_path, BAASGlobalLogger);
     string group = info.getString("group");
     string path = info.getString("path");
     std::string json_ptr = "/image";

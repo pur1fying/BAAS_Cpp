@@ -2,11 +2,14 @@
 // Created by pc on 2025/6/8.
 //
 
-#ifndef BAAS_UTILS_BAASSTRINGUTIL_H_
-#define BAAS_UTILS_BAASSTRINGUTIL_H_
+#ifndef BAAS_CPP_UTILS_BAASSTRINGUTIL_H_
+#define BAAS_CPP_UTILS_BAASSTRINGUTIL_H_
 
-#include <regex>
+#include <cstdint>
 #include <format>
+#include <regex>
+#include <string>
+#include <vector>
 
 #include <simdutf.h>
 
@@ -186,4 +189,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_UTILS_BAASSTRINGUTIL_H_
+#endif // BAAS_CPP_UTILS_BAASSTRINGUTIL_H_

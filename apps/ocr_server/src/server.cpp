@@ -90,7 +90,7 @@ void Server::handle_init_model(
     long long t_start = BAASChronoUtil::getCurrentTimeMS();
     BAASGlobalLogger->sub_title("Init Model");
 
-    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), (BAASLogger*)BAASGlobalLogger);
+    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), BAASGlobalLogger);
     out_req_params(temp.get_config());
 
     int gpu_id, num_thread;
@@ -130,7 +130,7 @@ void Server::handle_release_model(
     nlohmann::json body = nlohmann::json::parse(req.body);
     out_req_params(body);
 
-    BAASConfig temp = BAASConfig(body, (BAASLogger*)BAASGlobalLogger);
+    BAASConfig temp = BAASConfig(body, BAASGlobalLogger);
     std::vector<std::string> languages;
     std::vector<bool> ret;
     try{
@@ -165,13 +165,13 @@ void Server::handle_ocr(
         if (req.has_file("data")){
             temp =  BAASConfig(
                     nlohmann::json::parse(req.get_file_value("data").content),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
         else{
             temp = BAASConfig(
                     nlohmann::json::parse(req.body),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
         out_req_params(temp.get_config());
@@ -205,7 +205,7 @@ void Server::handle_ocr(
         // ocr
         OcrResult result;
         auto t_mid = BAASChronoUtil::getCurrentTimeMS();
-        baas_ocr->ocr(language, image, result, (BAASLogger*)BAASGlobalLogger, candidates);
+        baas_ocr->ocr(language, image, result, BAASGlobalLogger, candidates);
         BAASGlobalLogger->BAASInfo("OCR time : " + std::to_string(BAASChronoUtil::getCurrentTimeMS() - t_mid) + "ms");
 
         // return
@@ -236,13 +236,13 @@ void Server::handle_ocr_for_single_line(
         if (req.has_file("data")){
             temp =  BAASConfig(
                     nlohmann::json::parse(req.get_file_value("data").content),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
         else{
             temp = BAASConfig(
                     nlohmann::json::parse(req.body),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
 
@@ -274,7 +274,7 @@ void Server::handle_ocr_for_single_line(
 
         // ocr for single line
         TextLine result;
-        baas_ocr->ocr_for_single_line(language, image, result, "", (BAASLogger*)BAASGlobalLogger, candidates);
+        baas_ocr->ocr_for_single_line(language, image, result, "", BAASGlobalLogger, candidates);
         int ocr_time = int(result.time);
         BAASGlobalLogger->BAASInfo("OCR time : " + std::to_string(ocr_time) + "ms");
 
@@ -306,13 +306,13 @@ void Server::handle_get_text_boxes(
         if (req.has_file("data")){
             temp =  BAASConfig(
                     nlohmann::json::parse(req.get_file_value("data").content),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
         else{
             temp = BAASConfig(
                     nlohmann::json::parse(req.body),
-                    (BAASLogger*)BAASGlobalLogger
+                    BAASGlobalLogger
             );
         }
         out_req_params(temp.get_config());
@@ -536,7 +536,7 @@ void Server::handle_enable_thread_pool(
 {
     BAASGlobalLogger->BAASInfo("Enable thread pool");
 
-    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), (BAASLogger*)BAASGlobalLogger);
+    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), BAASGlobalLogger);
     out_req_params(temp.get_config());
 
     if (!temp.contains("thread_count")){
@@ -576,7 +576,7 @@ void Server::handle_create_shared_memory(
     return;
 #else
     BAASGlobalLogger->sub_title("Ocr Create Shared Memory");
-    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), (BAASLogger*)BAASGlobalLogger);
+    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), BAASGlobalLogger);
     out_req_params(temp.get_config());
 
     if (!temp.contains("shared_memory_name")){
@@ -629,7 +629,7 @@ void Server::handle_release_shared_memory(
     return;
 #else
     BAASGlobalLogger->sub_title("Ocr Release Shared Memory");
-    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), (BAASLogger*)BAASGlobalLogger);
+    BAASConfig temp = BAASConfig(nlohmann::json::parse(req.body), BAASGlobalLogger);
     out_req_params(temp.get_config());
 
     if (!temp.contains("shared_memory_name")){

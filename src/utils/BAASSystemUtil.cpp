@@ -21,7 +21,9 @@ bool BAASSystemUtil::initWinsock()
 #ifdef _WIN32
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        BAASGlobalLogger->BAASError("WSAStartup failed");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("WSAStartup failed");
+        }
         return false;
     }
     return true;

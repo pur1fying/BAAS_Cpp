@@ -6,7 +6,8 @@ endif()
 
 set(
         LIB_RAW
-        BAAS_ipc
+        BAAS::ConfigAndResource
+        BAAS::Ipc
         BAAS::OpenCV
         BAAS::ONNXRuntime
         BAAS::FFmpeg
@@ -16,8 +17,6 @@ set(
         BAAS::spdlog
         BAAS::simdutf
 )
-
-baas_append_benchmark_libraries(LIB_RAW)
 
 set_target_properties(
         BAAS_APP
@@ -38,7 +37,6 @@ baas_link_runtime_target(
         baas-lz4
         baas-spdlog
         baas-simdutf
-        baas-benchmark
 )
 
 add_custom_command(

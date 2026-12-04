@@ -16,6 +16,7 @@ set(
         LIB_RAW
         log
         android
+        BAAS::ConfigAndResource
         BAAS::OpenCV
         BAAS::ONNXRuntime
         BAAS::nlohmann_json

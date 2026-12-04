@@ -16,7 +16,7 @@ configure_file(
         ${CMAKE_BINARY_DIR}/BAAS_OCR_version.txt
 )
 
-# cuda is only available in Windows and Linux
+# CUDA is only available in Windows and Linux
 option(BAAS_OCR_SERVER_USE_CUDA      "Ocr Server Use CUDA"       OFF)
 option(BAAS_OCR_SERVER_ANDROID_BUILD "Build Android Application" OFF)
 
@@ -30,33 +30,33 @@ if (MSVC)
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/MP>")
+    add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/MP>")
     add_compile_options(/W0)
 endif()
 
-file(
-        GLOB_RECURSE
-        BAAS_OCR_SERVER_CORE_SOURCES
-        ${CMAKE_CURRENT_LIST_DIR}/src/*.cpp
-        ${BAAS_PROJECT_PATH}/src/config/*.cpp
-        ${BAAS_PROJECT_PATH}/src/ocr/*.cpp
-        ${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp
-        ${BAAS_PROJECT_PATH}/src/BAASLogger.cpp
-        ${BAAS_PROJECT_PATH}/src/utils/*.cpp
+set(
+        BAAS_OCR_ENGINE_SOURCES
+        "${BAAS_PROJECT_PATH}/src/ocr/AngleNet.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/BAASOCR.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/CrnnNet.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/DbNet.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/OcrLite.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/OcrUtils.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr/clipper.cpp"
 )
 
-# Generate lib in Android, build executable in [Windows, Linux, MacOS]
+set(
+        BAAS_OCR_SERVER_APP_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/src/server.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
+)
 
 if(NOT ${TARGET_OS_NAME} STREQUAL "Android")
-    list(
-        APPEND
-        BAAS_OCR_SERVER_CORE_SOURCES
-        ${BAAS_PROJECT_PATH}/src/BAASExternalIPC.cpp
-    )
-
     add_executable(
             BAAS_ocr_server
             baas_ocr_main.cpp
-            ${BAAS_OCR_SERVER_CORE_SOURCES}
+            ${BAAS_OCR_SERVER_APP_SOURCES}
+            ${BAAS_OCR_ENGINE_SOURCES}
     )
 else()
     set(CMAKE_C_LINK_OPTIONS_IPO "-fuse-ld=lld")
@@ -67,7 +67,9 @@ else()
             BAAS_ocr_server
             SHARED
             native-lib.cpp
-            ${BAAS_OCR_SERVER_CORE_SOURCES}
+            "${CMAKE_CURRENT_LIST_DIR}/src/android/exports.cpp"
+            ${BAAS_OCR_SERVER_APP_SOURCES}
+            ${BAAS_OCR_ENGINE_SOURCES}
     )
 endif()
 
@@ -78,10 +80,10 @@ target_include_directories(
         BAAS_ocr_server
         PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/include
+        ${BAAS_PROJECT_PATH}/include
         ${CMAKE_BINARY_DIR}
 )
 
-# Generate icon in Windows
 if(TARGET_OS_NAME STREQUAL "Windows")
     set(ICON_RESOURCE "${CMAKE_CURRENT_LIST_DIR}/src/rc/logo.ico")
     set(RES_FILE "${CMAKE_CURRENT_LIST_DIR}/src/rc/app.rc")

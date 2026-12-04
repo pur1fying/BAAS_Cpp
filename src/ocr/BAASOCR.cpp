@@ -247,7 +247,7 @@ void BAASOCR::test_ocr()
             continue;
         }
         cv::Mat img = cv::imread(temp.string());
-        ocr_for_single_line(i.first, img, result, i.first, (BAASLogger *) (BAASGlobalLogger));
+        ocr_for_single_line(i.first, img, result, i.first, BAASGlobalLogger);
     }
 }
 

@@ -1,9 +1,5 @@
-//
-// Created by pc on 2025/2/18.
-//
-
-#ifndef BAAS_CORE_DEFINES_H_
-#define BAAS_CORE_DEFINES_H_
+#ifndef BAAS_CPP_CORE_DEFINES_H_
+#define BAAS_CPP_CORE_DEFINES_H_
 
 #define BAAS_NAMESPACE_BEGIN namespace baas {
 #define BAAS_NAMESPACE_END }
@@ -14,4 +10,4 @@
     #define UNIX_LIKE_PLATFORM 1
 #endif  // _WIN32
 
-#endif // BAAS_CORE_DEFINES_H_
+#endif // BAAS_CPP_CORE_DEFINES_H_

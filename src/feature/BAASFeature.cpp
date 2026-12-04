@@ -61,13 +61,13 @@ BAASFeature::BAASFeature()
 
 int BAASFeature::load_from_json(const std::filesystem::path& path)
 {
-    BAASConfig _feature(path, (BAASLogger* ) BAASGlobalLogger);
+    BAASConfig _feature(path, BAASGlobalLogger);
     json j = _feature.get_config();
     assert(j.is_object());
     BAASConfig* temp;
     int loaded = 0;
     for (auto& i: j.items()) {
-        temp = new BAASConfig(i.value(), (BAASLogger* ) BAASGlobalLogger);
+        temp = new BAASConfig(i.value(), BAASGlobalLogger);
         auto it = features.find(i.key());
         if (it != features.end()) {
             BAASGlobalLogger->BAASError("Feature [ " + i.key() + " ] already exists");
@@ -170,7 +170,7 @@ bool BAASFeature::feature_appear(
         bool result;
         std::unique_ptr<BAASConfig> temp = std::make_unique<BAASConfig>(
                 feature->second->get_config()->get_config(),
-                (BAASLogger* ) BAASGlobalLogger
+                BAASGlobalLogger
         );
         try {
             result = feature->second->appear(baas, output);

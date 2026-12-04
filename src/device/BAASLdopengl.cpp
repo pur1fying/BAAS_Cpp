@@ -25,7 +25,7 @@ BAASLdopengl* BAASLdopengl::get_instance(BAASConnection* connection)
 
 BAASLdopengl::BAASLdopengl(std::string& installPath)
 {
-    logger = (BAASLogger *) BAASGlobalLogger;
+    logger = BAASGlobalLogger;
     ldplayer_install_path = installPath;
     init_dll();
     serial = "127.0.0.1:5555";

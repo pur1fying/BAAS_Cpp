@@ -5,6 +5,8 @@
 #ifndef BAAS_BAAS_H_
 #define BAAS_BAAS_H_
 
+#include <opencv2/opencv.hpp>
+
 #include "ocr/OcrStruct.h"
 #include "procedure/BaseProcedure.h"
 #include "device/control/BAASControl.h"

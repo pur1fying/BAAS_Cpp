@@ -52,8 +52,10 @@ void _cleanup()
     delete global_setting;
     delete static_config;
     baas_ocr->shutdown();
-    BAASGlobalLogger->sub_title("Logger Shutdown");
-    delete BAASGlobalLogger;
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("Logger Shutdown");
+    }
+    BAASLogger::shutdown_all();
     spdlog::shutdown();
 }
 

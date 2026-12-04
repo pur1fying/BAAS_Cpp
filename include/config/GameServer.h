@@ -2,8 +2,8 @@
 // Created by pc on 2024/7/22.
 //
 
-#ifndef BAAS_CONFIG_GAMESERVER_H_
-#define BAAS_CONFIG_GAMESERVER_H_
+#ifndef BAAS_CPP_CONFIG_GAMESERVER_H_
+#define BAAS_CPP_CONFIG_GAMESERVER_H_
 
 #include <map>
 #include <string>
@@ -36,4 +36,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CONFIG_GAMESERVER_H_
+#endif // BAAS_CPP_CONFIG_GAMESERVER_H_

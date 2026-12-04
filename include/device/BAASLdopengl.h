@@ -10,6 +10,8 @@
 #include <string>
 #include <utility>
 
+#include <opencv2/opencv.hpp>
+
 #include "BAASConnection.h"
 
 // Must include after BAASConnection.h
