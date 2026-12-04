@@ -51,13 +51,11 @@ void auto_handler::display() noexcept
 
 std::optional<bool> auto_handler::_get_fight_auto_state()
 {
-    BAASConfig _out;
-    try{
+    ProcedureResult _out;
+    try {
         baas->solve_procedure("fight_get_auto_state", _out, true);
-        if(_out.getString("end") == "fight_auto_on") return true;
-        else return false;
-    }
-    catch (const std::exception& e) {
+        return _out.matched_end_feature == "fight_auto_on";
+    } catch (const std::exception&) {
         return std::nullopt;
     }
 }

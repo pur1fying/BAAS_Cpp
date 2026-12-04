@@ -5,6 +5,7 @@
 #include "config.h"
 #include "feature/BAASFeature.h"
 #include "ocr/BAASOCR.h"
+#include "procedure/BAASProcedure.h"
 #include "utils/BAASSystemUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -30,7 +31,8 @@ void init_globals()
     resource = BAASImageResource::get_instance();
     static_config = BAASStaticConfig::getStaticConfig();
     BAASOCR::update_valid_languages();
-    baas_features = BAASFeature::get_instance();
+    BAASFeature::load();
+    BAASProcedure::load();
 
     GameServer::init();
 

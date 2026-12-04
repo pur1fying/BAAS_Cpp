@@ -65,11 +65,6 @@ set(
         "${BAAS_PROJECT_PATH}/src/device/screenshot/NemuScreenshot.cpp"
         "${BAAS_PROJECT_PATH}/src/device/screenshot/ScrcpyScreenshot.cpp"
         "${BAAS_PROJECT_PATH}/src/device/utils.cpp"
-        "${BAAS_PROJECT_PATH}/src/feature/BAASFeature.cpp"
-        "${BAAS_PROJECT_PATH}/src/feature/BaseFeature.cpp"
-        "${BAAS_PROJECT_PATH}/src/feature/FilterRGBMatchTemplateFeature.cpp"
-        "${BAAS_PROJECT_PATH}/src/feature/JudgePointRGBRangeFeature.cpp"
-        "${BAAS_PROJECT_PATH}/src/feature/MatchTemplateFeature.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/AngleNet.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/BAASOCR.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/CrnnNet.cpp"
@@ -77,8 +72,6 @@ set(
         "${BAAS_PROJECT_PATH}/src/ocr/OcrLite.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/OcrUtils.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/clipper.cpp"
-        "${BAAS_PROJECT_PATH}/src/procedure/AppearThenClickProcedure.cpp"
-        "${BAAS_PROJECT_PATH}/src/procedure/BaseProcedure.cpp"
         "${BAAS_PROJECT_PATH}/src/yolo/BAAS_yolo.cpp"
         "${BAAS_PROJECT_PATH}/src/yolo/yolo_d.cpp"
 )
@@ -138,6 +131,7 @@ endif()
 target_link_libraries(
         BAAS_APP
         PRIVATE
+        BAAS::Procedure
         BAAS::ConfigAndResource
         BAAS::Ipc
         BAAS::AutoFightWorkflowNative

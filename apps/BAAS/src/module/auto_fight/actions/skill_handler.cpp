@@ -250,13 +250,14 @@ void skill_handler::_rel_skill(int slot_idx, int x, int y)
     data->last_rel_skill_slot_idx.insert(data->last_rel_skill_slot_idx.begin(), slot_idx);
     data->last_rel_skill_slot_idx.resize(3);
 
-    BAASConfig _patch, _out;
-    _patch.insert("/tentative_click", nlohmann::json::array({true, 891, 621, 1.0}));
-    baas->solve_procedure("fight_select_slot_" + std::to_string(slot_idx), _out, _patch, true);
-    _patch.insert("/possibles/0/1", x);
-    _patch.insert("/possibles/0/2", y);
-    _patch.update("/tentative_click", nlohmann::json::array({true, x, y, 0.5}));
-    baas->solve_procedure("fight_release_skill_slot_" + std::to_string(slot_idx), _out, _patch, true);
+    ProcedurePatch select_patch;
+    select_patch.tentative_click = TentativeClickPatch{true, 891, 621, 1.0};
+    baas->solve_procedure("fight_select_slot_" + std::to_string(slot_idx), select_patch, true);
+
+    ProcedurePatch release_patch;
+    release_patch.override_first_possible_point = BAASPoint{x, y};
+    release_patch.tentative_click = TentativeClickPatch{true, x, y, 0.5};
+    baas->solve_procedure("fight_release_skill_slot_" + std::to_string(slot_idx), release_patch, true);
 }
 
 void skill_handler::_get_l_r_slot_idx(int& _slot_idx)

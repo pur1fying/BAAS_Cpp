@@ -1,9 +1,7 @@
-//
-// Created by pc on 2025/4/24.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
+
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,10 +12,11 @@
 BAAS_NAMESPACE_BEGIN
 
 class AutoStateUpdater : public BaseDataUpdater {
-
 public:
-
-    explicit AutoStateUpdater(BAAS *baas, auto_fight_d *data);
+    explicit AutoStateUpdater(
+            BAAS* baas,
+            auto_fight_d* data
+    );
 
     void update() override;
 
@@ -30,21 +29,12 @@ public:
     void write_result_into_data() override;
 
 private:
-
-    BAASConfig feature_appear_output;
-
-    double _time_cost;
-
-    std::vector<BaseFeature*> auto_feature_ptrs;
-
+    double _time_cost = 0.0;
+    std::vector<std::reference_wrapper<const BaseFeature>> auto_features;
     cv::Mat origin_screenshot;
-
     std::optional<bool> result;
-
 };
-
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_

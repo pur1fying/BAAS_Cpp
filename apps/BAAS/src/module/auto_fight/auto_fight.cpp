@@ -762,6 +762,7 @@ void AutoFight::update_screenshot()
 {
     auto t_start = BAASChronoUtil::getCurrentTimeMS();
     baas->i_update_screenshot_array();
+    baas->reset_all_feature();
     auto t_end = BAASChronoUtil::getCurrentTimeMS();
     logger->BAASInfo("[ Screenshot ] update | Time: " + std::to_string(t_end - t_start) + "ms");
 }

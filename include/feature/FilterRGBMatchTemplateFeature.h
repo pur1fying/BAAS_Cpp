@@ -1,11 +1,12 @@
-//
-// Created by pc on 2024/8/8.
-//
+#ifndef BAAS_CPP_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_
+#define BAAS_CPP_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_
 
-#ifndef BAAS_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_
-#define BAAS_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_
+#include <memory>
+#include <string>
 
-#include "BAAS.h"
+#include <opencv2/opencv.hpp>
+
+#include "BAASExceptions.h"
 #include "BAASImageResource.h"
 #include "feature/BaseFeature.h"
 
@@ -14,57 +15,44 @@
 BAAS_NAMESPACE_BEGIN
 
 class FilterRGBMatchTemplateFeature : public BaseFeature {
-
 public:
-
-    explicit FilterRGBMatchTemplateFeature(BAASConfig* config);
+    explicit FilterRGBMatchTemplateFeature(std::unique_ptr<BAASConfig> feature_config);
 
     bool appear(
-            const BAAS* baas,
-            BAASConfig& output
-    );
+            const FeatureContext& context,
+            FeatureMatchResult& output
+    ) const override;
 
-    void show() override;
+    void show() const override;
 
-    [[nodiscard]] double self_average_cost(
-            const BAAS* baas
-    ) override;
+    [[nodiscard]] double self_average_cost(const FeatureContext& context) const override;
 
-    inline void get_template_image(const BAAS* baas, BAASImage& out) {
-        std::string resource_ptr = baas->image_resource_prefix + group_name;
-        if (resource->is_loaded(resource_ptr)) {
-            resource->get(resource_ptr, out);
-            return;
-        }
+    inline void get_template_image(
+            const FeatureContext& context,
+            BAASImage& out
+    ) const
+    {
+        const std::string resource_ptr = context.image_resource_prefix + group_name;
         resource->get(resource_ptr, out);
     }
 
 private:
-
-    std::string template_group, template_name, group_name;
-
+    std::string template_group;
+    std::string template_name;
+    std::string group_name;
     cv::Vec3b mean_rgb_diff;
-
-    double threshold;
-
+    double threshold = 0.8;
     bool check_mean_rgb = false;
 };
 
-class  FilterRGBMatchTemplateError : public std::exception {
-
+class FilterRGBMatchTemplateError : public BAASException {
 public:
-
-    explicit FilterRGBMatchTemplateError(const std::string& message) : message(message) {}
-
-    [[nodiscard]] const char *what() const noexcept override
+    explicit FilterRGBMatchTemplateError(const std::string& message)
+        : BAASException(message)
     {
-        return message.c_str();
     }
-
-private:
-
-    std::string message;
 };
+
 BAAS_NAMESPACE_END
 
-#endif //BAAS_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_
+#endif // BAAS_CPP_FEATURE_FILTERRGBMATCHTEMPLATEFEATURE_H_

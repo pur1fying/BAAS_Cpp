@@ -137,6 +137,10 @@ if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInfraTargets.cmake")
 endif()
 
+if(BUILD_APP_BAAS OR BUILD_TESTING)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAutomationTargets.cmake")
+endif()
+
 if(BUILD_APP_BAAS)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")
 endif()
@@ -157,6 +161,8 @@ endif()
 # --------------  UNIT TESTS  ----------------
 if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_subdirectory(tests/infra)
+    add_subdirectory(tests/feature)
+    add_subdirectory(tests/procedure)
 endif()
 
 baas_install_required_runtime_resources()

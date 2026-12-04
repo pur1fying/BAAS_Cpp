@@ -1,12 +1,10 @@
-//
-// Created by pc on 2024/5/29.
-//
 #ifndef BAAS_CPP_BAASIMAGERESOURCE_H_
 #define BAAS_CPP_BAASIMAGERESOURCE_H_
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
-#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -18,9 +16,8 @@
 BAAS_NAMESPACE_BEGIN
 
 struct BAASImage {
-
     BAASRectangle region;
-    uint8_t direction = 0;  // some app rotates the screen
+    std::uint8_t direction = 0;
     cv::Mat image;
     cv::Vec3b mean_rgb;
 
@@ -29,12 +26,12 @@ struct BAASImage {
             int uly,
             int lrx,
             int lry,
-            uint8_t dir
+            std::uint8_t dir
     );
 
     explicit BAASImage(
             const std::vector<int>& rg,
-            uint8_t dir
+            std::uint8_t dir
     );
 
     BAASImage() = default;
@@ -48,23 +45,19 @@ struct BAASImage {
     static constexpr auto _vec3_format = "({:>3},{:>3},{:>3})";
 };
 
-// {server}.{language}.{group}.{name}
-
 class BAASImageResource {
-
 public:
-
     static BAASImageResource* get_instance();
 
     void get(
             const std::string& resource_pointer,
-            cv::Mat &out
-    );
+            cv::Mat& out
+    ) const;
 
     void get(
             const std::string& resource_pointer,
-            BAASImage &out
-    );
+            BAASImage& out
+    ) const;
 
     void set(
             const std::string& server,
@@ -88,18 +81,18 @@ public:
 
     void clear();
 
-    void show();
+    void show() const;
 
-    bool is_loaded(
+    [[nodiscard]] bool is_loaded(
             const std::string& server,
             const std::string& language,
             const std::string& group,
             const std::string& name
     ) const;
 
-    bool is_loaded(const std::string &key) const;
+    [[nodiscard]] bool is_loaded(const std::string& key) const;
 
-    void keys(std::vector<std::string>& out);
+    void keys(std::vector<std::string>& out) const;
 
     void load(
             const std::string& server,
@@ -112,7 +105,7 @@ public:
             const std::filesystem::path& json_path
     );
 
-    static std::string resource_pointer(
+    static inline std::string resource_pointer(
             const std::string& server,
             const std::string& language,
             const std::string& group,
@@ -122,7 +115,7 @@ public:
         return server + "." + language + "." + group + "." + name;
     }
 
-    inline static std::string resource_pointer(
+    static inline std::string resource_pointer(
             const std::string& prefix,
             const std::string& group,
             const std::string& name
@@ -147,16 +140,14 @@ public:
     );
 
 private:
-
     static BAASImageResource* instance;
 
     BAASImageResource();
 
     std::map<std::string, BAASImage> images;
 
-    std::mutex resource_mutex;
+    mutable std::shared_mutex resource_mutex;
 };
-
 
 class GetResourceError : public BAASException {
 public:

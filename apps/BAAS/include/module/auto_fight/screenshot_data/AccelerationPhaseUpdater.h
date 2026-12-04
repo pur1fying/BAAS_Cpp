@@ -1,11 +1,8 @@
-//
-// Created by pc on 2025/4/24.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_ACCELERATIONPHASEUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_ACCELERATIONPHASEUPDATER_H_
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,10 +13,11 @@
 BAAS_NAMESPACE_BEGIN
 
 class AccelerationPhaseUpdater : public BaseDataUpdater {
-
 public:
-
-    explicit AccelerationPhaseUpdater(BAAS *baas, auto_fight_d *data);
+    explicit AccelerationPhaseUpdater(
+            BAAS* baas,
+            auto_fight_d* data
+    );
 
     void update() override;
 
@@ -32,19 +30,12 @@ public:
     void write_result_into_data() override;
 
 private:
-
-    BAASConfig feature_appear_output;
-
-    double _time_cost;
-
-    std::vector<BaseFeature*> acc_feature_ptrs;
-
+    double _time_cost = 0.0;
+    std::vector<std::reference_wrapper<const BaseFeature>> acc_features;
     cv::Mat origin_screenshot;
-
-    std::optional<uint8_t>   result;
-
+    std::optional<std::uint8_t> result;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_ACCELERATIONPHASEUPDATER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_ACCELERATIONPHASEUPDATER_H_

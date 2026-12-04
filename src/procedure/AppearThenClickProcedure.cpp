@@ -1,264 +1,274 @@
-//
-// Created by pc on 2024/8/10.
-//
-
-
 #include "procedure/AppearThenClickProcedure.h"
 
-#include "BAAS.h"
-#include "utils/BAASChronoUtil.h"
+#include <cassert>
+#include <cstddef>
+#include <map>
+#include <queue>
+#include <utility>
 
-using namespace std;
-using namespace nlohmann;
-
-/*
-  example:
-  {
-    "UI-GO-TO_main_page": {
-        "procedure_type": 0,        // 0: AppearThenClickProcedure
-        "ends": "UI-AT_main_page",  // end feature (string or array)
-        "max_stuck_time": 30,       // 30s didn't find any feature throw error
-        "max_click_times": 30,      // 30 times click between two features throw error
-        "show_log": false,          // show feature compare log
-        "possibles": [              // array  list all features to click
-               ["UI-AT_restart_login-bonus", 360, 720, 1.0,      0.0,      0.0,       5,      0,             1,    5,    ]
-            // [feature_name ,               x,   y  , interval, pre_wait, post_wait, count, click_interval, type, offset]
-        ],
-        "tentative_click": [true, 640, 360, 10]  // click (640, 360) when 10s didn't find any feature
-     }
-  }
- *
- * }
- *
- */
+#include "BAASExceptions.h"
 
 BAAS_NAMESPACE_BEGIN
 
-AppearThenClickProcedure::AppearThenClickProcedure(
-        BAAS* baas,
-        const BAASConfig& possible_features
-) : BaseProcedure(baas, possible_features)
-{
-    json end = possible_feature.getJson("ends");
+namespace {
 
-    if (end.is_array() or end.is_object()) { for (auto &i: end) if (i.is_string())end_feature_names.push_back(i); }
-    else if (end.is_string()) { end_feature_names.push_back(end); }
+struct ExecutionState {
+    std::string last_clicked_feature_name;
+    long long last_clicked_time = 0;
+    long long start_time = 0;
+    long long last_appeared_time = 0;
+    long long last_tentative_click_time = 0;
+    std::queue<std::string> last_clicked;
+    std::map<std::string, int> last_clicked_counter;
+    std::pair<std::pair<std::string, int>, std::pair<std::string, int>> last_clicked_pair_counter;
+};
 
-    json possible = possible_feature.getJson("possibles", json::array());
-    if (possible.is_array())
-        for (auto &i: possible)
-            if (i.is_array() && i.size() >= 3) {
-                possibles.push_back(_get_click_param(BAASConfig(i, logger)));
-                possibles_feature_names.push_back(possibles[possibles.size() - 1].description);
-            }
-    max_stuck_time = (long long)(possible_feature.getDouble("max_stuck_time", 20) * 1000);
-    max_click = possible_feature.getInt("max_click_times", 20);
-    max_execute_time = (long long)(possible_feature.getDouble("max_execute_time", 6000) * 1000);
-    enable_tentative_click = possible_feature.getBool("/tentative_click/0", false);
-    if (enable_tentative_click) {
-        tentative_click_x = possible_feature.getInt("/tentative_click/1", 640);
-        tentative_click_y = possible_feature.getInt("/tentative_click/2", 360);
-        tentative_click_stuck_time = (long long)(possible_feature.getDouble("/tentative_click/3", 10.0)*1000);
-    }
-}
-
-void AppearThenClickProcedure::implement(
-        BAASConfig &output,
-        bool skip_first_screenshot
+void pop_last_clicked_queue(
+        ExecutionState& state,
+        int max_size
 )
 {
-    last_clicked_pair_counter.first.second = 0;
-    last_clicked_pair_counter.second.second = 0;
-    last_clicked_counter.clear();
-    output.clear();
-
-    start_time = BAASChronoUtil::getCurrentTimeMS();
-    last_appeared_time = start_time;
-    last_tentative_click_time = start_time;
-
-    while (baas->is_running()) {
-
-        if (!skip_first_screenshot) {
-            baas->update_screenshot_array();
-            baas->reset_all_feature();
-//            wait_loading();
-        }
-        else skip_first_screenshot = false;
-
-        this_round_start_time = BAASChronoUtil::getCurrentTimeMS();
-        if (this_round_start_time - start_time >= max_execute_time) {
-            logger->hr("Max execute time " + to_string(max_execute_time) + "ms reached.");
-            logger->BAASError("Looking for End features : ");
-            logger->BAASError(end_feature_names);
-            logger->BAASError("Looking for Possible features : ");
-            logger->BAASError(possibles_feature_names);
-            throw GameStuckError("Max execute time reached.");
-        }
-
-        if (this_round_start_time - last_appeared_time >= max_stuck_time) {
-            logger->hr(to_string(max_stuck_time) + "ms didn't find any feature, assume game stuck.");
-            logger->BAASError("Looking for End features : ");
-            logger->BAASError(end_feature_names);
-            logger->BAASError("Looking for Possible features : ");
-            logger->BAASError(possibles_feature_names);
-            throw GameStuckError("Game stuck.");
-        }
-
-        if (enable_tentative_click && (this_round_start_time - last_tentative_click_time >= tentative_click_stuck_time)) {
-            baas->click(tentative_click_x, tentative_click_y, 1, 1, 5, 0.0, 0.0, 0.0, "Tentative Click");
-            last_tentative_click_time = BAASChronoUtil::getCurrentTimeMS();
-        }
-
-        for (const auto & end_feature_name : end_feature_names) {
-            current_comparing_feature_name = end_feature_name;
-            if (baas->feature_appear(current_comparing_feature_name, temp_output, show_log)) {
-                logger->BAASInfo("End [ " + current_comparing_feature_name + " ]. ");
-                output.insert("end", current_comparing_feature_name);
-                return;
+    assert(max_size >= 0);
+    while (static_cast<int>(state.last_clicked.size()) > max_size) {
+        const std::string& front_name = state.last_clicked.front();
+        auto it = state.last_clicked_counter.find(front_name);
+        if (it != state.last_clicked_counter.end()) {
+            --it->second;
+            if (it->second <= 0) {
+                state.last_clicked_counter.erase(it);
             }
         }
+        state.last_clicked.pop();
+    }
+}
 
-        for (int i = 0; i < possibles.size(); i++) {
-            current_comparing_feature_name = possibles_feature_names[i];
-            if (baas->feature_appear(current_comparing_feature_name, temp_output, show_log)) {
-                logger->BAASInfo("Feature [ " + possibles_feature_names[i] + " ] appeared. ");
-                last_appeared_feature_name = possibles_feature_names[i];
-                last_appeared_time = BAASChronoUtil::getCurrentTimeMS();
-                solve_feature_action_click(i);
-                last_tentative_click_time = last_appeared_time;
-                break;
-            }
+void insert_last_clicked_queue(
+        ExecutionState& state,
+        const std::string& feature_name,
+        int max_click,
+        BAASLogger* log
+)
+{
+    state.last_clicked.push(feature_name);
+    ++state.last_clicked_counter[feature_name];
+
+    auto& first_slot = state.last_clicked_pair_counter.first;
+    auto& second_slot = state.last_clicked_pair_counter.second;
+
+    if (first_slot.first.empty() && second_slot.first.empty()) {
+        first_slot.first = feature_name;
+        first_slot.second = 1;
+    } else if (!first_slot.first.empty() && second_slot.first.empty()) {
+        if (first_slot.first != feature_name) {
+            second_slot.first = feature_name;
+            second_slot.second = 1;
+        } else {
+            ++first_slot.second;
         }
+    } else if (first_slot.first != feature_name && second_slot.first != feature_name) {
+        first_slot.first = feature_name;
+        first_slot.second = 1;
+        second_slot.first.clear();
+        second_slot.second = 0;
+    } else if (first_slot.first == feature_name) {
+        ++first_slot.second;
+    } else if (second_slot.first == feature_name) {
+        ++second_slot.second;
     }
-}
 
-
-void AppearThenClickProcedure::wait_loading()
-{
-    long long t_loading;
-    baas->update_screenshot_array();
-    long long start = BAASChronoUtil::getCurrentTimeMS();
-    string zero, ld;
-    while (baas->is_running()) {
-        if (BAASFeature::reset_then_feature_appear(baas, "common_loading_appear")) {
-            t_loading = BAASChronoUtil::getCurrentTimeMS() - start;
-            ld = to_string(t_loading);
-            zero = string(6 - ld.length(), ' ');
-            if (ld.length() <= 6)
-                zero += ld;
-            logger->BAASInfo("Loading :" + zero + "ms");
-            if (t_loading >= 20000 && baas->get_screenshot()->get_interval() < 1) {
-                logger->BAASInfo("Loading too long, add screenshot interval to 1s.");
-                baas->get_screenshot()->set_interval(1);
-            }
-            baas->update_screenshot_array();
-        } else break;
-    }
-}
-
-void AppearThenClickProcedure::clear_possibles()
-{
-    possibles.clear();
-    possibles_feature_names.clear();
-}
-
-
-void AppearThenClickProcedure::solve_feature_action_click(int index)
-{
-    _click_param& param = possibles[index];
-
-    // click p check
-    if (param.x < 0 || param.y < 0) return;
-
-    // interval
-    if (last_clicked_feature_name == last_appeared_feature_name &&
-        (int(BAASChronoUtil::getCurrentTimeMS() - last_clicked_time) < param.interval))
-        return;
-
-    baas->click(
-            param.x,
-            param.y,
-            param.count,
-            param.type,
-            param.offset,
-            param.click_interval,
-            param.pre_wait,
-            param.post_wait,
-            param.description
-    );
-
-    insert_last_clicked_queue(last_appeared_feature_name);  // this clicked
-    pop_last_clicked_queue(max_click);                      // pop last clicked and check max click
-
-    last_clicked_time = BAASChronoUtil::getCurrentTimeMS();
-    last_clicked_feature_name = last_appeared_feature_name;
-}
-
-
-void AppearThenClickProcedure::pop_last_clicked_queue(int size)
-{
-    assert(size >= 0);
-    int q_size = int(last_clicked.size());
-    while (q_size > size) {
-        last_clicked_counter[last_clicked.front()]--;
-        if (last_clicked_counter[last_clicked.front()] == 0) last_clicked_counter.erase(last_clicked.front());
-        last_clicked.pop();
-        q_size = int(last_clicked.size());
-    }
-}
-
-void AppearThenClickProcedure::insert_last_clicked_queue(string &feature_name)
-{
-    last_clicked.push(feature_name);
-    last_clicked_counter[feature_name]++;
-    if (last_clicked_pair_counter.first.first.empty() && last_clicked_pair_counter.second.first.empty()) { // both are empty
-        last_clicked_pair_counter.first.first = feature_name;
-        last_clicked_pair_counter.first.second = 1;
-    } else if (!last_clicked_pair_counter.first.first.empty() && last_clicked_pair_counter.second.first.empty()) { // first is not empty, second is empty
-        if (last_clicked_pair_counter.first.first != feature_name) {
-            last_clicked_pair_counter.second.first = feature_name;
-            last_clicked_pair_counter.second.second = 1;
+    if (first_slot.second + second_slot.second >= max_click) {
+        if (log != nullptr) {
+            log->BAASInfo(
+                    std::to_string(max_click) + " Clicks Between : " +
+                    first_slot.first + " and " + second_slot.first
+            );
         }
-    } else if (last_clicked_pair_counter.first.first != feature_name
-                && last_clicked_pair_counter.second.first !=feature_name) {  // 3rd feature appear
-        last_clicked_pair_counter.first.first.clear();
-        last_clicked_pair_counter.second.first.clear();
-    } else if (last_clicked_pair_counter.first.first == feature_name
-                || last_clicked_pair_counter.second.first ==feature_name) { // equal to first or second
-        if (last_clicked_pair_counter.first.first == feature_name) {
-            last_clicked_pair_counter.first.second++;
-        } else if (last_clicked_pair_counter.second.first == feature_name) {
-            last_clicked_pair_counter.second.second++;
-        }
-    }
-
-    if (last_clicked_pair_counter.first.second + last_clicked_pair_counter.second.second >= max_click) {
-        logger->BAASInfo(
-                to_string(max_click) + " Clicks Between : " +
-                last_clicked_pair_counter.first.first + " and " +
-                last_clicked_pair_counter.second.first
-        );
         throw TooManyClicksBetweenTwoClicksError("Too Many clicks between two features.");
     }
 }
 
-void AppearThenClickProcedure::clear_resource()
+} // namespace
+
+AppearThenClickProcedure::AppearThenClickProcedure(std::unique_ptr<BAASConfig> in_possible_features)
+    : BaseProcedure(std::move(in_possible_features))
 {
-    clear_possibles();
-    pop_last_clicked_queue(0);
+    nlohmann::json ends = possible_feature->getJson("ends");
+    if (ends.is_array() || ends.is_object()) {
+        for (const auto& item : ends) {
+            if (item.is_string()) {
+                end_feature_names.push_back(item.get<std::string>());
+            }
+        }
+    } else if (ends.is_string()) {
+        end_feature_names.push_back(ends.get<std::string>());
+    }
 
-    last_appeared_feature_name.clear();
-    last_clicked_feature_name.clear();
+    nlohmann::json possible_list = possible_feature->getJson("possibles", nlohmann::json::array());
+    if (possible_list.is_array()) {
+        for (const auto& entry : possible_list) {
+            if (entry.is_array() && entry.size() >= 3) {
+                possibles.push_back(_get_click_param(BAASConfig(entry, BAASGlobalLogger)));
+                possibles_feature_names.push_back(possibles.back().description);
+            }
+        }
+    }
 
-    last_appeared_time = 0;
-    last_clicked_time = 0;
+    max_stuck_time = static_cast<long long>(possible_feature->getDouble("max_stuck_time", 20.0) * 1000.0);
+    max_click = possible_feature->getInt("max_click_times", 20);
+    max_execute_time =
+            static_cast<long long>(possible_feature->getDouble("max_execute_time", 6000.0) * 1000.0);
 
-    last_clicked_pair_counter.first.first.clear();
-    last_clicked_pair_counter.second.first.clear();
+    enable_tentative_click = possible_feature->getBool("/tentative_click/0", false);
+    if (enable_tentative_click) {
+        tentative_click_x = possible_feature->getInt("/tentative_click/1", 640);
+        tentative_click_y = possible_feature->getInt("/tentative_click/2", 360);
+        tentative_click_stuck_time =
+                static_cast<long long>(possible_feature->getDouble("/tentative_click/3", 10.0) * 1000.0);
+    }
+}
 
-    current_comparing_feature_name.clear();
+void AppearThenClickProcedure::implement(
+        ProcedureContext& context,
+        ProcedureResult& result,
+        const ProcedurePatch* patch,
+        bool skip_first_screenshot
+) const
+{
+    result.clear();
 
-    temp_output.clear();
+    const long long effective_max_execute_time =
+            (patch != nullptr && patch->max_execute_time_sec.has_value())
+                    ? static_cast<long long>(*patch->max_execute_time_sec * 1000.0)
+                    : max_execute_time;
+
+    bool effective_tentative_enable = enable_tentative_click;
+    int effective_tentative_x = tentative_click_x;
+    int effective_tentative_y = tentative_click_y;
+    long long effective_tentative_stuck_ms = tentative_click_stuck_time;
+    if (patch != nullptr && patch->tentative_click.has_value()) {
+        effective_tentative_enable = patch->tentative_click->enable;
+        effective_tentative_x = patch->tentative_click->x;
+        effective_tentative_y = patch->tentative_click->y;
+        effective_tentative_stuck_ms =
+                static_cast<long long>(patch->tentative_click->interval_sec * 1000.0);
+    }
+
+    BAASLogger* log = context.logger();
+    const bool show_log = context.show_compare_log();
+
+    ExecutionState state;
+    state.start_time = context.now_ms();
+    state.last_appeared_time = state.start_time;
+    state.last_tentative_click_time = state.start_time;
+
+    FeatureMatchResult match_output;
+    bool skip_screenshot = skip_first_screenshot;
+
+    while (context.is_running()) {
+        if (!skip_screenshot) {
+            context.update_screenshot_and_reset_features();
+        } else {
+            skip_screenshot = false;
+        }
+
+        const long long this_round_start_time = context.now_ms();
+        if (this_round_start_time - state.start_time >= effective_max_execute_time) {
+            if (log != nullptr) {
+                log->hr("Max execute time " + std::to_string(effective_max_execute_time) + "ms reached.");
+                log->BAASError("Looking for End features : ");
+                log->BAASError(end_feature_names);
+                log->BAASError("Looking for Possible features : ");
+                log->BAASError(possibles_feature_names);
+            }
+            throw GameStuckError("Max execute time reached.");
+        }
+
+        if (this_round_start_time - state.last_appeared_time >= max_stuck_time) {
+            if (log != nullptr) {
+                log->hr(
+                        std::to_string(max_stuck_time) +
+                        "ms didn't find any feature, assume game stuck."
+                );
+                log->BAASError("Looking for End features : ");
+                log->BAASError(end_feature_names);
+                log->BAASError("Looking for Possible features : ");
+                log->BAASError(possibles_feature_names);
+            }
+            throw GameStuckError("Game stuck.");
+        }
+
+        if (effective_tentative_enable &&
+            (this_round_start_time - state.last_tentative_click_time >= effective_tentative_stuck_ms)) {
+            context.click(
+                    effective_tentative_x,
+                    effective_tentative_y,
+                    1,
+                    1,
+                    5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "Tentative Click"
+            );
+            state.last_tentative_click_time = context.now_ms();
+        }
+
+        for (const auto& end_feature_name : end_feature_names) {
+            if (context.feature_appear(end_feature_name, match_output, show_log)) {
+                if (log != nullptr) {
+                    log->BAASInfo("End [ " + end_feature_name + " ]. ");
+                }
+                result.matched_end_feature = end_feature_name;
+                return;
+            }
+        }
+
+        for (std::size_t i = 0; i < possibles.size(); ++i) {
+            const std::string& candidate_name = possibles_feature_names[i];
+            if (context.feature_appear(candidate_name, match_output, show_log)) {
+                if (log != nullptr) {
+                    log->BAASInfo("Feature [ " + candidate_name + " ] appeared. ");
+                }
+                const long long appeared_now = context.now_ms();
+                state.last_appeared_time = appeared_now;
+                state.last_tentative_click_time = appeared_now;
+
+                const _click_param& param = possibles[i];
+                int click_x = param.x;
+                int click_y = param.y;
+                if (i == 0 && patch != nullptr && patch->override_first_possible_point.has_value()) {
+                    click_x = patch->override_first_possible_point->x;
+                    click_y = patch->override_first_possible_point->y;
+                }
+
+                if (click_x >= 0 && click_y >= 0) {
+                    const bool within_throttle =
+                            (state.last_clicked_feature_name == candidate_name) &&
+                            ((context.now_ms() - state.last_clicked_time) < param.interval);
+                    if (!within_throttle) {
+                        context.click(
+                                click_x,
+                                click_y,
+                                param.count,
+                                param.type,
+                                param.offset,
+                                param.click_interval,
+                                param.pre_wait,
+                                param.post_wait,
+                                param.description
+                        );
+
+                        insert_last_clicked_queue(state, candidate_name, max_click, log);
+                        pop_last_clicked_queue(state, max_click);
+
+                        state.last_clicked_time = context.now_ms();
+                        state.last_clicked_feature_name = candidate_name;
+                    }
+                }
+                break;
+            }
+        }
+    }
 }
 
 _click_param AppearThenClickProcedure::_get_click_param(const BAASConfig& parameters)
@@ -267,17 +277,14 @@ _click_param AppearThenClickProcedure::_get_click_param(const BAASConfig& parame
     ret.description = parameters.getString("/0");
     ret.x = parameters.getInt("/1");
     ret.y = parameters.getInt("/2");
-    ret.interval = ( long long )(parameters.getDouble("/3", 0.0) * 1000);
+    ret.interval = static_cast<long long>(parameters.getDouble("/3", 0.0) * 1000.0);
     ret.pre_wait = parameters.getDouble("/4", 0.0);
     ret.post_wait = parameters.getDouble("/5", 0.0);
     ret.count = parameters.getInt("/6", 1);
     ret.click_interval = parameters.getDouble("/7", 0.0);
-    ret.type = parameters.getInt("/8", 1);
+    ret.type = static_cast<std::uint8_t>(parameters.getInt("/8", 1));
     ret.offset = parameters.getInt("/9", 5);
-
     return ret;
 }
 
-
 BAAS_NAMESPACE_END
-
