@@ -1,145 +1,265 @@
-//
-// Created by pc on 2024/5/27.
-//
 #include "device/BAASAdbUtils.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <thread>
+
 #include "BAASLogger.h"
+#include "device/BAASConnectionAttr.h"
 #include "device/utils.h"
-#include "BAASExceptions.h"
-#include "utils/BAASSystemUtil.h"
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASStringUtil.h"
-
-using namespace std;
+#include "utils/BAASSystemUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-const string Network::TCP = "tcp";
-const string Network::UNIX = "unix";
-const string Network::DEV = "dev";
-const string Network::LOCAL = "local";
-const string Network::LOCAL_RESERVED = "localreserved";
-const string Network::LOCAL_FILESYSTEM = "localfilesystem";
-const string Network::LOCAL_ABSTRACT = "localabstract";
+namespace {
 
-// Connection
+constexpr const char* kAdbOkay = "OKAY";
+constexpr const char* kAdbFail = "FAIL";
+constexpr const char* kAdbStat = "STAT";
+
+struct ScopedSocket {
+    BAASSocket_t fd = INVALID_SOCKET;
+
+    explicit ScopedSocket(BAASSocket_t s = INVALID_SOCKET) noexcept
+        : fd(s)
+    {
+    }
+
+    ~ScopedSocket()
+    {
+        if (fd != INVALID_SOCKET) {
+            close_socket(fd);
+        }
+    }
+
+    ScopedSocket(const ScopedSocket&) = delete;
+    ScopedSocket& operator=(const ScopedSocket&) = delete;
+
+    [[nodiscard]] BAASSocket_t release() noexcept
+    {
+        BAASSocket_t out = fd;
+        fd = INVALID_SOCKET;
+        return out;
+    }
+};
+
+void apply_recv_timeout(
+        BAASSocket_t sock,
+        double timeout_ms
+) noexcept
+{
+#ifdef _WIN32
+    const DWORD win_timeout = timeout_ms > 0.0 ? static_cast<DWORD>(timeout_ms) : 0;
+    setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&win_timeout),
+            sizeof(win_timeout)
+    );
+#elif UNIX_LIKE_PLATFORM
+    struct timeval tv{};
+    const long long total_us = timeout_ms > 0.0 ? static_cast<long long>(timeout_ms * 1000.0) : 0;
+    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(total_us / 1000000LL);
+    tv.tv_usec = static_cast<decltype(tv.tv_usec)>(total_us % 1000000LL);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+} // namespace
+
+const std::string Network::TCP = "tcp";
+const std::string Network::UNIX = "unix";
+const std::string Network::DEV = "dev";
+const std::string Network::LOCAL = "local";
+const std::string Network::LOCAL_RESERVED = "localreserved";
+const std::string Network::LOCAL_FILESYSTEM = "localfilesystem";
+const std::string Network::LOCAL_ABSTRACT = "localabstract";
+
 bool BAASAdbConnection::checkServer(
-        std::string& host,
-        std::string& port
+        const std::string& host,
+        const std::string& port
 )
 {
-    BAASSocket_t connection = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in serverAddr{};
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(atoi(port.c_str()));
-    inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr);
-    if (connect(connection, (sockaddr *) &serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) return false;
-    close_socket(connection);
-    return true;
-}
-
-BAASAdbConnection::BAASAdbConnection()
-{
-
+    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (sock.fd == INVALID_SOCKET) {
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<unsigned short>(std::atoi(port.c_str())));
+    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    return connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR;
 }
 
 BAASAdbConnection::BAASAdbConnection(
-        const string& host,
-        const string& port,
+        const std::string& host,
+        const std::string& port,
         double socket_timeout
 )
+    : host(host),
+      port(port),
+      serial(host + ":" + port),
+      socket_timeout(socket_timeout)
 {
-    this->host = host;
-    this->port = port;
-    this->serial = host + ":" + port;
-    this->socket_timeout = socket_timeout;
-    this->connection = safeCreateSocket();
+    connection = safeCreateSocket();
 }
 
 BAASAdbConnection::BAASAdbConnection(
-        const string& serial,
+        const std::string& serial,
         double socket_timeout
 )
+    : serial(serial),
+      socket_timeout(socket_timeout)
 {
-    pair<string, string> hostPort = serialToHostPort(serial);
-    if (hostPort.first.empty() || hostPort.second.empty())
+    const auto hostPort = serialToHostPort(serial);
+    if (hostPort.first.empty() || hostPort.second.empty()) {
         throw ValueError("Invalid serial : " + serial);
-    this->serial = serial;
-    this->host = hostPort.first;
-    this->port = hostPort.second;
-    this->socket_timeout = socket_timeout;
-    this->connection = safeCreateSocket();
+    }
+    host = hostPort.first;
+    port = hostPort.second;
+    connection = safeCreateSocket();
 }
 
-string BAASAdbConnection::readFully(int length) const
+BAASAdbConnection::BAASAdbConnection(BAASAdbConnection&& other) noexcept
+    : host(std::move(other.host)),
+      port(std::move(other.port)),
+      serial(std::move(other.serial)),
+      connection(other.connection),
+      serverAddr(other.serverAddr),
+      socket_timeout(other.socket_timeout),
+      closeSocketWhenDestruct(other.closeSocketWhenDestruct)
 {
-    int t = length;
-    int oneTimeLen;
-    string res;
+    other.connection = INVALID_SOCKET;
+    other.closeSocketWhenDestruct = false;
+}
+
+BAASAdbConnection& BAASAdbConnection::operator=(BAASAdbConnection&& other) noexcept
+{
+    if (this != &other) {
+        if (closeSocketWhenDestruct && connection != INVALID_SOCKET) {
+            close_socket(connection);
+        }
+        host = std::move(other.host);
+        port = std::move(other.port);
+        serial = std::move(other.serial);
+        connection = other.connection;
+        serverAddr = other.serverAddr;
+        socket_timeout = other.socket_timeout;
+        closeSocketWhenDestruct = other.closeSocketWhenDestruct;
+        other.connection = INVALID_SOCKET;
+        other.closeSocketWhenDestruct = false;
+    }
+    return *this;
+}
+
+BAASAdbConnection::~BAASAdbConnection()
+{
+    if (closeSocketWhenDestruct && connection != INVALID_SOCKET) {
+        close_socket(connection);
+        connection = INVALID_SOCKET;
+    }
+}
+
+std::string BAASAdbConnection::readFully(int length) const
+{
+    int remaining = length;
+    std::string res;
+    if (remaining <= 0 || connection == INVALID_SOCKET) {
+        return res;
+    }
+    res.reserve(static_cast<std::size_t>(remaining));
     char buffer[1024];
-    while (t > 0) {
-        if (t < 1024) oneTimeLen = recv(connection, buffer, t, 0);
-        else oneTimeLen = recv(connection, buffer, 1024, 0);
-        if (oneTimeLen <= 0) break;
-        string temp(buffer, oneTimeLen);
-        t -= oneTimeLen;
-        res += temp;
+    while (remaining > 0) {
+        const int chunk = remaining < 1024 ? remaining : 1024;
+        const int oneTimeLen = recv(connection, buffer, chunk, 0);
+        if (oneTimeLen <= 0) {
+            break;
+        }
+        res.append(buffer, static_cast<std::size_t>(oneTimeLen));
+        remaining -= oneTimeLen;
     }
     return res;
 }
 
-bool BAASAdbConnection::readUntilClose(string& res) const
+bool BAASAdbConnection::readUntilClose(std::string& res) const
 {
-    res = "";
-    string temp;
+    res.clear();
     while (true) {
-        temp = readFully(4096);
-        if (temp.empty()) break;
+        std::string temp = readFully(4096);
+        if (temp.empty()) {
+            break;
+        }
         res += temp;
     }
     return true;
 }
 
-bool BAASAdbConnection::sendMessage(const string& data) const
+bool BAASAdbConnection::sendMessage(const std::string& data) const
 {
-    string msgLengthHex = BAASStringUtil::int2hex(int(data.length()));
-    msgLengthHex = msgLengthHex + data;
-    send(connection, msgLengthHex.c_str(), int(msgLengthHex.length()), 0);
-    return true;
+    const std::string payload = BAASStringUtil::int2hex(static_cast<int>(data.length())) + data;
+    return send(connection, payload.c_str(), static_cast<int>(payload.length()), 0) != SOCKET_ERROR;
 }
 
 bool BAASAdbConnection::checkOKAY() const
 {
-    string data = readFully(4);
-    if (data == OKAY) return true;
-    else if (data == FAIL) throw AdbError(readAdbReturnMessage().c_str());
-    else throw AdbError("UNKNOWN ADB ERROR.");
+    const std::string data = readFully(4);
+    if (data == kAdbOkay) {
+        return true;
+    }
+    if (data == kAdbFail) {
+        throw AdbError(readAdbReturnMessage());
+    }
+    throw AdbError("UNKNOWN ADB ERROR.");
 }
 
 bool BAASAdbConnection::checkSTAT() const
 {
-    string data = readFully(4);
-    if (data == STAT) return true;
-    else if (data == FAIL) throw AdbError(readAdbReturnMessage().c_str());
-    else throw AdbError("UNKNOWN ADB ERROR.");
+    const std::string data = readFully(4);
+    if (data == kAdbStat) {
+        return true;
+    }
+    if (data == kAdbFail) {
+        throw AdbError(readAdbReturnMessage());
+    }
+    throw AdbError("UNKNOWN ADB ERROR.");
 }
 
-string BAASAdbConnection::readAdbReturnMessage() const
+std::string BAASAdbConnection::readAdbReturnMessage() const
 {
-    int length = BAASStringUtil::hex2int(readFully(4), 4);
-    string message = readFully(length);
-    return message;
+    const std::string len_hex = readFully(4);
+    if (len_hex.size() < 4) {
+        return {};
+    }
+    const int length = BAASStringUtil::hex2int(len_hex, 4);
+    return readFully(length);
 }
 
 BAASSocket_t BAASAdbConnection::createSocket()
 {
-    connection = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (sock.fd == INVALID_SOCKET) {
+        throw ConnectionError("Failed to allocate TCP socket for ADB connection.");
+    }
+    serverAddr = sockaddr_in{};
     serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(atoi(port.c_str()));
+    serverAddr.sin_port = htons(static_cast<unsigned short>(std::atoi(port.c_str())));
     inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr);
-    if (connect(connection, (sockaddr *) &serverAddr, sizeof(serverAddr)) == SOCKET_ERROR)
+    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
         throw ConnectionRefusedError();
-    setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, (char *) &socket_timeout, sizeof(socket_timeout));
+    }
+    apply_recv_timeout(sock.fd, socket_timeout);
+
+    if (closeSocketWhenDestruct && connection != INVALID_SOCKET) {
+        close_socket(connection);
+    }
+    connection = sock.release();
     return connection;
 }
 
@@ -147,58 +267,56 @@ BAASSocket_t BAASAdbConnection::safeCreateSocket()
 {
     try {
         return createSocket();
-    } catch (ConnectionRefusedError &e) {
-#ifdef _WIN32
-        BAASSystemUtil::executeCommandWithoutOutPut("adb start-server");
-#elif UNIX_LIKE_PLATFORM
-        BAASSystemUtil::executeCommandWithoutOutPut("./adb start-server");
-#endif
+    } catch (const ConnectionRefusedError&) {
+        const std::string adb_bin = BAASConnectionAttr::adb_binary();
+        const std::string cmd = "\"" + adb_bin + "\" start-server";
+        BAASSystemUtil::executeCommandWithoutOutPut(cmd);
     }
-    for (int i = 0; i < 30; i++) {
-        try { return createSocket(); }
-        catch (ConnectionRefusedError &e) { this_thread::sleep_for(chrono::milliseconds(100)); }
+
+    for (int i = 0; i < 30; ++i) {
+        try {
+            return createSocket();
+        } catch (const ConnectionRefusedError&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
+    throw ConnectionError("Failed to connect to ADB server at " + serial + " after 30 retries.");
 }
 
-BAASSocket_t BAASAdbConnection::getConnection() const
+BAASSocket_t BAASAdbConnection::getConnection() const noexcept
 {
     return connection;
 }
 
-BAASAdbConnection::~BAASAdbConnection()
+BAASSocket_t BAASAdbConnection::releaseSocket() noexcept
 {
-    if (closeSocketWhenDestruct) {
-        close_socket(connection);
-    }
+    BAASSocket_t out = connection;
+    connection = INVALID_SOCKET;
+    closeSocketWhenDestruct = false;
+    return out;
 }
 
-bool BAASAdbConnection::setCloseSocketWhenDestruct(bool state)
+bool BAASAdbConnection::setCloseSocketWhenDestruct(bool state) noexcept
 {
     closeSocketWhenDestruct = state;
     return true;
 }
 
-// BaseClient
-
-BAASAdbBaseClient::BAASAdbBaseClient()
-{
-    this->host = "127.0.0.1";
-    this->port = "5037";
-    this->serial = "127.0.0.1:5037";
-    this->socketTimeout = 3000.0;
-}
+BAASAdbBaseClient::BAASAdbBaseClient() = default;
 
 BAASAdbBaseClient::BAASAdbBaseClient(
         const std::string& serial,
         double socketTimeout
 )
+    : serial(serial),
+      socketTimeout(socketTimeout)
 {
-    auto pos = serial.find(':');
-    if (pos == std::string::npos) throw ValueError("Invalid serial : " + serial);
-    this->serial = serial;
-    this->host = serial.substr(0, pos);
-    this->port = serial.substr(pos + 1);
-    this->socketTimeout = socketTimeout;
+    const auto pos = serial.find(':');
+    if (pos == std::string::npos) {
+        throw ValueError("Invalid serial : " + serial);
+    }
+    host = serial.substr(0, pos);
+    port = serial.substr(pos + 1);
 }
 
 BAASAdbBaseClient::BAASAdbBaseClient(
@@ -206,32 +324,32 @@ BAASAdbBaseClient::BAASAdbBaseClient(
         const std::string& port,
         double socketTimeout
 )
+    : host(host),
+      port(port),
+      serial(host + ":" + port),
+      socketTimeout(socketTimeout)
 {
-    this->host = host;
-    this->port = port;
-    this->serial = host + ":" + port;
-    this->socketTimeout = socketTimeout;
 }
 
-BAASAdbConnection* BAASAdbBaseClient::makeConnection(double socketTimeout)
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseClient::makeConnection(double timeout)
 {
-    if (socketTimeout == 0) socketTimeout = this->socketTimeout;
-    return new BAASAdbConnection(host, port, socketTimeout);
+    const double effective_timeout = (timeout == 0.0) ? socketTimeout : timeout;
+    return std::make_unique<BAASAdbConnection>(host, port, effective_timeout);
 }
 
 int BAASAdbBaseClient::serverVersion()
 {
-    BAASAdbConnection conn = BAASAdbConnection(host, port, socketTimeout);
+    BAASAdbConnection conn(host, port, socketTimeout);
     conn.sendMessage("host:version");
     conn.checkOKAY();
-    string versionHex = conn.readAdbReturnMessage();
-    return BAASStringUtil::hex2int(versionHex, versionHex.length());
+    const std::string versionHex = conn.readAdbReturnMessage();
+    return BAASStringUtil::hex2int(versionHex, static_cast<int>(versionHex.length()));
 }
 
 bool BAASAdbBaseClient::serverKill()
 {
     if (BAASAdbConnection::checkServer(host, port)) {
-        BAASAdbConnection conn = BAASAdbConnection(host, port, socketTimeout);
+        BAASAdbConnection conn(host, port, socketTimeout);
         conn.sendMessage("host:kill");
         conn.checkOKAY();
     }
@@ -243,7 +361,7 @@ std::string BAASAdbBaseClient::connect(
         double timeout
 )
 {
-    BAASAdbConnection conn = BAASAdbConnection(host, port, timeout);
+    BAASAdbConnection conn(host, port, timeout);
     conn.sendMessage("host:connect:" + address);
     conn.checkOKAY();
     return conn.readAdbReturnMessage();
@@ -255,100 +373,103 @@ std::string BAASAdbBaseClient::disconnect(
 )
 {
     try {
-        BAASAdbConnection conn = BAASAdbConnection(host, port, timeout);
+        BAASAdbConnection conn(host, port, timeout);
         conn.sendMessage("host:disconnect:" + address);
         conn.checkOKAY();
         return conn.readAdbReturnMessage();
-    }
-    catch (AdbError &e) {
+    } catch (const AdbError& e) {
         return e.what();
     }
 }
 
-const std::string& BAASAdbBaseClient::getHost() const
+const std::string& BAASAdbBaseClient::getHost() const noexcept
 {
     return host;
 }
 
-const std::string& BAASAdbBaseClient::getPort() const
+const std::string& BAASAdbBaseClient::getPort() const noexcept
 {
     return port;
 }
 
-const std::string& BAASAdbBaseClient::getSerial() const
+const std::string& BAASAdbBaseClient::getSerial() const noexcept
 {
     return serial;
 }
 
-// BaseDevice
 BAASAdbBaseDevice::BAASAdbBaseDevice(
         BAASAdbBaseClient* client,
-        const string& serial,
-        const int transportId
+        const std::string& serial,
+        int transportId
 )
+    : client(client),
+      serial(serial),
+      transportId(transportId)
 {
-    this->client = client;
-    this->serial = serial;
-    this->transportId = transportId;
 }
 
-BAASAdbConnection* BAASAdbBaseDevice::openTransport(
-        const string& command = "",
+BAASAdbBaseDevice::~BAASAdbBaseDevice() = default;
+
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::openTransport(
+        const std::string& command,
         double socketTimeout
 )
 {
-    BAASAdbConnection *conn = client->makeConnection(socketTimeout);
+    auto conn = client->makeConnection(socketTimeout);
     if (!command.empty()) {
-        if (transportId != 0) conn->sendMessage("host-transport-id:" + to_string(transportId) + ":" + command);
-        else conn->sendMessage("host-serial:" + serial + ":" + command);
+        if (transportId != 0) {
+            conn->sendMessage("host-transport-id:" + std::to_string(transportId) + ":" + command);
+        } else {
+            conn->sendMessage("host-serial:" + serial + ":" + command);
+        }
         conn->checkOKAY();
     } else {
-        if (transportId != 0) conn->sendMessage("host:transport-id:" + to_string(transportId));
-        else conn->sendMessage("host:transport:" + serial);
+        if (transportId != 0) {
+            conn->sendMessage("host:transport-id:" + std::to_string(transportId));
+        } else {
+            conn->sendMessage("host:transport:" + serial);
+        }
         conn->checkOKAY();
     }
     return conn;
 }
 
-string BAASAdbBaseDevice::getCommandResult(
-        const string& command,
+std::string BAASAdbBaseDevice::getCommandResult(
+        const std::string& command,
         double socketTimeout
 )
 {
-    BAASAdbConnection *conn = openTransport(command, socketTimeout);
+    auto conn = openTransport(command, socketTimeout);
     conn->sendMessage(command);
-    string result = conn->readAdbReturnMessage();
-    delete conn;
-    return result;
+    return conn->readAdbReturnMessage();
 }
 
-string BAASAdbBaseDevice::getState(double socketTimeout)
+std::string BAASAdbBaseDevice::getState(double socketTimeout)
 {
     return getCommandResult("get-state", socketTimeout);
 }
 
-string BAASAdbBaseDevice::getSerialNo(double socketTimeout)
+std::string BAASAdbBaseDevice::getSerialNo(double socketTimeout)
 {
     return getCommandResult("get-serialno", socketTimeout);
 }
 
-string BAASAdbBaseDevice::getDevPath(double socketTimeout)
+std::string BAASAdbBaseDevice::getDevPath(double socketTimeout)
 {
     return getCommandResult("get-devpath", socketTimeout);
 }
 
-string BAASAdbBaseDevice::getFeatures(double socketTimeout)
+std::string BAASAdbBaseDevice::getFeatures(double socketTimeout)
 {
     return getCommandResult("features", socketTimeout);
 }
 
-BAASAdbConnection *BAASAdbBaseDevice::createConnection(
-        const string& network,
-        const string& address
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::createConnection(
+        const std::string& network,
+        const std::string& address
 )
 {
-    BAASAdbConnection* conn = openTransport();
-    vector<string> allNetworks = {
+    static const std::vector<std::string> allNetworks = {
             Network::TCP,
             Network::UNIX,
             Network::DEV,
@@ -357,140 +478,137 @@ BAASAdbConnection *BAASAdbBaseDevice::createConnection(
             Network::LOCAL_FILESYSTEM,
             Network::LOCAL_ABSTRACT
     };
-    if (find(allNetworks.begin(), allNetworks.end(), network) == allNetworks.end()) {
+    if (std::find(allNetworks.begin(), allNetworks.end(), network) == allNetworks.end()) {
         throw TypeError("Invalid Network type : " + network);
     }
+    auto conn = openTransport();
     conn->sendMessage(network + ":" + address);
     conn->checkOKAY();
     return conn;
 }
 
-
-BAASAdbConnection* BAASAdbBaseDevice::shellStream(
-        const string& command,
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::shellStream(
+        const std::string& command,
         double socketTimeout
 )
-{  // run shell and get stream
-    BAASAdbConnection *conn = openTransport();
+{
+    auto conn = openTransport("", socketTimeout);
     conn->sendMessage("shell:" + command);
     conn->checkOKAY();
     return conn;
 }
 
-BAASAdbConnection* BAASAdbBaseDevice::shellStream(
-        const vector<string>& commandList,
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::shellStream(
+        const std::vector<std::string>& commandList,
         double socketTimeout
 )
 {
-    string cmd;
+    std::string cmd;
     BAASStringUtil::stringJoin(commandList, " ", cmd);
     return shellStream(cmd, socketTimeout);
 }
 
 bool BAASAdbBaseDevice::shellBytes(
-        const string& command,
-        string& out,
+        const std::string& command,
+        std::string& out,
         double socketTimeout
 )
-
 {
-    BAASAdbConnection* conn = shellStream(command, socketTimeout);
+    auto conn = shellStream(command, socketTimeout);
     conn->readUntilClose(out);
-    delete conn;
     return true;
 }
 
 bool BAASAdbBaseDevice::shellBytes(
-        const vector<string>& commandList,
-        string& out,
+        const std::vector<std::string>& commandList,
+        std::string& out,
         double socketTimeout
 )
 {
-    string cmd;
+    std::string cmd;
     BAASStringUtil::stringJoin(commandList, " ", cmd);
-    shellBytes(cmd, out, socketTimeout);
-    return true;
+    return shellBytes(cmd, out, socketTimeout);
 }
 
-BAASAdbConnection *BAASAdbBaseDevice::prepareSync(
-        const string& path,
-        const string& cmd
+std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::prepareSync(
+        const std::string& path,
+        const std::string& cmd
 )
 {
-    string msg = "host:transport:" + serial;
-    auto conn = new BAASAdbConnection("127.0.0.1", "5037");
-    conn->sendMessage(msg);
+    auto conn = std::make_unique<BAASAdbConnection>("127.0.0.1", "5037");
+    conn->sendMessage("host:transport:" + serial);
     conn->checkOKAY();
     conn->sendMessage("sync:");
     conn->checkOKAY();
-    msg = cmd + BAASStringUtil::changeEndian(int(path.length())) + path;
-    send(conn->getConnection(), msg.c_str(), int(msg.length()), 0);
+    const std::string msg = cmd + BAASStringUtil::changeEndian(static_cast<int>(path.length())) + path;
+    send(conn->getConnection(), msg.c_str(), static_cast<int>(msg.length()), 0);
     return conn;
 }
 
-int BAASAdbBaseDevice::stat(const string& path)
+int BAASAdbBaseDevice::stat(const std::string& path)
 {
-    BAASAdbConnection *conn = prepareSync(path, STAT);
+    auto conn = prepareSync(path, kAdbStat);
     conn->checkSTAT();
-    string data = conn->readFully(12);
-    int temp = BAASStringUtil::binary2int(data.substr(4, 4), 4);
-    int sizeInt = BAASStringUtil::binary2int(BAASStringUtil::changeEndian(temp), 4);
-    delete conn;
-    return sizeInt;
+    const std::string data = conn->readFully(12);
+    const int temp = BAASStringUtil::binary2int(data.substr(4, 4), 4);
+    return BAASStringUtil::binary2int(BAASStringUtil::changeEndian(temp), 4);
 }
 
-
 int BAASAdbBaseDevice::push(
-        const string& src,
-        const string& dst,
-        const int mode,
+        const std::string& src,
+        const std::string& dst,
+        int mode,
         bool check
 )
 {
-    if (!(filesystem::exists(src) && filesystem::is_regular_file(src))) {
-        throw (PathError("File " + src + " not exists or not a regular file."));
+    if (!(std::filesystem::exists(src) && std::filesystem::is_regular_file(src))) {
+        throw PathError("File " + src + " not exists or not a regular file.");
     }
-    string dstPath = dst + "," + to_string(32768 | mode);
-    BAASAdbConnection* conn = prepareSync(dstPath, "SEND");
-    ifstream file(src, ios::binary);
-    int fileSize = int(filesystem::file_size(src));
+    const std::string dstPath = dst + "," + std::to_string(32768 | mode);
+    auto conn = prepareSync(dstPath, "SEND");
+    std::ifstream file(src, std::ios::binary);
+    const int fileSize = static_cast<int>(std::filesystem::file_size(src));
     char buffer[4096];
-    string head;
+
     try {
-        BAASSocket_t connection = conn->getConnection();
+        const BAASSocket_t sock = conn->getConnection();
         while (true) {
-            file.read(buffer, 4096);
-            int readSize = int(file.gcount());
+            file.read(buffer, sizeof(buffer));
+            const int readSize = static_cast<int>(file.gcount());
             if (readSize == 0) {
-                string time = BAASStringUtil::changeEndian(BAASChronoUtil::getCurrentTimeStamp());
-                head = "DONE" + time;
-                send(connection, head.c_str(), int(head.length()), 0);
+                const std::string done_head =
+                        "DONE" + BAASStringUtil::changeEndian(BAASChronoUtil::getCurrentTimeStamp());
+                send(sock, done_head.c_str(), static_cast<int>(done_head.length()), 0);
                 break;
             }
-            head = "DATA" + BAASStringUtil::changeEndian(readSize);
-            send(connection, head.c_str(), int(head.length()), 0);
-            send(connection, buffer, readSize, 0);
+            const std::string data_head = "DATA" + BAASStringUtil::changeEndian(readSize);
+            send(sock, data_head.c_str(), static_cast<int>(data_head.length()), 0);
+            send(sock, buffer, readSize, 0);
         }
         conn->checkOKAY();
         file.close();
-    } catch (AdbError &e) {
-        delete conn;
-        BAASGlobalLogger->BAASError(e.what());
-        file.close();
+    } catch (const AdbError& e) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError(e.what());
+        }
         throw AdbError("Push file failed.");
     }
+
+    conn.reset();
     if (check) {
-        int remoteSize = stat(dst);
+        const int remoteSize = stat(dst);
         if (remoteSize != fileSize) {
-            string msg = std::format("Push FAILED. Remote size: {0}, local size: {1}", remoteSize, fileSize);
-            BAASGlobalLogger->BAASError("Push file failed.");
-            delete conn;
-            file.close();
-            throw AdbError(msg.c_str());
+            const std::string msg =
+                    std::format("Push FAILED. Remote size: {0}, local size: {1}", remoteSize, fileSize);
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->BAASError("Push file failed.");
+            }
+            throw AdbError(msg);
         }
     }
-    delete conn;
-    BAASGlobalLogger->BAASInfo("Push SUCCEEDED.");
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo("Push SUCCEEDED.");
+    }
     return fileSize;
 }
 
@@ -499,91 +617,102 @@ std::string BAASAdbBaseDevice::getSerial() const
     return serial;
 }
 
-BAASAdbBaseDevice::~BAASAdbBaseDevice() = default;
-
-// Device
-
-
 BAASAdbDevice::BAASAdbDevice(
         BAASAdbBaseClient* client,
         const std::string& serial,
-        const int transportId
-) : BAASAdbBaseDevice(client, serial, transportId)
+        int transportId
+)
+    : BAASAdbBaseDevice(client, serial, transportId)
 {
-
 }
 
 BAASAdbDevice::~BAASAdbDevice() = default;
 
-// Client
-
-BAASAdbClient::BAASAdbClient() : BAASAdbBaseClient("127.0.0.1:5037", 3000.0)
+BAASAdbClient::BAASAdbClient()
+    : BAASAdbBaseClient("127.0.0.1:5037", 3000.0)
 {
+}
 
+BAASAdbClient::BAASAdbClient(
+        const std::string& serial,
+        double socketTimeout
+)
+    : BAASAdbBaseClient(serial, socketTimeout)
+{
+}
+
+BAASAdbClient::BAASAdbClient(
+        const std::string& host,
+        const std::string& port,
+        double socketTimeout
+)
+    : BAASAdbBaseClient(host, port, socketTimeout)
+{
 }
 
 void BAASAdbClient::list_device(std::vector<std::pair<std::string, int>>& devices)
 {
     devices.clear();
-    BAASAdbConnection conn = BAASAdbConnection("127.0.0.1", "5037", 3000.0);
+    BAASAdbConnection conn("127.0.0.1", "5037", 3000.0);
     conn.sendMessage("host:devices");
     conn.checkOKAY();
-    string data = conn.readAdbReturnMessage();
-    int i = 0;
-    string serial;
-    string status;
-    int length = int(data.length());
+    const std::string data = conn.readAdbReturnMessage();
+    std::size_t i = 0;
+    const std::size_t length = data.length();
+    std::string dev_serial;
+    std::string status;
     while (i < length) {
-        while (data[i] != '\t') serial += data[i++];
-        i++;
-        while (data[i] != '\n') status += data[i++];
-        i++;
-        if (status == "offline") devices.emplace_back(serial, 0);
-        else if (status == "device") devices.emplace_back(serial, 1);
-        else if (status == "unauthorized") devices.emplace_back(serial, 2);
-        else devices.emplace_back(serial, 3);
-        serial.clear();
+        while (i < length && data[i] != '\t') {
+            dev_serial += data[i++];
+        }
+        if (i < length) {
+            ++i;
+        }
+        while (i < length && data[i] != '\n') {
+            status += data[i++];
+        }
+        if (i < length) {
+            ++i;
+        }
+        if (!status.empty() && status.back() == '\r') {
+            status.pop_back();
+        }
+        if (dev_serial.empty()) {
+            status.clear();
+            continue;
+        }
+        if (status == "offline") {
+            devices.emplace_back(dev_serial, 0);
+        } else if (status == "device") {
+            devices.emplace_back(dev_serial, 1);
+        } else if (status == "unauthorized") {
+            devices.emplace_back(dev_serial, 2);
+        } else {
+            devices.emplace_back(dev_serial, 3);
+        }
+        dev_serial.clear();
         status.clear();
     }
 }
 
-std::vector<BAASAdbDevice*> BAASAdbClient::iter_device()
+std::vector<std::unique_ptr<BAASAdbDevice>> BAASAdbClient::iter_device()
 {
-    vector<BAASAdbDevice*> devices;
-    vector<pair<string, int>> dList;
+    std::vector<std::unique_ptr<BAASAdbDevice>> devices;
+    std::vector<std::pair<std::string, int>> dList;
     list_device(dList);
-    for (auto &device: dList) {
-        if (device.second == 1) {
-            auto conn = new BAASAdbDevice(this, device.first);
-            devices.push_back(conn);
+    for (const auto& entry : dList) {
+        if (entry.second == 1) {
+            devices.push_back(std::make_unique<BAASAdbDevice>(this, entry.first));
         }
     }
     return devices;
 }
 
-BAASAdbDevice* BAASAdbClient::device(const std::string& serial)
+std::unique_ptr<BAASAdbDevice> BAASAdbClient::device(const std::string& target_serial)
 {
-    return new BAASAdbDevice(this, serial);
-}
-
-BAASAdbClient::BAASAdbClient(
-        const string& serial,
-        double socketTimeout
-) : BAASAdbBaseClient(serial, socketTimeout)
-{
-
-}
-
-BAASAdbClient::BAASAdbClient(
-        const string& host,
-        const string& port,
-        double socketTimeout
-) : BAASAdbBaseClient(host, port, socketTimeout)
-{
-
+    return std::make_unique<BAASAdbDevice>(this, target_serial);
 }
 
 BAASAdbClient adb;
 
 BAAS_NAMESPACE_END
-

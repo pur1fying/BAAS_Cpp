@@ -161,7 +161,7 @@ void ObjectPositionUpdater::_init_yolo_model(const ModelResource& model)
     logger->BAASInfo("[ Model Init ]");
     auto s_t = BAASChronoUtil::getCurrentTimeMS();
     _yolo = std::make_unique<BAAS_Yolo_v8>();
-    _yolo->init_model(data->yolo_pra, &model.classes);
+    _yolo->init_model(data->yolo_pra, model.classes);
     auto e_t = BAASChronoUtil::getCurrentTimeMS();
     logger->BAASInfo("Load Model T : " + std::to_string(e_t - s_t) + "ms");
 

@@ -55,6 +55,8 @@ std::optional<bool> auto_handler::_get_fight_auto_state()
     try {
         baas->solve_procedure("fight_get_auto_state", _out, true);
         return _out.matched_end_feature == "fight_auto_on";
+    } catch (const HumanTakeOverError&) {
+        throw;
     } catch (const std::exception&) {
         return std::nullopt;
     }

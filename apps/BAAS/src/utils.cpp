@@ -27,10 +27,9 @@ void init_globals()
     log_git_info();
 
     BAASGlobalLogger->Path(BAAS_PROJECT_DIR);
-    baas_ocr = BAASOCR::get_instance();
     resource = BAASImageResource::get_instance();
     static_config = BAASStaticConfig::getStaticConfig();
-    BAASOCR::update_valid_languages();
+    BAASOCR::shared().update_valid_languages();
     BAASFeature::load();
     BAASProcedure::load();
 

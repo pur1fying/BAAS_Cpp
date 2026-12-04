@@ -23,6 +23,8 @@ public:
             std::string desc
     );
 
+    virtual ~base_handler() = default;
+
     virtual bool execute();
 
     virtual void display();

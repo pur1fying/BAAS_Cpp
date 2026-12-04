@@ -45,38 +45,6 @@ option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
 message(STATUS "BAAS_APP Use CUDA : ${BAAS_APP_USE_CUDA}")
 
 set(
-        BAAS_RUNTIME_REMAINING_SOURCES
-        "${BAAS_PROJECT_PATH}/src/BAAS.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASAdbUtils.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASConnection.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASConnectionAttr.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASLdopengl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASNemu.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/BAASScrcpyClient.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/control/AdbControl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/control/BAASControl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/control/BaseControl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/control/NemuControl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/control/ScrcpyControl.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/AdbScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/BAASScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/BaseScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/LDOpenGLScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/NemuScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/screenshot/ScrcpyScreenshot.cpp"
-        "${BAAS_PROJECT_PATH}/src/device/utils.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/AngleNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/BAASOCR.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/CrnnNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/DbNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/OcrLite.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/OcrUtils.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/clipper.cpp"
-        "${BAAS_PROJECT_PATH}/src/yolo/BAAS_yolo.cpp"
-        "${BAAS_PROJECT_PATH}/src/yolo/yolo_d.cpp"
-)
-
-set(
         BAAS_APP_MODULE_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
@@ -116,7 +84,6 @@ endif()
 add_executable(
         BAAS_APP
         main.cpp
-        ${BAAS_RUNTIME_REMAINING_SOURCES}
         ${BAAS_APP_MODULE_SOURCES}
 )
 
@@ -131,8 +98,8 @@ endif()
 target_link_libraries(
         BAAS_APP
         PRIVATE
-        BAAS::Procedure
-        BAAS::ConfigAndResource
+        BAAS::Runtime
+        BAAS::YoloEngine
         BAAS::Ipc
         BAAS::AutoFightWorkflowNative
 )

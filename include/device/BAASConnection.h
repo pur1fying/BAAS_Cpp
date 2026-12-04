@@ -1,15 +1,12 @@
-//
-// Created by pc on 2024/7/22.
-//
+#ifndef BAAS_CPP_DEVICE_BAASCONNECTION_H_
+#define BAAS_CPP_DEVICE_BAASCONNECTION_H_
 
-#ifndef BAAS_DEVICE_BAASCONNECTION_H_
-#define BAAS_DEVICE_BAASCONNECTION_H_
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "BAASConnectionAttr.h"
-
-/*
- *  [ Reference https://github.com/LmeSzinc/AzurLaneAutoScript/blob/master/module/device/connection.py ]
- */
+#include "device/BAASConnectionAttr.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -17,25 +14,25 @@ class BAASAdbConnection;
 class BAASAdbDevice;
 
 class BAASConnection : public BAASConnectionAttr {
-
 public:
+    explicit BAASConnection(
+            const DeviceConnectConfig& cfg,
+            BAASLogger* logger = nullptr
+    );
+
+    explicit BAASConnection(const BAASUserConfig& cfg);
 
     explicit BAASConnection(BAASUserConfig* cfg);
 
     explicit BAASConnection(const std::string& cfg_path);
 
-    // connect to all online devices listed by "adb device" and return serial
+    ~BAASConnection() override = default;
+
     void brute_force_connect(std::vector<std::pair<std::string, int>>& devices);
 
-    // Find available devices If serial=='auto' and only 1 device detected, use it
     void detect_device();
 
-    //    Args:
-    //        serial (str):
-    //
-    //    Returns:
-    //        str, str: `127.0.0.1:5555+{X}` and `emulator-5554+{X}`, 0 <= X <= 32
-    static std::pair<std::string, std::string> port_emu_pair_serial(const std::string& serial);
+    [[nodiscard]] static std::pair<std::string, std::string> port_emu_pair_serial(const std::string& serial);
 
     int adb_push(
             const std::string& local,
@@ -48,11 +45,11 @@ public:
 
     std::string adb_shell_bytes(const std::vector<std::string>& commandList);
 
-    BAASAdbConnection* adb_shell_stream(const std::string& command);
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> adb_shell_stream(const std::string& command);
 
-    BAASAdbConnection* adb_shell_stream(const std::vector<std::string>& commandList);
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> adb_shell_stream(const std::vector<std::string>& commandList);
 
-    BAASAdbConnection* create_connection(
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> create_connection(
             const std::string& network,
             const std::string& address
     );
@@ -80,29 +77,13 @@ public:
 
     std::string nemud_app_keep_alive();
 
-    BAASAdbDevice* adb_device();
+    [[nodiscard]] std::unique_ptr<BAASAdbDevice> adb_device();
 
-    inline int sdk_ver()
-    {
-        std::string t = adb_getprop("ro.build.version.sdk");
-        logger->BAASInfo("SDK Version : " + t);
-        try {
-            return stoi(t);
-        } catch (std::invalid_argument& e) {
-            logger->BAASWarn("Invalid SDK Version : " + t);
-            return 0;
-        }
-    }
+    int sdk_ver();
 
-    inline std::string cpu_abi()
-    {
-        std::string res = adb_getprop("ro.product.cpu.abi");
-        if (res.empty())logger->BAASError("Invalid CPU ABI : " + res);
-        if (res[res.size() - 1] == '\n') res.pop_back();
-        return res;
-    }
+    std::string cpu_abi();
 
-    bool is_avd(const std::string& serial);
+    bool is_avd(const std::string& target_serial);
 
     void check_mumu_app_keep_alive();
 
@@ -110,30 +91,33 @@ public:
 
     void list_package(std::vector<std::string>& packages);
 
-    // list package appear in static.json "valid_packages"
     void list_all_known_packages(std::vector<std::string>& packages);
 
-    // detect only "package_name" in config is auto
     void auto_detect_package();
 
-    [[nodiscard]] inline const std::string& get_package_name() const
+    [[nodiscard]] inline const std::string& get_package_name() const noexcept
     {
-        return package_name;
+        return resolved_.package_name;
     }
 
-    [[nodiscard]] inline const std::string& get_server() const
+    [[nodiscard]] inline const std::string& get_server() const noexcept
     {
-        return server;
+        return resolved_.server;
     }
 
-    [[nodiscard]] inline const std::string& get_language() const
+    [[nodiscard]] inline const std::string& get_language() const noexcept
     {
-        return language;
+        return resolved_.language;
     }
 
-    [[nodiscard]] inline const std::string emulator_folder_path() const
+    [[nodiscard]] inline const std::string& emulator_folder_path() const noexcept
     {
-        return config->getPath("/emulator/emulator_folder_path").string();
+        return resolved_.emulator_folder_path;
+    }
+
+    [[nodiscard]] inline const ResolvedDeviceInfo& resolved_info() const noexcept
+    {
+        return resolved_;
     }
 
     void detect_package();
@@ -147,18 +131,13 @@ public:
     void auto_detect_language();
 
 private:
+    void init_session();
 
     void adb_connect();
 
-    std::string package_name;
-
-    std::string activity_name;
-
-    std::string server;
-
-    std::string language;
-
+    ResolvedDeviceInfo resolved_;
 };
 
 BAAS_NAMESPACE_END
-#endif //BAAS_DEVICE_BAASCONNECTION_H_
+
+#endif // BAAS_CPP_DEVICE_BAASCONNECTION_H_

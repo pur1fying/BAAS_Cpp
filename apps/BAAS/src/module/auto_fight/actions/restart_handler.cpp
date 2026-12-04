@@ -17,7 +17,7 @@ restart_handler::restart_handler(
 
 }
 
-bool restart_handler::execute() noexcept
+bool restart_handler::execute()
 {
     logger->hr("Fight Restart");
     baas->solve_procedure("UI-GO-TO_fight_pause_page", true);

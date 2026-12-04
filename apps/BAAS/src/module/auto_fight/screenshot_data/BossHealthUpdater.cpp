@@ -24,7 +24,7 @@ BossHealthUpdater::BossHealthUpdater(
             config.current_region[2], config.current_region[3]);
     max_ocr_region = BAASRectangle(config.max_region[0], config.max_region[1],
             config.max_region[2], config.max_region[3]);
-    baas_ocr->init({ocr_model_name});
+    BAASOCR::shared().init({ocr_model_name});
 }
 
 void BossHealthUpdater::update()
@@ -66,7 +66,7 @@ constexpr std::string BossHealthUpdater::data_name()
 void BossHealthUpdater::_update_current_health()
 {
     cropped_image = BAASImageUtil::crop(origin_screenshot, current_ocr_region);
-    baas_ocr->ocr_for_single_line(
+    BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
             ocr_result,
@@ -80,7 +80,7 @@ void BossHealthUpdater::_update_current_health()
 void BossHealthUpdater::_update_max_health()
 {
     cropped_image = BAASImageUtil::crop(origin_screenshot, max_ocr_region);
-    baas_ocr->ocr_for_single_line(
+    BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
             ocr_result,
@@ -94,7 +94,7 @@ void BossHealthUpdater::_update_max_health()
 void BossHealthUpdater::_update_all()
 {
     cropped_image = BAASImageUtil::crop(origin_screenshot, ocr_region);
-    baas_ocr->ocr_for_single_line(
+    BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
             ocr_result,

@@ -32,14 +32,14 @@ BattleTimeUpdater::BattleTimeUpdater(
     ocr_model_name = config.model;
     ocr_region = BAASRectangle(config.region[0], config.region[1], config.region[2], config.region[3]);
     time_format = config.time_format;
-    baas_ocr->init({ocr_model_name});
+    BAASOCR::shared().init({ocr_model_name});
 }
 
 void BattleTimeUpdater::update()
 {
     baas->get_latest_screenshot(origin_screenshot);
     cropped_image = BAASImageUtil::crop(origin_screenshot, ocr_region);
-    baas_ocr->ocr_for_single_line(
+    BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
             cropped_image,
             ocr_result,

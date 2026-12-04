@@ -44,7 +44,7 @@ skill_handler::skill_handler(
     }
 }
 
-bool skill_handler::execute() noexcept
+bool skill_handler::execute()
 {
     _execute_prepare();
     switch (_r_op) {

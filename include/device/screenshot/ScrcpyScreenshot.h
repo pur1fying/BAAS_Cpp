@@ -1,20 +1,18 @@
-//
-// Created by pc on 2024/7/27.
-//
+#ifndef BAAS_CPP_DEVICE_SCREENSHOT_SCRCPYSCREENSHOT_H_
+#define BAAS_CPP_DEVICE_SCREENSHOT_SCRCPYSCREENSHOT_H_
 
-#ifndef BAAS_DEVICE_SCREENSHOT_SCRCPYSCREENSHOT_H_
-#define BAAS_DEVICE_SCREENSHOT_SCRCPYSCREENSHOT_H_
+#include <memory>
 
-#include "device/screenshot/BaseScreenshot.h"
 #include "device/BAASScrcpyClient.h"
-#include "BaseScreenshot.h"
+#include "device/screenshot/BaseScreenshot.h"
 
 BAAS_NAMESPACE_BEGIN
+
 class ScrcpyScreenshot : public BaseScreenshot {
-
 public:
-
     explicit ScrcpyScreenshot(BAASConnection* connection);
+
+    ~ScrcpyScreenshot() override = default;
 
     void init() override;
 
@@ -25,14 +23,9 @@ public:
     bool is_lossy() override;
 
 private:
-
-    BAASConnection* connection;
-
     std::shared_ptr<BAASScrcpyClient> client;
-
 };
 
 BAAS_NAMESPACE_END
 
-
-#endif //CONFIG_JSON_SCRCPYSCREENSHOT_H
+#endif // BAAS_CPP_DEVICE_SCREENSHOT_SCRCPYSCREENSHOT_H_

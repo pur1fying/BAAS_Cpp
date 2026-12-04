@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "ocr/BAASOcr.h"
+#include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -23,7 +23,7 @@ SkillCostUpdater::SkillCostUpdater(
         skill_cost_ocr_region.emplace_back(region[0], region[1], region[2], region[3]);
     }
     ocr_model_name = model;
-    baas_ocr->init({ocr_model_name});
+    BAASOCR::shared().init({ocr_model_name});
 }
 
 void SkillCostUpdater::display_data()
@@ -52,7 +52,7 @@ void SkillCostUpdater::update()
         if (!(data->skill_cost_update_flag & (1 << i))) continue;
 
         cropped_image = BAASImageUtil::crop(origin_screenshot, skill_cost_ocr_region[i]);
-        baas_ocr->ocr_for_single_line(
+        BAASOCR::shared().ocr_for_single_line(
                 ocr_model_name,
                 cropped_image,
                 ocr_result,

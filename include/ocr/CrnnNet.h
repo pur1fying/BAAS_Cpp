@@ -1,45 +1,39 @@
-#ifndef BAAS_OCR_CRNNNET_H_
-#define BAAS_OCR_CRNNNET_H_
+#ifndef BAAS_CPP_OCR_CRNNNET_H_
+#define BAAS_CPP_OCR_CRNNNET_H_
 
 #include <cstddef>
 #include <filesystem>
 #include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
-#include <onnxruntime/onnxruntime_cxx_api.h>
 #include <opencv2/opencv.hpp>
 
-#include "OcrStruct.h"
+#include "inference/OrtSessionRunner.h"
+#include "ocr/OcrStruct.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class CrnnNet {
 public:
-    static std::shared_ptr<CrnnNet> get_net(
-            const std::filesystem::path &model_path,
-            const std::filesystem::path &keys_path,
-            int gpu_id=-1,
-            int num_thread=4,
-            bool enable_cpu_memory_arena=false
-    );
-
-    static bool try_release_net(
-            const std::string& joined_path
-    );
+    CrnnNet();
+    ~CrnnNet() = default;
 
     static inline std::string model_key_joined_path(
-            const std::filesystem::path &model_path,
-            const std::filesystem::path &keys_path
+            const std::filesystem::path& model_path,
+            const std::filesystem::path& keys_path
     )
     {
         return model_path.string() + " | " + keys_path.string();
     }
 
-    static void try_release_all();
-
-    ~CrnnNet();
+    void configure(
+            const std::filesystem::path& model_path,
+            const std::filesystem::path& keys_path,
+            int gpu_id = -1,
+            int num_thread = 4,
+            bool enable_cpu_memory_arena = false
+    );
 
     void set_num_thread(int num_thread);
 
@@ -49,84 +43,64 @@ public:
 
     void initModel();
 
-    std::vector<TextLine> getTextLines(
-            std::vector<cv::Mat> &partImg
+    void initModel(
+            const std::filesystem::path& pathStr,
+            const std::filesystem::path& keysPath
     );
 
-    std::vector<TextLine> getTextLines(
-            std::vector<cv::Mat> &partImg,
-            const std::vector<std::string> &candidates
-    );
+    [[nodiscard]] std::vector<TextLine> getTextLines(
+            std::vector<cv::Mat>& partImg
+    ) const;
 
-    TextLine getTextLine(const cv::Mat &src);
+    [[nodiscard]] std::vector<TextLine> getTextLines(
+            std::vector<cv::Mat>& partImg,
+            const std::vector<std::string>& candidates
+    ) const;
 
-    TextLine getTextLine(
-            const cv::Mat &src,
-            const std::vector<size_t> &enabledIndexes
-    );
+    [[nodiscard]] TextLine getTextLine(const cv::Mat& src) const;
 
-    inline std::vector<Ort::Value> session_run(const Ort::Value* inputTensors)
-    {
-        return session->Run(
-                Ort::RunOptions{nullptr},
-                inputNames.data(),
-                inputTensors,
-                inputNames.size(),
-                outputNames.data(),
-                outputNames.size()
-        );
-    }
+    [[nodiscard]] TextLine getTextLine(
+            const cv::Mat& src,
+            const std::vector<std::size_t>& enabledIndexes
+    ) const;
 
     void getTextIndexes(
-            const std::vector<std::string> &characters,
-            std::vector<size_t> &enabledIndexes
-    );
+            const std::vector<std::string>& characters,
+            std::vector<std::size_t>& enabledIndexes
+    ) const;
 
-    inline const std::filesystem::path get_joined_path() const { return model_key_joined_path(modelPath, keyDictPath); }
+    [[nodiscard]] std::string get_joined_path() const
+    {
+        return model_key_joined_path(modelPath, keyDictPath);
+    }
+
 private:
+    [[nodiscard]] TextLine scoreToTextLine(
+            const std::vector<float>& outputData,
+            std::size_t h,
+            std::size_t w
+    ) const;
 
-    void initModel(
-            const std::filesystem::path &pathStr,
-            const std::filesystem::path &keysPath
-    );
-    std::filesystem::path modelPath, keyDictPath;
+    [[nodiscard]] TextLine scoreToTextLine(
+            const std::vector<float>& outputData,
+            std::size_t h,
+            std::size_t w,
+            const std::vector<std::size_t>& enabledIndexes
+    ) const;
 
-    static std::map<std::string, std::shared_ptr<CrnnNet>> nets;
+    std::filesystem::path modelPath;
+    std::filesystem::path keyDictPath;
+    OrtRunConfig run_config_;
+    OrtSessionRunner runner_;
 
-    std::unique_ptr<Ort::Session> session;
-    Ort::Env env = Ort::Env(ORT_LOGGING_LEVEL_ERROR, "CrnnNet");
-    Ort::SessionOptions sessionOptions = Ort::SessionOptions();
-
-    int numThread = 0;
-
-    std::vector<Ort::AllocatedStringPtr> inputNamesPtr;
-    std::vector<Ort::AllocatedStringPtr> outputNamesPtr;
-    std::vector<const char *> inputNames;
-    std::vector<const char *> outputNames;
-
-    const float meanValues[3] = {127.5, 127.5, 127.5};
-    const float normValues[3] = {1.0 / 127.5, 1.0 / 127.5, 1.0 / 127.5};
+    const float meanValues[3] = {127.5f, 127.5f, 127.5f};
+    const float normValues[3] = {1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f};
     const int dstHeight = 48;
 
     std::vector<std::string> keys;
-
-    std::map<std::string, size_t> character2Index;
-
-    TextLine scoreToTextLine(
-            const std::vector<float> &outputData,
-            size_t h,
-            size_t w
-    );
-
-    TextLine scoreToTextLine(
-            const std::vector<float> &outputData,
-            size_t h,
-            size_t w,
-            const std::vector<size_t> &enabledIndexes
-    );
+    std::map<std::string, std::size_t> character2Index;
 };
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_OCR_CRNNNET_H_
+#endif // BAAS_CPP_OCR_CRNNNET_H_

@@ -1,8 +1,10 @@
 #ifndef BAAS_CPP_BAAS_H_
 #define BAAS_CPP_BAAS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,15 +22,18 @@ BAAS_NAMESPACE_BEGIN
 
 class BAAS {
 public:
-    static void check_config(std::string& config_name);
+    static void check_config(const std::string& config_name);
 
     static void check_user_config(const std::string& config_name);
 
     static void write_all_default_config(const std::filesystem::path& dir);
 
-    explicit BAAS(std::string& config_name);
+    explicit BAAS(const std::string& config_name);
 
     ~BAAS();
+
+    BAAS(const BAAS&) = delete;
+    BAAS& operator=(const BAAS&) = delete;
 
     void update_screenshot_array();
 
@@ -57,53 +62,52 @@ public:
 
     [[nodiscard]] bool has_screenshot() const;
 
-    [[nodiscard]] inline bool is_running() const
+    [[nodiscard]] inline bool is_running() const noexcept
     {
-        return flag_run;
+        return flag_run.load(std::memory_order_acquire);
     }
 
-    inline BAASConnection* get_connection() const
+    inline void stop() noexcept
     {
-        return connection;
+        flag_run.store(false, std::memory_order_release);
     }
 
-    inline BAASUserConfig* get_config() const
+    [[nodiscard]] inline BAASConnection* get_connection() const noexcept
     {
-        return config;
+        return connection.get();
     }
 
-    inline BAASLogger* get_logger() const
+    [[nodiscard]] inline BAASUserConfig* get_config() const noexcept
+    {
+        return config.get();
+    }
+
+    [[nodiscard]] inline BAASLogger* get_logger() const noexcept
     {
         return logger;
     }
 
-    inline BAASScreenshot* get_screenshot() const
+    [[nodiscard]] inline BAASScreenshot* get_screenshot() const noexcept
     {
-        return screenshot;
+        return screenshot.get();
     }
 
-    inline BAASControl* get_control() const
+    [[nodiscard]] inline BAASControl* get_control() const noexcept
     {
-        return control;
+        return control.get();
     }
 
-    [[nodiscard]] inline double get_screen_ratio() const
+    [[nodiscard]] inline double get_screen_ratio() const noexcept
     {
         return screen_ratio;
     }
 
-    inline void click(
+    void click(
             BAASPoint point,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->click(point, description);
-    }
+    );
 
-    inline void click(
+    void click(
             BAASPoint point,
             int count = 1,
             std::uint8_t type = 1,
@@ -112,15 +116,9 @@ public:
             double pre_wait = 0.0,
             double post_wait = 0.0,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->click(point, count, type, offset, click_interval, pre_wait, post_wait, description);
-    }
+    );
 
-    inline void click(
+    void click(
             int x,
             int y,
             int count = 1,
@@ -130,26 +128,14 @@ public:
             double pre_wait = 0.0,
             double post_wait = 0.0,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->click(x, y, count, type, offset, click_interval, pre_wait, post_wait, description);
-    }
+    );
 
     void long_click(
             BAASPoint point,
             double duration,
             std::uint8_t type = 1,
             int offset = 5
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->long_click(point, duration, type, offset);
-    }
+    );
 
     void long_click(
             int x,
@@ -157,25 +143,13 @@ public:
             double duration,
             std::uint8_t type = 1,
             int offset = 5
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->long_click(x, y, duration, type, offset);
-    }
+    );
 
     void swipe(
             BAASPoint start,
             BAASPoint end,
             double duration
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->swipe(start, end, duration);
-    }
+    );
 
     void swipe(
             int x1,
@@ -183,13 +157,7 @@ public:
             int x2,
             int y2,
             double duration
-    )
-    {
-        if (!flag_run) {
-            throw HumanTakeOverError("Flag Run turned to false manually");
-        }
-        control->swipe(x1, y1, x2, y2, duration);
-    }
+    );
 
     void wait_region_static(
             const BAASRectangle& region,
@@ -233,12 +201,12 @@ public:
 
     void reset_all_feature();
 
-    [[nodiscard]] inline const std::string& get_image_resource_prefix() const
+    [[nodiscard]] inline const std::string& get_image_resource_prefix() const noexcept
     {
         return image_resource_prefix;
     }
 
-    [[nodiscard]] inline const std::string& get_rgb_feature_key() const
+    [[nodiscard]] inline const std::string& get_rgb_feature_key() const noexcept
     {
         return rgb_feature_key;
     }
@@ -268,20 +236,22 @@ public:
     );
 
 private:
+    void ensure_running() const;
+
     std::string image_resource_prefix;
     std::string rgb_feature_key;
     std::string server;
     std::string language;
     bool script_show_image_compare_log = false;
-    bool flag_run = false;
+    std::atomic<bool> flag_run{false};
     cv::Mat latest_screenshot;
     double screen_ratio = 1.0;
 
-    BAASConnection* connection = nullptr;
-    BAASUserConfig* config = nullptr;
     BAASLogger* logger = nullptr;
-    BAASScreenshot* screenshot = nullptr;
-    BAASControl* control = nullptr;
+    std::unique_ptr<BAASUserConfig> config;
+    std::unique_ptr<BAASConnection> connection;
+    std::unique_ptr<BAASScreenshot> screenshot;
+    std::unique_ptr<BAASControl> control;
     FeatureCache feature_cache_;
 };
 

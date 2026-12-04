@@ -121,12 +121,16 @@ if(BUILD_BAAS_OCR)
 endif()
 
 if(BUILD_TESTING)
-    baas_request_dependencies(opencv nlohmann_json spdlog simdutf)
+    baas_request_dependencies(opencv nlohmann_json spdlog simdutf onnxruntime)
 endif()
 
 baas_request_dependencies(nlohmann_json)
 
 baas_load_requested_dependencies()
+
+if(BUILD_TESTING AND NOT TARGET BAAS::FFmpeg)
+    find_package(baas-ffmpeg CONFIG QUIET)
+endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -135,9 +139,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/NmsBenchmark.cmake")
 
 if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInfraTargets.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInferenceTargets.cmake")
 endif()
 
-if(BUILD_APP_BAAS OR BUILD_TESTING)
+if(BUILD_APP_BAAS OR (BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android"))
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAutomationTargets.cmake")
 endif()
 
@@ -163,6 +168,7 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_subdirectory(tests/infra)
     add_subdirectory(tests/feature)
     add_subdirectory(tests/procedure)
+    add_subdirectory(tests/stage3)
 endif()
 
 baas_install_required_runtime_resources()

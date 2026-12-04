@@ -31,12 +31,12 @@ Java_com_example_myapplication_MainActivity_testONNXInit(JNIEnv* env, jobject, j
         BAAS_OCR::_init();
         std::vector<std::string> lang;
         lang.push_back("zh-cn");
-        baas::baas_ocr->init(lang);
+        baas::BAASOCR::shared().init(lang);
         cv::Mat img = cv::imread((baas::BAAS_OCR_MODEL_DIR / "test_images" / "1.jpg").string());
 
         baas::OcrResult out;
         auto t1 = std::chrono::high_resolution_clock::now();
-        baas::baas_ocr->ocr("zh-cn", img, out);
+        baas::BAASOCR::shared().ocr("zh-cn", img, out);
         auto t2 = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
         LOGD("OCR Time: %lld ms", duration);

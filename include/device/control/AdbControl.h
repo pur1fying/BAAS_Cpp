@@ -1,19 +1,15 @@
-//
-// Created by pc on 2024/7/27.
-//
+#ifndef BAAS_CPP_DEVICE_CONTROL_ADBCONTROL_H_
+#define BAAS_CPP_DEVICE_CONTROL_ADBCONTROL_H_
 
-#ifndef BAAS_DEVICE_CONTROL_ADBCONTROL_H_
-#define BAAS_DEVICE_CONTROL_ADBCONTROL_H_
-
-#include "BaseControl.h"
+#include "device/control/BaseControl.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class AdbControl : public BaseControl {
-
 public:
-
     explicit AdbControl(BAASConnection* connection);
+
+    ~AdbControl() override = default;
 
     void init() override;
 
@@ -41,4 +37,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_CONTROL_ADBCONTROL_H_
+#endif // BAAS_CPP_DEVICE_CONTROL_ADBCONTROL_H_

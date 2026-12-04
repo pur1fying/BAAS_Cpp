@@ -35,17 +35,6 @@ if (MSVC)
 endif()
 
 set(
-        BAAS_OCR_ENGINE_SOURCES
-        "${BAAS_PROJECT_PATH}/src/ocr/AngleNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/BAASOCR.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/CrnnNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/DbNet.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/OcrLite.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/OcrUtils.cpp"
-        "${BAAS_PROJECT_PATH}/src/ocr/clipper.cpp"
-)
-
-set(
         BAAS_OCR_SERVER_APP_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/server.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
@@ -56,7 +45,6 @@ if(NOT ${TARGET_OS_NAME} STREQUAL "Android")
             BAAS_ocr_server
             baas_ocr_main.cpp
             ${BAAS_OCR_SERVER_APP_SOURCES}
-            ${BAAS_OCR_ENGINE_SOURCES}
     )
 else()
     set(CMAKE_C_LINK_OPTIONS_IPO "-fuse-ld=lld")
@@ -69,9 +57,14 @@ else()
             native-lib.cpp
             "${CMAKE_CURRENT_LIST_DIR}/src/android/exports.cpp"
             ${BAAS_OCR_SERVER_APP_SOURCES}
-            ${BAAS_OCR_ENGINE_SOURCES}
     )
 endif()
+
+target_link_libraries(
+        BAAS_ocr_server
+        PRIVATE
+        BAAS::OcrEngine
+)
 
 BAAS_sub_title_LOG("BAAS_ocr_server ${TARGET_OS_NAME} Configure")
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)

@@ -1,64 +1,72 @@
-//
-// Created by pc on 2024/4/19.
-//
-#ifndef BAAS_DEVICE_BAASNEMU_H_
-#define BAAS_DEVICE_BAASNEMU_H_
+#ifndef BAAS_CPP_DEVICE_BAASNEMU_H_
+#define BAAS_CPP_DEVICE_BAASNEMU_H_
 
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Windows.h>
-#include <map>
-#include <mutex>
-#include <thread>
+
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <opencv2/opencv.hpp>
 
-#include "BAASTypes.h"
+#include "BAASExceptions.h"
 #include "BAASGlobals.h"
-#include "BAASConnection.h"
+#include "BAASTypes.h"
+#include "device/BAASConnection.h"
 
-typedef int (*nemuConnect)(
+using nemuConnect = int (*)(
         const wchar_t*,
         int
 );
 
-typedef void (*nemuDisconnect)(int);
+using nemuDisconnect = void (*)(int);
 
-typedef int (*nemuCaptureDisplay)(
+using nemuCaptureDisplay = int (*)(
         int,
         unsigned int,
         int,
-        int *,
-        int *,
-        unsigned char *
+        int*,
+        int*,
+        unsigned char*
 );
 
-typedef int (*nemuInputText)(
+using nemuInputText = int (*)(
         int,
         int,
-        const char *
+        const char*
 );
 
-typedef int (*nemuInputEventTouchDown)(
+using nemuInputEventTouchDown = int (*)(
         int,
         int,
         int,
         int
 );
 
-typedef int (*nemuInputEventTouchUp)(
+using nemuInputEventTouchUp = int (*)(
         int,
         int
 );
 
-typedef int (*nemuInputEventKeyDown)(
+using nemuInputEventKeyDown = int (*)(
         int,
         int,
         int
 );
 
-typedef int (*nemuInputEventKeyUp)(
+using nemuInputEventKeyUp = int (*)(
         int,
         int,
         int
@@ -66,30 +74,28 @@ typedef int (*nemuInputEventKeyUp)(
 
 BAAS_NAMESPACE_BEGIN
 
-class NemuIpcError : public std::exception {
+class NemuIpcError : public BAASException {
 public:
-    explicit NemuIpcError(const std::string &message) : message(message) {}
-
-    [[nodiscard]] const char *what() const noexcept override
+    explicit NemuIpcError(const std::string& message)
+        : BAASException(message)
     {
-        return message.c_str();
     }
-
-private:
-    std::string message;
 };
 
 class BAASNemu {
-
 public:
-
     static std::shared_ptr<BAASNemu> get_instance(BAASConnection* connection);
 
-    static void try_release(std::shared_ptr<BAASNemu>& nemu, bool try_disconnect=false);
+    static void try_release(
+            std::shared_ptr<BAASNemu>& nemu,
+            bool try_disconnect = false
+    );
 
     explicit BAASNemu(BAASConnection* connection);
 
-    explicit BAASNemu(std::string& installPath);
+    explicit BAASNemu(const std::string& installPath);
+
+    ~BAASNemu();
 
     void reconnect();
 
@@ -102,7 +108,7 @@ public:
     int get_resolution(
             int connectionId,
             int displayId,
-            std::pair<int, int>& resolution
+            std::pair<int, int>& out_resolution
     );
 
     void click(
@@ -150,69 +156,41 @@ public:
 
     void update_resolution();
 
-    inline std::pair<int, int> get_screen_resolution() const
+    [[nodiscard]] inline std::pair<int, int> get_screen_resolution() const noexcept
     {
         return resolution;
     }
 
 private:
-
     void init_dll();
 
+    void disconnect_locked();
+
     static const std::vector<std::string> nemu_possible_dll_path;
-
-    BAASLogger* logger;
-
-    std::string mumu_install_path;
-
-    int instance_id = -1;
-
-    int display_id = -1;
-
-    int connection_id = -1;
-
-    std::pair<int, int> resolution;
-
-    std::vector<unsigned char> pixels;
-
-    bool alive = false;
-
+    static std::mutex connections_mutex;
     static std::map<int, std::shared_ptr<BAASNemu>> connections;
 
-    HINSTANCE hDllInst= nullptr;
+    BAASLogger* logger = nullptr;
+    std::string mumu_install_path;
+    int instance_id = -1;
+    int display_id = 0;
+    int connection_id = -1;
+    std::pair<int, int> resolution = {0, 0};
+    std::vector<unsigned char> pixels;
+    HINSTANCE hDllInst = nullptr;
 
-    nemuConnect nemu_connect;
-
-    nemuDisconnect nemu_disconnect;
-
-    nemuCaptureDisplay nemu_capture_display;
-
-    nemuInputText nemu_input_text;
-
-    nemuInputEventTouchDown nemu_input_event_touch_down;
-
-    nemuInputEventTouchUp nemu_input_event_touch_up;
-
-    nemuInputEventKeyDown nemu_input_event_key_down;
-
-    nemuInputEventKeyUp nemu_input_event_key_up;
-    //
-    //    auto connection = nemu_connect(L"H:\\MuMuPlayer-12.0", 0);
-    //        if (nemu_input_event_touch_down(connection, displayId, 500, 500) != 0) {
-    //            break;
-    //        }
-    //        if (nemu_input_event_touch_up(connection, displayId)) {
-    //            break;
-    //        }
-    //    }
-    //    nemu_disconnect(connection);
-
-    /*
-    Contact down, continuous contact down will be considered as swipe
-    */
+    nemuConnect nemu_connect = nullptr;
+    nemuDisconnect nemu_disconnect = nullptr;
+    nemuCaptureDisplay nemu_capture_display = nullptr;
+    nemuInputText nemu_input_text = nullptr;
+    nemuInputEventTouchDown nemu_input_event_touch_down = nullptr;
+    nemuInputEventTouchUp nemu_input_event_touch_up = nullptr;
+    nemuInputEventKeyDown nemu_input_event_key_down = nullptr;
+    nemuInputEventKeyUp nemu_input_event_key_up = nullptr;
 };
 
 BAAS_NAMESPACE_END
 
+#endif // _WIN32
 
-#endif //BAAS_DEVICE_BAASNEMU_H_
+#endif // BAAS_CPP_DEVICE_BAASNEMU_H_

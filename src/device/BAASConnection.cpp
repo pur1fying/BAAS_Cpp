@@ -1,331 +1,452 @@
-//
-// Created by pc on 2024/7/22.
-//
-
 #include "device/BAASConnection.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <regex>
+
+#include "BAASExceptions.h"
 #include "BAASImageResource.h"
+#include "config/BAASStaticConfig.h"
 #include "config/GameServer.h"
 #include "device/BAASAdbUtils.h"
-#include "config/BAASStaticConfig.h"
-
-using namespace std;
 
 BAAS_NAMESPACE_BEGIN
 
-BAASConnection::BAASConnection(BAASUserConfig* cfg) : BAASConnectionAttr(cfg)
+BAASConnection::BAASConnection(
+        const DeviceConnectConfig& cfg,
+        BAASLogger* explicit_logger
+)
+    : BAASConnectionAttr(cfg, explicit_logger)
 {
+    init_session();
+}
+
+BAASConnection::BAASConnection(const BAASUserConfig& cfg)
+    : BAASConnectionAttr(cfg)
+{
+    init_session();
+}
+
+BAASConnection::BAASConnection(BAASUserConfig* cfg)
+    : BAASConnectionAttr(cfg)
+{
+    init_session();
+}
+
+BAASConnection::BAASConnection(const std::string& cfg_path)
+    : BAASConnectionAttr(cfg_path)
+{
+    init_session();
+}
+
+void BAASConnection::init_session()
+{
+    resolved_.emulator_folder_path = connect_cfg_.emulator_folder_path;
     detect_device();
     adb_connect();
     detect_package();
     set_server();
     set_activity();
     set_language();
-    resource->load(server, language);
+    resolved_.serial = serial;
+    if (resource != nullptr) {
+        resource->load(resolved_.server, resolved_.language);
+    }
     check_mumu_app_keep_alive();
 }
 
-BAASConnection::BAASConnection(const std::string& cfg_path) : BAASConnectionAttr(cfg_path)
+int BAASConnection::sdk_ver()
 {
-    detect_device();
-    adb_connect();
-    detect_package();
-    set_server();
-    set_activity();
-    set_language();
-    resource->load(server, language);
-    check_mumu_app_keep_alive();
+    const std::string t = adb_getprop("ro.build.version.sdk");
+    if (logger != nullptr) {
+        logger->BAASInfo("SDK Version : " + t);
+    }
+    try {
+        return std::stoi(t);
+    } catch (const std::exception&) {
+        if (logger != nullptr) {
+            logger->BAASWarn("Invalid SDK Version : " + t);
+        }
+        return 0;
+    }
+}
+
+std::string BAASConnection::cpu_abi()
+{
+    std::string res = adb_getprop("ro.product.cpu.abi");
+    if (res.empty()) {
+        if (logger != nullptr) {
+            logger->BAASError("Invalid CPU ABI : " + res);
+        }
+        return res;
+    }
+    if (res.back() == '\n') {
+        res.pop_back();
+    }
+    return res;
 }
 
 void BAASConnection::detect_device()
 {
-    logger->hr("Detect Device");
-    vector<pair<string, int>> d;
-    int n_available;
-    vector<std::string> unavailable, available;
+    if (logger != nullptr) {
+        logger->hr("Detect Device");
+    }
+    std::vector<std::pair<std::string, int>> d;
+    int n_available = 0;
+    std::vector<std::string> unavailable;
+    std::vector<std::string> available;
     for (int j = 1; j <= 2; ++j) {
         n_available = 0;
         unavailable.clear();
         available.clear();
         BAASAdbClient::list_device(d);
-        // Show available devices
-        logger->BAASInfo("Available devices are listed below, choose the one you want to run BAAS on.");
-        for (auto& i: d) {
-            if (i.second == 1) {
-                logger->BAASInfo(to_string(++n_available) + " : [ " + i.first + " ]");
-                available.push_back(i.first);
-            } else unavailable.push_back(i.first);
+        if (logger != nullptr) {
+            logger->BAASInfo("Available devices are listed below, choose the one you want to run BAAS on.");
         }
-        if (n_available == 0) logger->BAASInfo("No available device. Please check your device connection.");
-        // Show unavailable devices
-        if (!unavailable.empty()) {
-            logger->BAASWarn("Detected but unavailable devices are listed below.");
-            for (int i = 0; i < unavailable.size(); ++i) {
-                logger->BAASWarn(to_string(i + 1) + " : [ " + unavailable[i] + " ]");
+        for (const auto& item : d) {
+            if (item.second == 1) {
+                ++n_available;
+                if (logger != nullptr) {
+                    logger->BAASInfo(std::to_string(n_available) + " : [ " + item.first + " ]");
+                }
+                available.push_back(item.first);
+            } else {
+                unavailable.push_back(item.first);
             }
         }
-        // brute force connect
+        if (n_available == 0 && logger != nullptr) {
+            logger->BAASInfo("No available device. Please check your device connection.");
+        }
+        if (!unavailable.empty() && logger != nullptr) {
+            logger->BAASWarn("Detected but unavailable devices are listed below.");
+            for (std::size_t i = 0; i < unavailable.size(); ++i) {
+                logger->BAASWarn(std::to_string(i + 1) + " : [ " + unavailable[i] + " ]");
+            }
+        }
         if (serial == "auto" && n_available == 0) {
-            logger->BAASWarn("No available device found.");
+            if (logger != nullptr) {
+                logger->BAASWarn("No available device found.");
+            }
             brute_force_connect(d);
-        } else break;
+        } else {
+            break;
+        }
     }
-    // auto device detection
+
     if (serial == "auto") {
         if (n_available == 0) {
-            logger->BAASCritical(
-                    "No available device found, please set the exact serial in the config [ /emulator/serial ]."
-            );
+            if (logger != nullptr) {
+                logger->BAASCritical(
+                        "No available device found, please set the exact serial in the config [ /emulator/serial ]."
+                );
+            }
             throw RequestHumanTakeOver("No available device found.");
-        } else if (n_available == 1) {
-            logger->BAASInfo("Auto device detection found only one device, using it");
-            serial = d[0].first;
-            config->replace("/emulator/serial", serial);
-            config->save();
-        } else if (n_available == 2 && (available[0] == "127.0.0.1:7555" && available[1] == "127.0.0.1:16384") ||
-                   (available[1] == "127.0.0.1:7555" && available[0] == "127.0.0.1:16384")) {
-            logger->BAASInfo("Find Same MuMu12 Device, using it");
+        }
+        if (n_available == 1) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Auto device detection found only one device, using it");
+            }
+            serial = available[0];
+        } else if (n_available == 2 &&
+                   ((available[0] == "127.0.0.1:7555" && available[1] == "127.0.0.1:16384") ||
+                    (available[1] == "127.0.0.1:7555" && available[0] == "127.0.0.1:16384"))) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Find Same MuMu12 Device, using it");
+            }
             serial = "127.0.0.1:16384";
-            config->replace("/emulator/serial", serial);
-            config->save();
         } else {
-            logger->BAASCritical(
-                    "Multiple devices found, choose the one you want to run and fill in the config [ /emulator/serial ]."
-            );
+            if (logger != nullptr) {
+                logger->BAASCritical(
+                        "Multiple devices found, choose the one you want to run and fill in the config [ /emulator/serial ]."
+                );
+            }
             throw RequestHumanTakeOver("Multiple devices detected.");
         }
     }
-    pair<string, string> p = port_emu_pair_serial(serial);
-    // is a ldplayer, choose the current online device, LDPlayer serial jumps between `127.0.0.1:5555+{X}` and `emulator-5554+{X}`
-    if (!(p.first
-           .empty() || p.second
-                        .empty())) {
-        pair<string, int> port_device = {"", -1}, emu_device = {"", -1};
-        for (auto& i: d) {
-            if (i.first == p.first) port_device = i;
-            if (i.first == p.second) emu_device = i;
+
+    const auto p = port_emu_pair_serial(serial);
+    if (!(p.first.empty() || p.second.empty())) {
+        std::pair<std::string, int> port_device = {"", -1};
+        std::pair<std::string, int> emu_device = {"", -1};
+        for (const auto& item : d) {
+            if (item.first == p.first) {
+                port_device = item;
+            }
+            if (item.first == p.second) {
+                emu_device = item;
+            }
         }
-        // 127.0.0.1:5555 online and emulator-5554 offline
         if (port_device.second == 1 && emu_device.second == 0) {
-            logger->BAASInfo(
-                    "Find LDPlayer device serial pair [ " + port_device.first + " ] and [ " + emu_device.first +
-                    " ]"
-            );
-            logger->BAASInfo("Using the online one : port_device [ " + port_device.first + " ]");
+            if (logger != nullptr) {
+                logger->BAASInfo(
+                        "Find LDPlayer device serial pair [ " + port_device.first + " ] and [ " + emu_device.first +
+                        " ]"
+                );
+                logger->BAASInfo("Using the online one : port_device [ " + port_device.first + " ]");
+            }
             serial = port_device.first;
-        }
-            // 127.0.0.1:5555 offline and emulator-5554 online
-        else if (port_device.second == 0 && emu_device.second == 1) {
-            logger->BAASInfo(
-                    "Find LDPlayer device serial pair [ " + port_device.first + " ] and [ " + emu_device.first +
-                    " ]"
-            );
-            logger->BAASInfo("Using the online one : emu_device [ " + emu_device.first + " ]");
+        } else if (port_device.second == 0 && emu_device.second == 1) {
+            if (logger != nullptr) {
+                logger->BAASInfo(
+                        "Find LDPlayer device serial pair [ " + port_device.first + " ] and [ " + emu_device.first +
+                        " ]"
+                );
+                logger->BAASInfo("Using the online one : emu_device [ " + emu_device.first + " ]");
+            }
             serial = emu_device.first;
         } else {
-            // try to find the ld serial, if fail try paired serial
-            bool found = false;
-            for (auto& i: available) {
-                if (i == serial) {
+            const bool found = std::find(available.begin(), available.end(), serial) != available.end();
+            if (found) {
+                if (logger != nullptr) {
                     logger->BAASInfo("LDPlayer device serial [ " + serial + " ] is online.");
-                    found = true;
-                    break;
                 }
-            }
-            if (!found) {
-                logger->BAASInfo("Current serial [ " + serial + " ] is not online, try to find it's twin serial.");
+            } else {
+                if (logger != nullptr) {
+                    logger->BAASInfo("Current serial [ " + serial + " ] is not online, try to find it's twin serial.");
+                }
                 if (port_device.second == 1) {
-                    logger->BAASInfo("Twin port_serial [ " + port_device.first + " ] is online, using it.");
+                    if (logger != nullptr) {
+                        logger->BAASInfo("Twin port_serial [ " + port_device.first + " ] is online, using it.");
+                    }
                     serial = port_device.first;
                 } else if (emu_device.second == 1) {
-                    logger->BAASInfo("Twin emu_serial [ " + emu_device.first + " ] is online, using it.");
+                    if (logger != nullptr) {
+                        logger->BAASInfo("Twin emu_serial [ " + emu_device.first + " ] is online, using it.");
+                    }
                     serial = emu_device.first;
                 }
             }
         }
     }
-    // redirect 127.0.0.1:7555 --> 127.0.0.1:16xxx
+
     if (serial == "127.0.0.1:7555") {
-        vector<string> may_mumu_d;
+        std::vector<std::string> may_mumu_d;
         for (int i = 1; i <= 2; ++i) {
-            for (auto& j: available)
-                if (isMuMuFamily(j)) may_mumu_d.push_back(j);
+            may_mumu_d.clear();
+            for (const auto& j : available) {
+                if (isMuMuFamily(j)) {
+                    may_mumu_d.push_back(j);
+                }
+            }
             if (may_mumu_d.size() == 1) {
-                logger->BAASWarn("Redirect MuMu12 from [ " + serial + " ] to [ " + may_mumu_d[0] + " ]");
+                if (logger != nullptr) {
+                    logger->BAASWarn("Redirect MuMu12 from [ " + serial + " ] to [ " + may_mumu_d[0] + " ]");
+                }
                 serial = may_mumu_d[0];
-                config->replace("/emulator/serial", serial);
-                config->save();
-            } else if (may_mumu_d.size() >= 2) {
-                logger->BAASWarn("Multiple MuMu12 devices found, cannot redirect.");
                 break;
-            } else {
-                if (is_mumu_over_version_356()) {
-                    logger->BAASWarn("Device [ + " + serial + " [ is MuMu12 but corresponding port not found.");
-                    brute_force_connect(d);
-                    available.clear();
-                    logger->BAASInfo("Available devices.");
-                    for (auto& j: d)
-                        if (j.second == 1) {
-                            available.push_back(j.first);
-                            logger->BAASInfo(j.first);
-                        }
-                    if (available.empty()) logger->BAASInfo("No available device.");
+            }
+            if (may_mumu_d.size() >= 2) {
+                if (logger != nullptr) {
+                    logger->BAASWarn("Multiple MuMu12 devices found, cannot redirect.");
+                }
+                break;
+            }
+            if (is_mumu_over_version_356()) {
+                if (logger != nullptr) {
+                    logger->BAASWarn("Device [ " + serial + " ] is MuMu12 but corresponding port not found.");
+                }
+                brute_force_connect(d);
+                available.clear();
+                for (const auto& j : d) {
+                    if (j.second == 1) {
+                        available.push_back(j.first);
+                    }
                 }
             }
         }
     }
-    // if 16384 is occupied, try 16385
+
     if (is_mumu12_family()) {
         bool matched = false;
-        int device_port, this_port;
-        this_port = serial2port(serial);
-        for (auto& i: available) {
-            device_port = serial2port(i);
-            if (device_port == this_port) {
+        const int this_port = serial2port(serial);
+        for (const auto& item : available) {
+            if (serial2port(item) == this_port) {
                 matched = true;
                 break;
             }
         }
         if (!matched) {
-            logger->BAASWarn("MuMu12 device [ " + serial + " ] not online, search port near by.");
-            int diff;
-            for (auto& i: available) {
-                device_port = serial2port(i);
-                diff = abs(device_port - this_port);
+            if (logger != nullptr) {
+                logger->BAASWarn("MuMu12 device [ " + serial + " ] not online, search port near by.");
+            }
+            for (const auto& item : available) {
+                const int diff = std::abs(serial2port(item) - this_port);
                 if (diff <= 2) {
-                    logger->BAASInfo("Assume MuMu12 device serial switch from [ " + serial + " ] to [ " + i + " ]");
-                    serial = i;
+                    if (logger != nullptr) {
+                        logger->BAASInfo("Assume MuMu12 device serial switch from [ " + serial + " ] to [ " + item + " ]");
+                    }
+                    serial = item;
                     break;
                 }
             }
         }
     }
+    resolved_.serial = serial;
 }
 
 void BAASConnection::adb_connect()
 {
-    vector<pair<string, int>> d;
+    std::vector<std::pair<std::string, int>> d;
     BAASAdbClient::list_device(d);
-    for (auto& i: d) {
-        switch (i.second) {
+    for (const auto& item : d) {
+        switch (item.second) {
             case 0:
-                logger->BAASWarn("Device [ " + i.first + " ] is offline, disconnect it before connecting.");
-                adb.disconnect(i.first);
+                if (logger != nullptr) {
+                    logger->BAASWarn("Device [ " + item.first + " ] is offline, disconnect it before connecting.");
+                }
+                adb.disconnect(item.first);
                 break;
             case 1:
-                logger->BAASInfo("Find Device [ " + i.first + " ] online.");
+                if (logger != nullptr) {
+                    logger->BAASInfo("Find Device [ " + item.first + " ] online.");
+                }
                 break;
             case 2:
-                logger->BAASWarn(
-                        "Device [ " + i.first + " ] is unauthorized, please accept ADB debugging on your device."
-                );
+                if (logger != nullptr) {
+                    logger->BAASWarn(
+                            "Device [ " + item.first + " ] is unauthorized, please accept ADB debugging on your device."
+                    );
+                }
                 break;
             default:
-                logger->BAASWarn("Device [ " + i.first + " ] is having a unknown status.");
+                if (logger != nullptr) {
+                    logger->BAASWarn("Device [ " + item.first + " ] is having a unknown status.");
+                }
                 break;
         }
     }
+
     if (serial.find("emulator-") != std::string::npos) {
-        logger->BAASInfo(serial + " is an emulator-* serial, skip adb connect.");
+        if (logger != nullptr) {
+            logger->BAASInfo(serial + " is an emulator-* serial, skip adb connect.");
+        }
         return;
-    } else {
-        if (BAASStringUtil::re_match(serial, R"([a-zA-Z0-9]+$)")) {
-            logger->BAASInfo("Serial [ " + serial + " seems to be a Android serial, skip adb connect");
+    }
+    if (BAASStringUtil::re_match(serial, R"([a-zA-Z0-9]+$)")) {
+        if (logger != nullptr) {
+            logger->BAASInfo("Serial [ " + serial + " ] seems to be an Android serial, skip adb connect");
+        }
+        return;
+    }
+
+    for (int i = 1; i <= 3; ++i) {
+        const std::string msg = adb.connect(serial);
+        if (logger != nullptr) {
+            logger->BAASInfo(msg);
+        }
+        if (msg.find("connected") != std::string::npos) {
             return;
         }
-    }
-    std::string msg;
-    for (int i = 1; i <= 3; ++i) {
-        msg = adb.connect(serial);
-        logger->BAASInfo(msg);
-        if (msg.find("connected") != std::string::npos) {
-            // Connected to 127.0.0.1:59865
-            // Already connected to 127.0.0.1:59865
-            return;
-        } else if (msg.find("bad port") != std::string::npos) {
-            // adb connect 12412341
-            // bad port number '12412341'
-            logger->BAASError(msg);
+        if (msg.find("bad port") != std::string::npos) {
+            if (logger != nullptr) {
+                logger->BAASError(msg);
+            }
             throw RequestHumanTakeOver("Serial Incorrect.");
-        } else if (msg.find("10061") != std::string::npos) {
-            // No connection could be made because the target machine actively refused it. (10061)
-            // cannot connect to 127.0.0.1:134: 由于目标计算机积极拒绝，无法连接。 (10061)
-            logger->BAASError(msg);
-            logger->BAASError("No such device exists, please restart the emulator or set a correct serial.");
+        }
+        if (msg.find("10061") != std::string::npos) {
+            if (logger != nullptr) {
+                logger->BAASError(msg);
+                logger->BAASError("No such device exists, please restart the emulator or set a correct serial.");
+            }
             throw EmulatorNotRunningError("No such device exists.");
         }
     }
-    logger->BAASWarn("Failed to connect [ " + serial + " after 3 trial, assume connected.");
+    if (logger != nullptr) {
+        logger->BAASWarn("Failed to connect [ " + serial + " ] after 3 trials, assume connected.");
+    }
     detect_device();
 }
 
-void BAASConnection::brute_force_connect(vector <pair<string, int >>& devices)
+void BAASConnection::brute_force_connect(std::vector<std::pair<std::string, int>>& devices)
 {
-    logger->hr("Brute Force Connect");
+    if (logger != nullptr) {
+        logger->hr("Brute Force Connect");
+    }
     BAASAdbClient::list_device(devices);
-    for (auto& i: devices)
-        if (i.second == 1) adb.connect(i.first);
+    for (const auto& item : devices) {
+        if (item.second == 1) {
+            adb.connect(item.first);
+        }
+    }
     BAASAdbClient::list_device(devices);
 }
 
-std::pair<std::string, std::string> BAASConnection::port_emu_pair_serial(const string& serial)
+std::pair<std::string, std::string> BAASConnection::port_emu_pair_serial(const std::string& target_serial)
 {
-    int port = serial2port(serial);
-    if (serial.starts_with("127.0.0.1:") && port >= 5555 && port <= 5555 + 32)
-        return {"127.0.0.1:" + to_string(port), "emulator-" + to_string(port - 1)};
-    else if (serial.starts_with("emulator-") && port >= 5554 && port <= 5554 + 32)
-        return {"127.0.0.1:" + to_string(port + 1), "emulator-" + to_string(port)};
+    const int p = serial2port(target_serial);
+    if (target_serial.starts_with("127.0.0.1:") && p >= 5555 && p <= 5555 + 32) {
+        return {"127.0.0.1:" + std::to_string(p), "emulator-" + std::to_string(p - 1)};
+    }
+    if (target_serial.starts_with("emulator-") && p >= 5554 && p <= 5554 + 32) {
+        return {"127.0.0.1:" + std::to_string(p + 1), "emulator-" + std::to_string(p)};
+    }
     return {"", ""};
 }
 
-std::string BAASConnection::adb_shell_bytes(const string& command)
+std::string BAASConnection::adb_shell_bytes(const std::string& command)
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
-    string res;
+    BAASAdbDevice d(&adb, serial);
+    std::string res;
     d.shellBytes(command, res);
-    if (res.ends_with("\n")) res.pop_back();
+    if (res.ends_with("\n")) {
+        res.pop_back();
+    }
+    if (res.ends_with("\r")) {
+        res.pop_back();
+    }
     return res;
 }
 
-std::string BAASConnection::adb_shell_bytes(const vector <std::string>& commandList)
+std::string BAASConnection::adb_shell_bytes(const std::vector<std::string>& commandList)
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
-    string res;
+    BAASAdbDevice d(&adb, serial);
+    std::string res;
     d.shellBytes(commandList, res);
     return res;
 }
 
-std::string BAASConnection::adb_getprop(const string& name)
+std::string BAASConnection::adb_getprop(const std::string& name)
 {
-    string temp = adb_shell_bytes("getprop " + name);
-    return temp;
+    return adb_shell_bytes("getprop " + name);
 }
 
 void BAASConnection::check_mumu_app_keep_alive()
 {
-    if (!is_mumu_family()) return;
-    string res = nemud_app_keep_alive();
-    if (res.empty() || res == "false") return;
-    else if (res == "true") {
-        logger->BAASCritical("Please close the [ MuMu app_keep_alive ] option in the MuMu settings.");
+    if (!is_mumu_family()) {
+        return;
+    }
+    const std::string res = nemud_app_keep_alive();
+    if (res.empty() || res == "false") {
+        return;
+    }
+    if (res == "true") {
+        if (logger != nullptr) {
+            logger->BAASCritical("Please close the [ MuMu app_keep_alive ] option in the MuMu settings.");
+        }
         throw RequestHumanTakeOver("MuMu app_keep_alive is enabled.");
     }
-    logger->BAASWarn("Unknown nemud.app_keep_alive value : " + res);
+    if (logger != nullptr) {
+        logger->BAASWarn("Unknown nemud.app_keep_alive value : " + res);
+    }
 }
 
 std::string BAASConnection::nemud_app_keep_alive()
 {
-    std::string t = adb_getprop("nemud.app_keep_alive");
-    logger->BAASInfo("nemud.app_keep_alive : " + t);
+    const std::string t = adb_getprop("nemud.app_keep_alive");
+    if (logger != nullptr) {
+        logger->BAASInfo("nemud.app_keep_alive : " + t);
+    }
     return t;
 }
 
-bool BAASConnection::is_avd(const string& serial)
+bool BAASConnection::is_avd(const std::string& target_serial)
 {
-    pair<string, string> p = BAASConnection::port_emu_pair_serial(serial);
-    if (p.first
-         .empty())
+    const auto p = BAASConnection::port_emu_pair_serial(target_serial);
+    if (p.first.empty()) {
         return false;
+    }
     if (adb_getprop("ro.hardware").find("ranchu") != std::string::npos) {
         return true;
     }
@@ -337,140 +458,162 @@ bool BAASConnection::is_avd(const string& serial)
 
 bool BAASConnection::is_mumu_over_version_356()
 {
-    if (!nemud_app_keep_alive().empty()) return true;
-    return false;
+    return !nemud_app_keep_alive().empty();
 }
 
-void BAASConnection::list_package(vector <std::string>& packages)
+void BAASConnection::list_package(std::vector<std::string>& packages)
 {
-    logger->BAASInfo("Get Package List");
-    // faster : 10ms
-    string res = adb_shell_bytes(R"(pm list packages)");
+    if (logger != nullptr) {
+        logger->BAASInfo("Get Package List");
+    }
+    std::string res = adb_shell_bytes(R"(pm list packages)");
     BAASStringUtil::re_find_all(res, R"(package:([^\s]+))", packages);
-    if (!packages.empty()) return;
-    // slower ,but list system packages : 200 - 500ms
+    if (!packages.empty()) {
+        return;
+    }
     res = adb_shell_bytes(R"(dumpsys package | grep "Package \[")");
     BAASStringUtil::re_find_all(res, R"(Package \[([^\]]+)\])", packages);
 }
 
-void BAASConnection::list_all_known_packages(vector <std::string>& packages)
+void BAASConnection::list_all_known_packages(std::vector<std::string>& packages)
 {
     packages.clear();
-    vector<string> valid_packages = static_config->valid_packages();
+    const std::vector<std::string> valid_packages = static_config->valid_packages();
     assert(!valid_packages.empty());
-    vector<string> packages_in_device;
+    std::vector<std::string> packages_in_device;
     list_package(packages_in_device);
-    for (auto& i: packages_in_device)
-        if (std::find(valid_packages.begin(), valid_packages.end(), i) != valid_packages.end())
-            packages.push_back(i);
-    logger->BAASInfo("Packages Found in device [ " + serial + " ] are listed below.");
-    for (int i = 0; i < packages.size(); ++i)logger->BAASInfo(to_string(i + 1) + " : [ " + packages[i] + " ]");
+    for (const auto& pkg : packages_in_device) {
+        if (std::find(valid_packages.begin(), valid_packages.end(), pkg) != valid_packages.end()) {
+            packages.push_back(pkg);
+        }
+    }
+    if (logger != nullptr) {
+        logger->BAASInfo("Packages Found in device [ " + serial + " ] are listed below.");
+        for (std::size_t i = 0; i < packages.size(); ++i) {
+            logger->BAASInfo(std::to_string(i + 1) + " : [ " + packages[i] + " ]");
+        }
+    }
 }
 
 void BAASConnection::auto_detect_package()
 {
-    logger->BAASInfo("Auto Detect Package");
-    vector<string> packages;
+    if (logger != nullptr) {
+        logger->BAASInfo("Auto Detect Package");
+    }
+    std::vector<std::string> packages;
     list_all_known_packages(packages);
     if (packages.empty()) {
-        logger->BAASCritical(
-                "No Blue Archive package found in device [ " + serial + " ], please install game first."
-        );
+        if (logger != nullptr) {
+            logger->BAASCritical(
+                    "No Blue Archive package found in device [ " + serial + " ], please install game first."
+            );
+        }
         throw RequestHumanTakeOver("No valid package found.");
-    } else if (packages.size() == 1) {
-        logger->BAASInfo("Auto package detection found only one package, using it.");
-        package_name = packages[0];
-        config->replace("/emulator/package_name", package_name);
-        config->save();
-    } else {
+    }
+    if (packages.size() == 1) {
+        if (logger != nullptr) {
+            logger->BAASInfo("Auto package detection found only one package, using it.");
+        }
+        resolved_.package_name = packages[0];
+        return;
+    }
+    if (logger != nullptr) {
         logger->BAASCritical(
                 "Multiple packages found, choose the one you want to run and fill in the config [ /emulator/package_name ]."
         );
-        throw RequestHumanTakeOver("Multiple packages detected.");
     }
+    throw RequestHumanTakeOver("Multiple packages detected.");
 }
 
 int BAASConnection::adb_push(
-        const string& local,
-        const string& remote
+        const std::string& local,
+        const std::string& remote
 )
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
+    BAASAdbDevice d(&adb, serial);
     return d.push(local, remote);
 }
 
-string BAASConnection::adb_command(const string& command)
+std::string BAASConnection::adb_command(const std::string& command)
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
+    BAASAdbDevice d(&adb, serial);
     return d.getCommandResult(command);
 }
 
-BAASAdbConnection* BAASConnection::adb_shell_stream(const string& command)
+std::unique_ptr<BAASAdbConnection> BAASConnection::adb_shell_stream(const std::string& command)
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
+    BAASAdbDevice d(&adb, serial);
     return d.shellStream(command);
 }
 
-BAASAdbConnection* BAASConnection::adb_shell_stream(const vector <std::string>& commandList)
+std::unique_ptr<BAASAdbConnection> BAASConnection::adb_shell_stream(const std::vector<std::string>& commandList)
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
+    BAASAdbDevice d(&adb, serial);
     return d.shellStream(commandList);
 }
 
-BAASAdbConnection* BAASConnection::create_connection(
-        const string& network,
-        const string& address
+std::unique_ptr<BAASAdbConnection> BAASConnection::create_connection(
+        const std::string& network,
+        const std::string& address
 )
 {
-    BAASAdbDevice d = BAASAdbDevice(&adb, serial);
+    BAASAdbDevice d(&adb, serial);
     return d.createConnection(network, address);
 }
 
-bool BAASConnection::clear_cache(const string& package)
+bool BAASConnection::clear_cache(const std::string& package)
 {
-    logger->BAASInfo("Clear Cache for package [ " + package + " ]");
-    string res = adb_shell_bytes("pm clear " + package);
-    if (res.find("Success") != string::npos) return true;
-    else {
-        logger->BAASError("Clear Cache Failed." + res);
-        return false;
+    if (logger != nullptr) {
+        logger->BAASInfo("Clear Cache for package [ " + package + " ]");
     }
+    const std::string res = adb_shell_bytes("pm clear " + package);
+    if (res.find("Success") != std::string::npos) {
+        return true;
+    }
+    if (logger != nullptr) {
+        logger->BAASError("Clear Cache Failed." + res);
+    }
+    return false;
 }
 
 void BAASConnection::current_app(
-        string& pkg,
-        string& activity,
+        std::string& pkg,
+        std::string& activity,
         int& pid
 )
 {
-    logger->BAASInfo("Get Current App");
-    string res = adb_shell_bytes("dumpsys activity top");
-    vector<smatch> m;
-    string pat = R"(ACTIVITY ([^\s]+)/([^/\s]+) \w+ pid=(\d+))";
+    if (logger != nullptr) {
+        logger->BAASInfo("Get Current App");
+    }
+    const std::string res = adb_shell_bytes("dumpsys activity top");
+    std::vector<std::smatch> m;
+    const std::string pat = R"(ACTIVITY ([^\s]+)/([^/\s]+) \w+ pid=(\d+))";
     BAASStringUtil::re_find_all(res, pat, m);
     if (m.empty()) {
-        logger->BAASError("No current app found.");
+        if (logger != nullptr) {
+            logger->BAASError("No current app found.");
+        }
         throw RequestHumanTakeOver("Couldn't get focused app.");
     }
-    int tar = int(m.size()) - 1;
+    const std::size_t tar = m.size() - 1;
     pkg = m[tar][1];
     activity = m[tar][2];
-    pid = stoi(m[tar][3]);
+    pid = std::stoi(m[tar][3]);
 }
 
-void BAASConnection::app_stop(const string& package)
+void BAASConnection::app_stop(const std::string& package)
 {
     adb_shell_bytes("am force-stop " + package);
 }
 
-void BAASConnection::app_start(const string& package)
+void BAASConnection::app_start(const std::string& package)
 {
     adb_shell_bytes("monkey -p " + package + " -c android.intent.category.LAUNCHER 1");
 }
 
 void BAASConnection::app_start(
-        const string& package,
-        const string& activity
+        const std::string& package,
+        const std::string& activity
 )
 {
     adb_shell_bytes(
@@ -481,72 +624,92 @@ void BAASConnection::app_start(
 
 void BAASConnection::start_self()
 {
-    if (activity_name.empty()) app_start(package_name);
-    else app_start(package_name, activity_name);
+    if (resolved_.activity_name.empty()) {
+        app_start(resolved_.package_name);
+    } else {
+        app_start(resolved_.package_name, resolved_.activity_name);
+    }
 }
 
-BAASAdbDevice* BAASConnection::adb_device()
+std::unique_ptr<BAASAdbDevice> BAASConnection::adb_device()
 {
-    return new BAASAdbDevice(&adb, serial);
+    return std::make_unique<BAASAdbDevice>(&adb, serial);
 }
 
 void BAASConnection::set_server()
 {
-    server = GameServer::package2server(package_name);
-    config->replace("/emulator/server", server);
-    logger->BAASInfo("GameServer : " + server);
+    resolved_.server = GameServer::package2server(resolved_.package_name);
+    if (logger != nullptr) {
+        logger->BAASInfo("GameServer : " + resolved_.server);
+    }
 }
 
 void BAASConnection::set_language()
 {
-    language = config->getString("/emulator/language", "auto");
-    if (language == "auto")
+    resolved_.language = connect_cfg_.language.empty() ? "auto" : connect_cfg_.language;
+    if (resolved_.language == "auto") {
         auto_detect_language();
-    logger->BAASInfo("Language : " + language);
+    }
+    if (logger != nullptr) {
+        logger->BAASInfo("Language : " + resolved_.language);
+    }
 }
 
 void BAASConnection::detect_package()
 {
-    package_name = config->getString("/emulator/package_name", "auto");
-    if (package_name == "auto")
+    resolved_.package_name = connect_cfg_.package_name.empty() ? "auto" : connect_cfg_.package_name;
+    if (resolved_.package_name == "auto") {
         auto_detect_package();
-    else {
-        logger->BAASInfo("Check package [ " + package_name + " ] exist.");
-        vector<string> packages;
-        list_all_known_packages(packages);
-        if (std::find(packages.begin(), packages.end(), package_name) == packages.end()) {
+        return;
+    }
+
+    if (logger != nullptr) {
+        logger->BAASInfo("Check package [ " + resolved_.package_name + " ] exist.");
+    }
+    std::vector<std::string> packages;
+    list_all_known_packages(packages);
+    if (std::find(packages.begin(), packages.end(), resolved_.package_name) == packages.end()) {
+        if (logger != nullptr) {
             logger->BAASCritical(
-                    "Package [ " + package_name + " ] not found in device [ " + serial +
+                    "Package [ " + resolved_.package_name + " ] not found in device [ " + serial +
                     " ], please install game first."
             );
-            throw RequestHumanTakeOver("Package not found.");
         }
+        throw RequestHumanTakeOver("Package not found.");
+    }
+    if (logger != nullptr) {
         logger->BAASInfo("Package Matched");
     }
 }
 
 void BAASConnection::set_activity()
 {
-    activity_name = static_config->getString("/activity_name/" + package_name);
-    if (activity_name.empty()) {
-        logger->BAASInfo("Activity name not found");
-    } else logger->BAASInfo("Activity name : [ " + activity_name + " ]");
+    resolved_.activity_name = static_config->getString("/activity_name/" + resolved_.package_name);
+    if (logger != nullptr) {
+        if (resolved_.activity_name.empty()) {
+            logger->BAASInfo("Activity name not found");
+        } else {
+            logger->BAASInfo("Activity name : [ " + resolved_.activity_name + " ]");
+        }
+    }
 }
 
 void BAASConnection::auto_detect_language()
 {
-    auto languages = static_config->get<vector<string>>("/server_language_choice/" + server);
+    const auto languages = static_config->get<std::vector<std::string>>(
+            "/server_language_choice/" + resolved_.server
+    );
     assert(!languages.empty());
     if (languages.size() == 1) {
-        config->replace("/emulator/language", languages[0]);
-        language = languages[0];
-    } else {
+        resolved_.language = languages[0];
+        return;
+    }
+    if (logger != nullptr) {
         logger->BAASCritical(
                 "Multiple languages found, choose the one you want to run and fill in the config [ /emulator/language ]."
         );
-        throw RequestHumanTakeOver("Multiple languages detected.");
     }
+    throw RequestHumanTakeOver("Multiple languages detected.");
 }
-
 
 BAAS_NAMESPACE_END

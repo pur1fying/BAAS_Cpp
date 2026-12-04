@@ -1,26 +1,19 @@
-//
-// Created by pc on 2024/5/27.
-//
+#ifndef BAAS_CPP_DEVICE_BAASADBUTILS_H_
+#define BAAS_CPP_DEVICE_BAASADBUTILS_H_
 
-#ifndef BAAS_DEVICE_BAASADBUTILS_H_
-#define BAAS_DEVICE_BAASADBUTILS_H_
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "BAASExceptions.h"
 #include "BAASSocket.h"
 #include "core_defines.h"
-
-#include <vector>
-#include <fstream>
-
-#define OKAY "OKAY"
-#define FAIL "FAIL"
-#define STAT "STAT"
 
 BAAS_NAMESPACE_BEGIN
 
 class Network {
-
 public:
-
     static const std::string TCP;
     static const std::string UNIX;
     static const std::string DEV;
@@ -30,16 +23,35 @@ public:
     static const std::string LOCAL_ABSTRACT;
 };
 
-class BAASAdbConnection {
-
+class ConnectionRefusedError : public ConnectionError {
 public:
+    ConnectionRefusedError()
+        : ConnectionError("Connection refused")
+    {
+    }
+};
 
+class AdbError : public BAASException {
+public:
+    AdbError()
+        : BAASException("Adb Error")
+    {
+    }
+
+    explicit AdbError(const std::string& msg)
+        : BAASException(msg.empty() ? std::string("Adb Error") : msg)
+    {
+    }
+};
+
+class BAASAdbConnection {
+public:
     static bool checkServer(
-            std::string& host,
-            std::string& port
+            const std::string& host,
+            const std::string& port
     );
 
-    BAASAdbConnection();
+    BAASAdbConnection() = default;
 
     BAASAdbConnection(
             const std::string& host,
@@ -52,6 +64,14 @@ public:
             double socket_timeout = 3000.0
     );
 
+    BAASAdbConnection(const BAASAdbConnection&) = delete;
+    BAASAdbConnection& operator=(const BAASAdbConnection&) = delete;
+
+    BAASAdbConnection(BAASAdbConnection&& other) noexcept;
+    BAASAdbConnection& operator=(BAASAdbConnection&& other) noexcept;
+
+    ~BAASAdbConnection();
+
     [[nodiscard]] std::string readFully(int length) const;
 
     bool readUntilClose(std::string& res) const;
@@ -62,93 +82,47 @@ public:
 
     bool checkSTAT() const;
 
-    // ret message has a len in the head of the message
     [[nodiscard]] std::string readAdbReturnMessage() const;
 
     BAASSocket_t createSocket();
 
     BAASSocket_t safeCreateSocket();
 
-    [[nodiscard]] BAASSocket_t getConnection() const;
+    [[nodiscard]] BAASSocket_t getConnection() const noexcept;
 
-    ~BAASAdbConnection();
+    [[nodiscard]] BAASSocket_t releaseSocket() noexcept;
 
-    bool setCloseSocketWhenDestruct(bool state);
+    bool setCloseSocketWhenDestruct(bool state) noexcept;
 
 protected:
-
     std::string host;
-
     std::string port;
-
     std::string serial;
-
-    BAASSocket_t connection;
-
-    sockaddr_in serverAddr;
-
-    double socket_timeout;
-
+    BAASSocket_t connection = INVALID_SOCKET;
+    sockaddr_in serverAddr{};
+    double socket_timeout = 3000.0;
     bool closeSocketWhenDestruct = true;
-
-};
-
-class ConnectionRefusedError : public std::exception {
-
-public:
-
-    [[nodiscard]] const char* what() const noexcept override
-    {
-        return "Connection refused";
-    }
-};
-
-class AdbError : public std::exception {
-
-public:
-
-    AdbError() = default;
-
-    explicit AdbError(const char* msg)
-    {
-        message = msg;
-    }
-
-    [[nodiscard]] const char* what() const noexcept override
-    {
-        if (message.empty()) return "Adb Error";
-        return message.c_str();
-    }
-
-private:
-
-    std::string message;
 };
 
 class BAASAdbBaseClient {
-
 public:
-
     BAASAdbBaseClient();
 
     explicit BAASAdbBaseClient(
-            const std::string& serial = "127.0.0.1:5037",
+            const std::string& serial,
             double socketTimeout = 3000.0
     );
 
-    explicit BAASAdbBaseClient(
-            const std::string& host = "127.0.0.1",
-            const std::string& port = "5037",
+    BAASAdbBaseClient(
+            const std::string& host,
+            const std::string& port,
             double socketTimeout = 3000.0
     );
 
-    BAASAdbConnection* makeConnection(double socketTimeout = 0);
+    virtual ~BAASAdbBaseClient() = default;
 
-    /*
-        40 will match 1.0.40
-        Returns:
-            int
-     */
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> makeConnection(double socketTimeout = 0.0);
+
     int serverVersion();
 
     bool serverKill();
@@ -163,36 +137,33 @@ public:
             double timeout = 3000.0
     );
 
-    [[nodiscard]] const std::string& getHost() const;
+    [[nodiscard]] const std::string& getHost() const noexcept;
 
-    [[nodiscard]] const std::string& getPort() const;
+    [[nodiscard]] const std::string& getPort() const noexcept;
 
-    [[nodiscard]] const std::string& getSerial() const;
+    [[nodiscard]] const std::string& getSerial() const noexcept;
 
 protected:
-    
-    std::string host;
-
-    std::string port;
-
-    std::string serial;
-
-    double socketTimeout;
+    std::string host = "127.0.0.1";
+    std::string port = "5037";
+    std::string serial = "127.0.0.1:5037";
+    double socketTimeout = 3000.0;
 };
 
 class BAASAdbBaseDevice {
 public:
-
     BAASAdbBaseDevice(
             BAASAdbBaseClient* client,
             const std::string& serial,
-            const int transportId = 0
+            int transportId = 0
     );
+
+    virtual ~BAASAdbBaseDevice();
 
     [[nodiscard]] std::string getSerial() const;
 
-    BAASAdbConnection* openTransport(
-            const std::string& command,
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> openTransport(
+            const std::string& command = "",
             double socketTimeout = 60000.0
     );
 
@@ -209,17 +180,17 @@ public:
 
     std::string getFeatures(double socketTimeout = 60000.0);
 
-    BAASAdbConnection* createConnection(
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> createConnection(
             const std::string& network,
             const std::string& address
     );
 
-    BAASAdbConnection* shellStream(
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> shellStream(
             const std::string& command,
             double socketTimeout = 3000.0
     );
 
-    BAASAdbConnection* shellStream(
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> shellStream(
             const std::vector<std::string>& commandList,
             double socketTimeout = 3000.0
     );
@@ -236,7 +207,7 @@ public:
             double socketTimeout = 3000.0
     );
 
-    BAASAdbConnection* prepareSync(
+    [[nodiscard]] std::unique_ptr<BAASAdbConnection> prepareSync(
             const std::string& path,
             const std::string& cmd
     );
@@ -246,34 +217,27 @@ public:
     int push(
             const std::string& src,
             const std::string& dst,
-            const int mode = 493,
+            int mode = 493,
             bool check = true
     );
 
-    ~BAASAdbBaseDevice();
-
 protected:
-    
-    BAASAdbBaseClient* client;
-
+    BAASAdbBaseClient* client = nullptr;
     std::string serial;
-
-    int transportId;
+    int transportId = 0;
 };
 
-// Device
 class BAASAdbDevice : public BAASAdbBaseDevice {
 public:
     BAASAdbDevice(
             BAASAdbBaseClient* client,
             const std::string& serial,
-            const int transportId = 0
+            int transportId = 0
     );
 
-    ~BAASAdbDevice();
+    ~BAASAdbDevice() override;
 };
 
-// Client
 class BAASAdbClient : public BAASAdbBaseClient {
 public:
     BAASAdbClient();
@@ -289,23 +253,15 @@ public:
             double socketTimeout = 3000.0
     );
 
-    /*
-     * static method
-     * List all devices
-     * Returns:
-     *     vector<pair<string,      int>>
-     *     list of     serial       status (0: offline, 1: online 2: unauthorized, 3: other)
-     */
     static void list_device(std::vector<std::pair<std::string, int>>& devices);
 
-    std::vector<BAASAdbDevice*> iter_device();
+    [[nodiscard]] std::vector<std::unique_ptr<BAASAdbDevice>> iter_device();
 
-    BAASAdbDevice* device(const std::string& serial);
+    [[nodiscard]] std::unique_ptr<BAASAdbDevice> device(const std::string& serial);
 };
 
 extern BAASAdbClient adb;
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_DEVICE_BAASADBUTILS_H_
+#endif // BAAS_CPP_DEVICE_BAASADBUTILS_H_

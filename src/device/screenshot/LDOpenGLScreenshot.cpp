@@ -1,16 +1,12 @@
-//
-// Created by pc on 2024/8/14.
-//
+#include "device/screenshot/LDOpenGLScreenshot.h"
 
 #ifdef _WIN32
 
-#include "device/screenshot/LDOpenGLScreenshot.h"
-
 BAAS_NAMESPACE_BEGIN
 
-LDOpenGLScreenshot::LDOpenGLScreenshot(BAASConnection* connection) : BaseScreenshot(connection)
+LDOpenGLScreenshot::LDOpenGLScreenshot(BAASConnection* connection)
+    : BaseScreenshot(connection)
 {
-
 }
 
 void LDOpenGLScreenshot::init()
@@ -26,7 +22,11 @@ void LDOpenGLScreenshot::screenshot(cv::Mat& output)
 
 void LDOpenGLScreenshot::exit()
 {
-    BAASLdopengl::release(instance_id);
+    ldopengl_connection.reset();
+    if (instance_id >= 0) {
+        BAASLdopengl::release(instance_id);
+        instance_id = -1;
+    }
 }
 
 bool LDOpenGLScreenshot::is_lossy()

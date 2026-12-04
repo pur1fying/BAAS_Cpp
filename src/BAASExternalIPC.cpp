@@ -241,7 +241,7 @@ void shm_core::safe_release() noexcept
         close(shm_fd);
         shm_fd = -1;
     }
-    if (!shm_name.empty()) {
+    if (created_by_self && !shm_name.empty()) {
         shm_unlink(shm_name.c_str());
     }
 #endif

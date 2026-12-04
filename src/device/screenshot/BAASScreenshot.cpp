@@ -1,54 +1,84 @@
-//
-// Created by pc on 2024/8/9.
-//
-
 #include "device/screenshot/BAASScreenshot.h"
 
-#include "config/BAASStaticConfig.h"
-#include "device/screenshot/AdbScreenshot.h"
-#include "device/screenshot/ScrcpyScreenshot.h"
-#ifdef _WIN32
-#include "device/screenshot/NemuScreenshot.h"
-#include "device/screenshot/LdopenglScreenshot.h"
-#endif // _WIN32
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <utility>
 
-using namespace std;
+#include "BAASExceptions.h"
+#include "BAASGlobals.h"
+#include "device/screenshot/AdbScreenshot.h"
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+#include "device/screenshot/ScrcpyScreenshot.h"
+#endif
+#ifdef _WIN32
+#include "device/screenshot/LDOpenGLScreenshot.h"
+#include "device/screenshot/NemuScreenshot.h"
+#endif // _WIN32
+#include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
-const set<string> BAASScreenshot::available_methods = {
-         "scrcpy"
-        ,"adb"
+
+const std::set<std::string> BAASScreenshot::available_methods = {
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+        "scrcpy",
+#endif
+        "adb"
 #ifdef _WIN32
-        ,"nemu"
-        ,"ldopengl"
+        ,
+        "nemu",
+        "ldopengl"
 #endif // _WIN32
 };
 
 BAASScreenshot::BAASScreenshot(
         const std::string& method,
-        BAASConnection* connection,
-        const double interval
+        BAASConnection* conn,
+        double initial_interval
 )
+    : connection(conn),
+      logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger),
+      last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
 {
     assert(connection != nullptr);
-    this->connection = connection;
-    logger = this->connection->get_logger();
-
-    logger->BAASInfo("Available screenshot methods : ");
-    int cnt = 0;
-    for (const auto& m: available_methods) {
-        logger->BAASInfo(to_string(++cnt) + " : " + m);
+    if (logger != nullptr) {
+        logger->BAASInfo("Available screenshot methods : ");
+        int cnt = 0;
+        for (const auto& m : available_methods) {
+            logger->BAASInfo(std::to_string(++cnt) + " : " + m);
+        }
     }
-
-    last_screenshot_time = BAASChronoUtil::getCurrentTimeMS();
-    screenshot_instance = nullptr;
     set_screenshot_method(method);
-    set_interval(interval);
+    set_interval(initial_interval);
+}
+
+BAASScreenshot::BAASScreenshot(
+        std::unique_ptr<BaseScreenshot> custom_backend,
+        BAASLogger* explicit_logger,
+        double initial_interval
+)
+    : logger(explicit_logger != nullptr ? explicit_logger : BAASGlobalLogger),
+      last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
+{
+    set_backend(std::move(custom_backend), false);
+    set_interval(initial_interval);
+}
+
+BAASScreenshot::~BAASScreenshot()
+{
+    if (screenshot_instance != nullptr && !exited_) {
+        try {
+            screenshot_instance->exit();
+        } catch (...) {
+        }
+        exited_ = true;
+    }
 }
 
 void BAASScreenshot::init()
 {
     screenshot_instance->init();
+    exited_ = false;
 }
 
 void BAASScreenshot::screenshot(cv::Mat& img)
@@ -65,26 +95,33 @@ void BAASScreenshot::immediate_screenshot(cv::Mat& img)
 
 void BAASScreenshot::ensure_interval() const
 {
-    long long current_time = BAASChronoUtil::getCurrentTimeMS();
-    int difference = interval - int(current_time - last_screenshot_time);
+    const long long current_time = BAASChronoUtil::getCurrentTimeMS();
+    const int difference = interval - static_cast<int>(current_time - last_screenshot_time);
     if (difference > 0) {
         BAASChronoUtil::sleepMS(difference);
     }
 }
 
-void BAASScreenshot::set_interval(const double value) noexcept
+void BAASScreenshot::set_interval(double value) noexcept
 {
-    interval = int(value * 1000);
+    interval = static_cast<int>(value * 1000.0);
     if (interval < 0) {
-        logger->BAASWarn("Interval should be positive, set to default value 0.3");
+        if (logger != nullptr) {
+            logger->BAASWarn("Interval should be positive, set to default value 0.3");
+        }
         interval = 300;
     }
-    logger->BAASInfo("Screenshot interval set to " + std::to_string(interval) + "ms");
+    if (logger != nullptr) {
+        logger->BAASInfo("Screenshot interval set to " + std::to_string(interval) + "ms");
+    }
 }
 
 void BAASScreenshot::exit()
 {
-    screenshot_instance->exit();
+    if (screenshot_instance != nullptr && !exited_) {
+        screenshot_instance->exit();
+        exited_ = true;
+    }
 }
 
 bool BAASScreenshot::is_lossy()
@@ -92,43 +129,70 @@ bool BAASScreenshot::is_lossy()
     return screenshot_instance->is_lossy();
 }
 
+void BAASScreenshot::set_backend(
+        std::unique_ptr<BaseScreenshot> custom_backend,
+        bool exit_previous
+)
+{
+    if (!custom_backend) {
+        throw ValueError("BAASScreenshot::set_backend received null backend.");
+    }
+    if (screenshot_instance != nullptr && exit_previous && !exited_) {
+        screenshot_instance->exit();
+        exited_ = true;
+    }
+    screenshot_method = "custom";
+    screenshot_instance = std::move(custom_backend);
+    init();
+}
+
 void BAASScreenshot::set_screenshot_method(
         const std::string& method,
-        bool exit
+        bool exit_previous
 )
 {
     if (available_methods.find(method) == available_methods.end()) {
-        logger->BAASCritical("Unsupported screenshot method : [ " + method + " ]");
+        if (logger != nullptr) {
+            logger->BAASCritical("Unsupported screenshot method : [ " + method + " ]");
+        }
         throw RequestHumanTakeOver("Unsupported screenshot method: " + method);
     }
 
-    if (method == screenshot_method) {
-        logger->BAASWarn("Screenshot method already set to " + method);
+    if (method == screenshot_method && screenshot_instance != nullptr) {
+        if (logger != nullptr) {
+            logger->BAASWarn("Screenshot method already set to " + method);
+        }
         return;
     }
 
     if (screenshot_instance != nullptr) {
-        if (exit) {
-            logger->BAASInfo("Exiting current screenshot method : [" + screenshot_method + "]");
+        if (exit_previous && !exited_) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Exiting current screenshot method : [" + screenshot_method + "]");
+            }
             screenshot_instance->exit();
+            exited_ = true;
         }
-        delete screenshot_instance;
+        screenshot_instance.reset();
     }
 
-    logger->BAASInfo("Screenshot method : [ " + method + " ]");
+    if (logger != nullptr) {
+        logger->BAASInfo("Screenshot method : [ " + method + " ]");
+    }
     screenshot_method = method;
-    if (method == "scrcpy") {
-        screenshot_instance = new ScrcpyScreenshot(connection);
+    if (method == "adb") {
+        screenshot_instance = std::make_unique<AdbScreenshot>(connection);
     }
-    else if (method == "adb") {
-        screenshot_instance = new AdbScreenshot(connection);
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+    else if (method == "scrcpy") {
+        screenshot_instance = std::make_unique<ScrcpyScreenshot>(connection);
     }
+#endif
 #ifdef _WIN32
     else if (method == "nemu") {
-        screenshot_instance = new NemuScreenshot(connection);
-    }
-    else if (method == "ldopengl") {
-        screenshot_instance = new LDOpenGLScreenshot(connection);
+        screenshot_instance = std::make_unique<NemuScreenshot>(connection);
+    } else if (method == "ldopengl") {
+        screenshot_instance = std::make_unique<LDOpenGLScreenshot>(connection);
     }
 #endif // _WIN32
     init();
@@ -136,19 +200,25 @@ void BAASScreenshot::set_screenshot_method(
 
 double BAASScreenshot::get_screen_ratio()
 {
-    double benchmark = 1280;
+    constexpr double benchmark = 1280.0;
     cv::Mat img;
     screenshot(img);
-    logger->BAASInfo("Screenshot size : " + std::to_string(img.cols) + "x" + std::to_string(img.rows));
-    double long_edge = max(img.cols, img.rows);
-    double short_edge = min(img.cols, img.rows);
-    double ls_ratio = 9.0 / 16.0;
-    if (short_edge / long_edge != ls_ratio) {
-        logger->BAASWarn("Screen ratio is not 16:9");
+    if (logger != nullptr) {
+        logger->BAASInfo("Screenshot size : " + std::to_string(img.cols) + "x" + std::to_string(img.rows));
+    }
+    const double long_edge = static_cast<double>((std::max)(img.cols, img.rows));
+    const double short_edge = static_cast<double>((std::min)(img.cols, img.rows));
+    constexpr double ls_ratio = 9.0 / 16.0;
+    if (long_edge <= 0.0 || std::abs((short_edge / long_edge) - ls_ratio) > 1e-3) {
+        if (logger != nullptr) {
+            logger->BAASWarn("Screen ratio is not 16:9");
+        }
         throw RequestHumanTakeOver("Screen ratio incorrect");
     }
-    double ratio = long_edge / benchmark;
-    logger->BAASInfo("Screen ratio : " + std::to_string(ratio));
+    const double ratio = long_edge / benchmark;
+    if (logger != nullptr) {
+        logger->BAASInfo("Screen ratio : " + std::to_string(ratio));
+    }
     return ratio;
 }
 

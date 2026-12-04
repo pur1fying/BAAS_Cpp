@@ -20,10 +20,12 @@ skip_ani_handler::skip_ani_handler(
     _patch.tentative_click = TentativeClickPatch{true, 469, 194, 0.3};
 }
 
-bool skip_ani_handler::execute() noexcept
+bool skip_ani_handler::execute()
 {
     try {
         baas->solve_procedure("fight_try_skip_animation", _patch, true);
+    } catch (const HumanTakeOverError&) {
+        throw;
     } catch (const std::exception&) {
         return false;
     }
