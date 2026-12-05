@@ -40,7 +40,7 @@ def main():
             }},
         }
         static_path = fixture / "static.json"
-        static_path.write_text(json.dumps(static), encoding="utf-8")
+        static_path.write_bytes((json.dumps(static, indent=2) + "\n").encode())
         images = fixture / "images"
         profile = images / "CN" / "zh-cn"
         (profile / "image_info").mkdir(parents=True)
@@ -52,6 +52,8 @@ def main():
             for name in names:
                 if name != "Missing":
                     (profile / group / (name + ".png")).write_bytes(b"fixture template")
+        index_path = profile / "image_info" / "special.json"
+        index_path.write_bytes(index_path.read_bytes() + b"\n")
         output = fixture / "WorkflowResources.cpp"
         module.generate(static_path, images, models, output)
         before = output.read_text(encoding="utf-8")
@@ -62,6 +64,10 @@ def main():
         assert '{"JP.ja-jp", {' in before
         module.generate(static_path, images, models, output)
         assert output.read_text(encoding="utf-8") == before, "Generation must be deterministic"
+        for metadata in (static_path, index_path):
+            metadata.write_bytes(metadata.read_bytes().replace(b"\n", b"\r\n"))
+        module.generate(static_path, images, models, output)
+        assert output.read_text(encoding="utf-8") == before, "Checkout newlines must not change identity"
         relocated = fixture / "relocated-models"
         shutil.copytree(models, relocated)
         module.generate(static_path, images, relocated, output)

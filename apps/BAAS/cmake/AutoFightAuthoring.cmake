@@ -99,6 +99,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM)
     target_link_options(baas_afw PRIVATE
             --no-entry
             -fexceptions
+            "-sENVIRONMENT=web,worker"
+            "-sMIN_CHROME_VERSION=64"
+            "-sWASM_BIGINT=0"
             "-sMODULARIZE=1"
             "-sEXPORT_ES6=1"
             "-sEXPORT_NAME=createBaasAfwModule"

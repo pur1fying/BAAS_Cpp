@@ -102,9 +102,13 @@ def generate(static_path, image_root, model_root, output):
     for logical_path, path in sorted(inputs.items()):
         digest.update(logical_path.encode('utf-8') + b'\0')
         content = hashlib.sha256()
-        with path.open('rb') as stream:
-            while chunk := stream.read(1024 * 1024):
-                content.update(chunk)
+        if path.suffix == '.json':
+            # Git checkouts can translate newlines in the versioned JSON metadata.
+            content.update(path.read_bytes().replace(b'\r\n', b'\n'))
+        else:
+            with path.open('rb') as stream:
+                while chunk := stream.read(1024 * 1024):
+                    content.update(chunk)
         digest.update(content.digest())
     health = fight['BossHealth']
     rectangle = lambda values: '{' + ', '.join(str(int(v)) for v in values) + '}'
