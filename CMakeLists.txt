@@ -89,7 +89,7 @@ check_app_options(
 )
 
 if(BUILD_BAAS_BENCHMARKS)
-    baas_request_dependencies(benchmark)
+    baas_request_dependencies(benchmark opencv nlohmann_json spdlog simdutf onnxruntime)
 endif()
 
 if(BUILD_BAAS_NMS_BENCHMARK)
@@ -137,14 +137,16 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/NmsBenchmark.cmake")
 
-if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING)
+if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInfraTargets.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInferenceTargets.cmake")
 endif()
 
-if(BUILD_APP_BAAS OR (BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android"))
+if(BUILD_APP_BAAS OR ((BUILD_TESTING OR BUILD_BAAS_BENCHMARKS) AND NOT TARGET_OS_NAME STREQUAL "Android"))
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAutomationTargets.cmake")
 endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/SkillNameBenchmark.cmake")
 
 if(BUILD_APP_BAAS)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")

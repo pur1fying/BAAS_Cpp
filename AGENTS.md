@@ -23,6 +23,7 @@
 | 文档（`../baas-tauri/docs/content/docs/zh/reference/`） | 核心内容 |
 | --- | --- |
 | `cpp-architecture.mdx` | **必读**：`BAAS_Cpp` 四层单向 CMake DAG、Execution Context 模式（`FeatureContext` / `ProcedureContext` / `BattleSnapshot`）、无状态算子、RAII 与并发红线 |
+| `performance.mdx` | C++ 算法与微基准测试规范（锁 CPU/内存频率、绑物理核、冷/热缓存对照、Google Benchmark 与默认 SIMD / 热路径向量化规范） |
 | `auto-fight-dev.mdx` | 自动战斗状态机模型、识别数据更新器队列、截图后端与 OCR 机制 |
 | `updater-internals.mdx` | `baas-updater` 对 `BAAS_Cpp_prebuild` / Mirror 酱同步、进程回收与 Android `.so` 边界 |
 | `development.mdx` | `baas-tauri` 文档站构建（`bun run build`）、`meta.json` 注册与中英文 1:1 同步规范 |
@@ -42,6 +43,8 @@
 3. **并发与跨线程生命周期**：
    - 停止标志统一用 `std::atomic<bool>`；`condition_variable::wait` 必须携带显式谓词。
    - `AutoFight` 状态拆分为只读 `BattleCatalog`、单轮只读 `UpdaterRoundRequest` 与仅主线程可写的 `BattleSnapshot`；跨线程结果经 `SafeQueue` 汇合，状态转移或退出本轮前须由 RAII 守卫排空在途任务，严禁在更新线程池内嵌套引擎子线程池。
+4. **SIMD 默认启用与热路径向量化**：
+   - 默认保持 SIMD 开启（`cv::useOptimized() == true`、ORT CPU SIMD、`BAAS::simdutf`），后续可向量化热路径（像素/RGB 滤波与差分、模板匹配点积、OCR/YOLO 前后处理、批量 NMS 等）须优先使用向量化原语、`opencv2/core/hal/intrin.hpp` 或独立编译单元的运行时分发 intrinsics（保留标量回退，禁对发行包全局加 `-march=native` / `/arch:AVX512`；Layer 0 `WorkflowCore` 保持 ISA 无关），并附带标量等价单测与锁频 Google Benchmark 对比证明。
 
 ---
 

@@ -101,6 +101,17 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-nms/generators/conan_toolchain.cmake"
       }
+    },
+    {
+      "name": "conan-windows-msvc-release-benchmarks",
+      "displayName": "Conan Windows MSVC Release Benchmarks",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/conan-windows-msvc-release-benchmarks",
+      "cacheVariables": {
+        "BUILD_BAAS_BENCHMARKS": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-benchmarks/generators/conan_toolchain.cmake"
+      }
     }
   ],
   "buildPresets": [
@@ -138,6 +149,11 @@
       "name": "conan-windows-msvc-release-nms",
       "configurePreset": "conan-windows-msvc-release-nms",
       "targets": ["baas_nms_benchmark"]
+    },
+    {
+      "name": "conan-windows-msvc-release-benchmarks",
+      "configurePreset": "conan-windows-msvc-release-benchmarks",
+      "targets": ["baas_skill_name_benchmark"]
     }
   ],
   "testPresets": [
