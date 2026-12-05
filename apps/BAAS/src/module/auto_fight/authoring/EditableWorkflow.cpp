@@ -411,7 +411,7 @@ bool EditableWorkflow::apply_operation_to_document(
             }
             auto& step_obj = steps[concrete.index];
             const std::string wire_t = (step_obj.contains("t") && step_obj["t"].is_string())
-                    ? step_obj["t"].get<std::string>()
+                    ? step_obj["t"].template get<std::string>()
                     : std::string{};
             for (const auto& [fk, fv] : concrete.fields.items()) {
                 if (!is_owned_action_step_field(wire_t, fk)) {
@@ -533,7 +533,7 @@ bool EditableWorkflow::apply_operation_to_document(
             }
             auto& cond_obj = conditions[concrete.name];
             const std::string wire_t = (cond_obj.contains("type") && cond_obj["type"].is_string())
-                    ? cond_obj["type"].get<std::string>()
+                    ? cond_obj["type"].template get<std::string>()
                     : std::string{};
             for (const auto& [fk, fv] : concrete.fields.items()) {
                 if (!is_owned_condition_field(wire_t, fk)) {

@@ -92,7 +92,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM)
     set_target_properties(baas_afw PROPERTIES
             OUTPUT_NAME "baas_afw"
             RUNTIME_OUTPUT_DIRECTORY "${_baas_wasm_out}")
+    # Preserve structured parser diagnostics for thrown JSON exceptions in WebAssembly.
+    target_compile_options(BAAS_auto_fight_workflow_core PRIVATE -fexceptions)
+    target_compile_options(BAAS_auto_fight_authoring_pure PRIVATE -fexceptions)
+    target_compile_options(baas_afw PRIVATE -fexceptions)
     target_link_options(baas_afw PRIVATE
+            --no-entry
+            -fexceptions
             "-sMODULARIZE=1"
             "-sEXPORT_ES6=1"
             "-sEXPORT_NAME=createBaasAfwModule"
