@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from conan import ConanFile
@@ -21,8 +22,26 @@ class BAASFfmpegConan(ConanFile):
     def validate(self):
         if self.settings.os == "Windows" and self.settings.arch != "x86_64":
             raise ConanInvalidConfiguration("baas-ffmpeg prebuilt provider is locked to Windows x64")
-        if self.settings.os == "Macos":
+        if self.settings.os == "Macos" and str(self.options.provider) != "system":
             raise ConanInvalidConfiguration("baas-ffmpeg macOS prebuilt metadata is not locked yet")
+
+    def _macos_system_prefix(self) -> Path | None:
+        env_prefix = os.environ.get("BAAS_FFMPEG_PREFIX", "").strip()
+        candidates = []
+        if env_prefix:
+            candidates.append(Path(env_prefix))
+        candidates.extend(
+            [
+                Path("/opt/homebrew/opt/ffmpeg@6"),
+                Path("/opt/homebrew/opt/ffmpeg"),
+                Path("/usr/local/opt/ffmpeg@6"),
+                Path("/usr/local/opt/ffmpeg"),
+            ]
+        )
+        for candidate in candidates:
+            if (candidate / "include" / "libavcodec" / "avcodec.h").is_file():
+                return candidate
+        return None
 
     def source(self):
         pass
@@ -52,6 +71,16 @@ class BAASFfmpegConan(ConanFile):
             self.cpp_info.includedirs = []
             self.cpp_info.libdirs = []
             self.cpp_info.bindirs = []
+            if self.settings.os == "Macos":
+                prefix = self._macos_system_prefix()
+                if prefix is not None:
+                    inc_dir = prefix / "include"
+                    lib_dir = prefix / "lib"
+                    self.cpp_info.cflags = [f"-isystem{inc_dir}"]
+                    self.cpp_info.cxxflags = [f"-isystem{inc_dir}"]
+                    link_flags = [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}"]
+                    self.cpp_info.sharedlinkflags = link_flags
+                    self.cpp_info.exelinkflags = link_flags
             self.cpp_info.system_libs = self.cpp_info.libs
             self.cpp_info.libs = []
 

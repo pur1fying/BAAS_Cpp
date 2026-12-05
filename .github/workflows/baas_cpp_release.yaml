@@ -1,0 +1,778 @@
+name: BAAS Cpp Conan Release & Prebuild
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      publish_channel:
+        description: 'Target prebuild/release channel'
+        required: true
+        type: choice
+        default: 'none'
+        options:
+          - 'none'
+          - 'dev'
+          - 'stable'
+      release_tag:
+        description: 'Explicit v* tag when publish_channel is stable (optional)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  CONAN_VERSION: '2.29.0'
+  PYTHON_VERSION: '3.13'
+
+jobs:
+  plan:
+    name: Resolve Channel & Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      publish_channel: ${{ steps.meta.outputs.publish_channel }}
+      branch_suffix: ${{ steps.meta.outputs.branch_suffix }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Compute Channel Metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_CHANNEL: ${{ inputs.publish_channel }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF"]
+          ref_name = os.environ["REF_NAME"]
+          dispatch_channel = os.environ.get("DISPATCH_CHANNEL", "none").strip()
+          dispatch_tag = os.environ.get("DISPATCH_TAG", "").strip()
+
+          if ref.startswith("refs/tags/v"):
+              channel = "stable"
+          elif event == "workflow_dispatch" and dispatch_channel in {"dev", "stable"}:
+              channel = dispatch_channel
+          elif event == "push" and ref == "refs/heads/main":
+              channel = "dev"
+          else:
+              channel = "none"
+
+          suffix = "-dev" if channel == "dev" else ""
+
+          ver_text = Path("apps/BAAS/cmake/Version.cmake").read_text(encoding="utf-8")
+          major = re.search(r"BAAS_APP_VERSION_MAJOR\s+(\d+)", ver_text).group(1)
+          minor = re.search(r"BAAS_APP_VERSION_MINOR\s+(\d+)", ver_text).group(1)
+          patch = re.search(r"BAAS_APP_VERSION_PATCH\s+(\d+)", ver_text).group(1)
+          default_tag = f"v{major}.{minor}.{patch}"
+
+          if ref.startswith("refs/tags/v"):
+              release_tag = ref_name
+          elif dispatch_tag:
+              release_tag = dispatch_tag if dispatch_tag.startswith("v") else f"v{dispatch_tag}"
+          else:
+              release_tag = default_tag
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"publish_channel={channel}\n")
+              fh.write(f"branch_suffix={suffix}\n")
+              fh.write(f"release_tag={release_tag}\n")
+          print(f"Resolved channel={channel}, branch_suffix={suffix!r}, release_tag={release_tag}")
+          PY
+
+  workflow-check-linux-x64:
+    name: Build Zero-OpenCV baas_workflow_check (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Conan & Ninja
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "conan==${CONAN_VERSION}" ninja pyyaml
+          conan profile detect --force
+
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-linux-${{ hashFiles('resources.lock.json') }}
+
+      - name: Build & Test Standalone Workflow Core
+        run: |
+          conan export deploy/conan/recipes/baas-nlohmann-json --version=3.11.3
+          conan install apps/BAAS/workflow_core \
+            -of build/core-deps \
+            -s build_type=Release \
+            --build=missing \
+            --no-remote
+          cmake -S apps/BAAS/workflow_core \
+            -B build/workflow-core-linux-release \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DGIT_COMMIT_HASH="${GITHUB_SHA}" \
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads" \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/build/core-deps/conan_toolchain.cmake"
+          cmake --build build/workflow-core-linux-release --parallel 4
+          ctest --test-dir build/workflow-core-linux-release --output-on-failure
+
+      - name: Verify Zero-OpenCV Linkage & Stage Artifact
+        run: |
+          BIN="build/workflow-core-linux-release/bin/baas_workflow_check"
+          test -x "${BIN}"
+          if ldd "${BIN}" | grep -Ei "opencv|onnxruntime|avcodec"; then
+            echo "error: baas_workflow_check unexpectedly linked heavy multimedia/ML libraries" >&2
+            exit 1
+          fi
+          mkdir -p dist/workflow-check-linux-x64
+          cp -f "${BIN}" dist/workflow-check-linux-x64/baas_workflow_check
+          strip dist/workflow-check-linux-x64/baas_workflow_check
+          chmod 0755 dist/workflow-check-linux-x64/baas_workflow_check
+          (cd dist/workflow-check-linux-x64 && sha256sum baas_workflow_check > SHA256SUMS.txt)
+
+      - name: Upload baas_workflow_check Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baas-workflow-check-linux-x64
+          path: dist/workflow-check-linux-x64/*
+          if-no-files-found: error
+
+  desktop-windows-x64:
+    name: Build Desktop Windows x64 (${{ matrix.variant }})
+    needs: plan
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            baas_preset: conan-windows-msvc-release-baas
+            conan_baas_out: build/conan/windows-msvc-release-baas
+            cuda_opt: 'False'
+            stage_platform: windows-x64
+            artifact_name: baas-app-bin-windows-x64
+            sync_prebuild: true
+          - variant: cuda
+            baas_preset: conan-windows-msvc-release-baas-cuda
+            conan_baas_out: build/conan/windows-msvc-release-baas-cuda
+            cuda_opt: 'True'
+            stage_platform: windows-x64-cuda
+            artifact_name: baas-app-bin-windows-x64-cuda
+            sync_prebuild: false
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: TheMrMilchmann/setup-msvc-dev@v3
+        with:
+          arch: x64
+
+      - name: Install Conan & Ninja
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "conan==$env:CONAN_VERSION" ninja pyyaml
+          python -m pip install -r apps/ocr_server/test/requirements.txt
+
+      - name: Cache Conan Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan2-win-x64-${{ matrix.variant }}-${{ hashFiles('deploy/conan/**') }}
+          restore-keys: |
+            conan2-win-x64-
+
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-win-${{ hashFiles('resources.lock.json') }}
+
+      - name: Export Private Conan Recipes & Install Dependencies
+        shell: pwsh
+        run: |
+          python deploy/conan/scripts/manage_recipes.py export
+          conan install deploy/conan `
+            -of build/conan/windows-msvc-release-ocr `
+            -pr:h=deploy/conan/profiles/windows-msvc-release `
+            -pr:h=deploy/conan/profiles/dependency-versions-default `
+            -o "&:onnxruntime_use_cuda=False" `
+            -o "&:use_ffmpeg=False" `
+            -o "&:use_benchmark=False" `
+            --build=missing `
+            --no-remote
+          conan install deploy/conan `
+            -of ${{ matrix.conan_baas_out }} `
+            -pr:h=deploy/conan/profiles/windows-msvc-release `
+            -pr:h=deploy/conan/profiles/dependency-versions-default `
+            -o "&:onnxruntime_use_cuda=${{ matrix.cuda_opt }}" `
+            -o "&:use_ffmpeg=True" `
+            -o "&:use_benchmark=False" `
+            --build=missing `
+            --no-remote
+
+      - name: Build & Test OCR Server Preset
+        shell: pwsh
+        run: |
+          cmake --preset conan-windows-msvc-release-ocr `
+            -DBUILD_TESTING=ON `
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="$env:GITHUB_WORKSPACE/build/baas-resource-downloads"
+          cmake --build --preset conan-windows-msvc-release-ocr --parallel 4
+          ctest --preset conan-windows-msvc-release-ocr
+
+      - name: Build & Test BAAS_APP Preset
+        shell: pwsh
+        run: |
+          cmake --preset ${{ matrix.baas_preset }} `
+            -DBUILD_TESTING=ON `
+            -DBAAS_BUNDLE_ADB=OFF `
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="$env:GITHUB_WORKSPACE/build/baas-resource-downloads"
+          cmake --build --preset ${{ matrix.baas_preset }} --parallel 4
+          if ("${{ matrix.variant }}" -eq "cpu") {
+            ctest --preset ${{ matrix.baas_preset }}
+          } else {
+            ctest --preset ${{ matrix.baas_preset }} -R "BAASWorkflow"
+          }
+
+      - name: Merge & Sanitize Unified Desktop Package
+        shell: pwsh
+        run: |
+          python deploy/conan/scripts/stage_prebuild_package.py `
+            --platform ${{ matrix.stage_platform }} `
+            --ocr-bin build/conan-windows-msvc-release-ocr/bin `
+            --baas-bin build/${{ matrix.baas_preset }}/bin `
+            --dest dist/${{ matrix.artifact_name }} `
+            --commit "$env:GITHUB_SHA"
+
+      - name: Upload Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.artifact_name }}
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Publish CPU Package to BAAS_Cpp_prebuild
+        if: ${{ matrix.sync_prebuild && needs.plan.outputs.publish_channel != 'none' }}
+        shell: bash
+        env:
+          PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
+          TARGET_BRANCH: windows-x64${{ needs.plan.outputs.branch_suffix }}
+          STAGE_DIR: dist/${{ matrix.artifact_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PREBUILD_TOKEN}" ]; then
+            echo "error: GHA_TOKEN_SECRET is required to push to pur1fying/BAAS_Cpp_prebuild" >&2
+            exit 1
+          fi
+          rm -rf prebuild
+          git init prebuild
+          git -C prebuild remote add origin "https://x-access-token:${PREBUILD_TOKEN}@github.com/pur1fying/BAAS_Cpp_prebuild.git"
+          if git -C prebuild ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -C prebuild fetch --depth=1 origin "${TARGET_BRANCH}"
+            git -C prebuild checkout -B "${TARGET_BRANCH}" FETCH_HEAD
+          else
+            git -C prebuild checkout --orphan "${TARGET_BRANCH}"
+          fi
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform windows-x64 \
+            --ocr-bin build/conan-windows-msvc-release-ocr/bin \
+            --baas-bin build/${{ matrix.baas_preset }}/bin \
+            --dest prebuild \
+            --commit "${GITHUB_SHA}"
+          git -C prebuild config user.name "github-actions[bot]"
+          git -C prebuild config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C prebuild add -A
+          if git -C prebuild diff --cached --quiet; then
+            echo "No changes to publish for ${TARGET_BRANCH}."
+          else
+            git -C prebuild commit -m "chore(prebuild): sync ${TARGET_BRANCH} from ${GITHUB_SHA}"
+            git -C prebuild push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          fi
+
+  desktop-linux-x64:
+    name: Build Desktop Linux x64
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain & System FFmpeg Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            g++-13 \
+            gcc-13 \
+            ninja-build \
+            pkg-config \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev
+
+      - name: Setup Python & Conan
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python Build/Test Packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "conan==${CONAN_VERSION}" pyyaml
+          python -m pip install -r apps/ocr_server/test/requirements.txt
+
+      - name: Cache Conan Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan2-linux-x64-${{ hashFiles('deploy/conan/**') }}
+
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-linux-${{ hashFiles('resources.lock.json') }}
+
+      - name: Export Private Conan Recipes & Install Dependencies
+        run: |
+          python deploy/conan/scripts/manage_recipes.py export
+          conan install deploy/conan \
+            -of build/conan/linux-gcc-release-ocr \
+            -pr:h=deploy/conan/profiles/linux-gcc-release \
+            -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -o "&:onnxruntime_use_cuda=False" \
+            -o "&:use_ffmpeg=False" \
+            -o "&:use_benchmark=False" \
+            --build=missing \
+            --no-remote
+          conan install deploy/conan \
+            -of build/conan/linux-gcc-release-baas \
+            -pr:h=deploy/conan/profiles/linux-gcc-release \
+            -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -o "&:onnxruntime_use_cuda=False" \
+            -o "&:use_ffmpeg=True" \
+            -o "&:use_benchmark=False" \
+            --build=missing \
+            --no-remote
+
+      - name: Build & Test OCR Server Preset
+        run: |
+          cmake --preset conan-linux-gcc-release-ocr \
+            -G Ninja \
+            -DBUILD_TESTING=ON \
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
+          cmake --build --preset conan-linux-gcc-release-ocr --parallel "$(nproc)"
+          ctest --preset conan-linux-gcc-release-ocr
+
+      - name: Build & Test BAAS_APP Preset
+        run: |
+          cmake --preset conan-linux-gcc-release-baas \
+            -DBUILD_TESTING=ON \
+            -DBAAS_BUNDLE_ADB=OFF \
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
+          cmake --build --preset conan-linux-gcc-release-baas --parallel "$(nproc)"
+          ctest --preset conan-linux-gcc-release-baas
+
+      - name: Merge & Sanitize Unified Desktop Package
+        run: |
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform linux-x64 \
+            --ocr-bin build/conan-linux-gcc-release-ocr/bin \
+            --baas-bin build/conan-linux-gcc-release-baas/bin \
+            --dest dist/baas-app-bin-linux-x64 \
+            --commit "${GITHUB_SHA}"
+
+      - name: Upload Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baas-app-bin-linux-x64
+          path: dist/baas-app-bin-linux-x64
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Publish Linux Package to BAAS_Cpp_prebuild
+        if: ${{ needs.plan.outputs.publish_channel != 'none' }}
+        env:
+          PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
+          TARGET_BRANCH: linux-x64${{ needs.plan.outputs.branch_suffix }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PREBUILD_TOKEN}" ]; then
+            echo "error: GHA_TOKEN_SECRET is required to push to pur1fying/BAAS_Cpp_prebuild" >&2
+            exit 1
+          fi
+          rm -rf prebuild
+          git init prebuild
+          git -C prebuild remote add origin "https://x-access-token:${PREBUILD_TOKEN}@github.com/pur1fying/BAAS_Cpp_prebuild.git"
+          if git -C prebuild ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -C prebuild fetch --depth=1 origin "${TARGET_BRANCH}"
+            git -C prebuild checkout -B "${TARGET_BRANCH}" FETCH_HEAD
+          else
+            git -C prebuild checkout --orphan "${TARGET_BRANCH}"
+          fi
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform linux-x64 \
+            --ocr-bin build/conan-linux-gcc-release-ocr/bin \
+            --baas-bin build/conan-linux-gcc-release-baas/bin \
+            --dest prebuild \
+            --commit "${GITHUB_SHA}"
+          git -C prebuild config user.name "github-actions[bot]"
+          git -C prebuild config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C prebuild add -A
+          if git -C prebuild diff --cached --quiet; then
+            echo "No changes to publish for ${TARGET_BRANCH}."
+          else
+            git -C prebuild commit -m "chore(prebuild): sync ${TARGET_BRANCH} from ${GITHUB_SHA}"
+            git -C prebuild push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          fi
+
+  desktop-macos-arm64:
+    name: Build Desktop macOS arm64
+    needs: plan
+    runs-on: macos-14
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Homebrew Build Dependencies
+        run: |
+          brew install ninja pkg-config ffmpeg@6
+          echo "BAAS_FFMPEG_PREFIX=$(brew --prefix ffmpeg@6)" >> "${GITHUB_ENV}"
+
+      - name: Setup Python & Conan
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python Build/Test Packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "conan==${CONAN_VERSION}" pyyaml
+          python -m pip install -r apps/ocr_server/test/requirements.txt
+
+      - name: Cache Conan Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan2-macos-arm64-${{ hashFiles('deploy/conan/**') }}
+
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-macos-${{ hashFiles('resources.lock.json') }}
+
+      - name: Export Private Conan Recipes & Install Dependencies
+        run: |
+          python deploy/conan/scripts/manage_recipes.py export
+          conan profile detect --name baas-macos-release --force
+          conan install deploy/conan \
+            -of build/conan/macos-appleclang-release-ocr \
+            -pr:h=baas-macos-release \
+            -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -s:h arch=armv8 \
+            -s:h build_type=Release \
+            -s:h compiler.cppstd=20 \
+            -o "&:onnxruntime_use_cuda=False" \
+            -o "&:use_ffmpeg=False" \
+            -o "&:use_benchmark=False" \
+            --build=missing \
+            --no-remote
+          conan install deploy/conan \
+            -of build/conan/macos-appleclang-release-baas \
+            -pr:h=baas-macos-release \
+            -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -s:h arch=armv8 \
+            -s:h build_type=Release \
+            -s:h compiler.cppstd=20 \
+            -o "&:onnxruntime_use_cuda=False" \
+            -o "&:use_ffmpeg=True" \
+            -o "&:use_benchmark=False" \
+            -o "baas-ffmpeg/*:provider=system" \
+            --build=missing \
+            --no-remote
+
+      - name: Build & Test OCR Server Preset
+        run: |
+          cmake --preset conan-macos-appleclang-release-ocr \
+            -G Ninja \
+            -DBUILD_TESTING=ON \
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
+          cmake --build --preset conan-macos-appleclang-release-ocr --parallel "$(sysctl -n hw.logicalcpu)"
+          ctest --preset conan-macos-appleclang-release-ocr
+
+      - name: Build & Test BAAS_APP Preset
+        run: |
+          cmake --preset conan-macos-appleclang-release-baas \
+            -DBUILD_TESTING=ON \
+            -DBAAS_BUNDLE_ADB=OFF \
+            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
+          cmake --build --preset conan-macos-appleclang-release-baas --parallel "$(sysctl -n hw.logicalcpu)"
+          ctest --preset conan-macos-appleclang-release-baas
+
+      - name: Merge & Sanitize Unified Desktop Package
+        run: |
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform macos-arm64 \
+            --ocr-bin build/conan-macos-appleclang-release-ocr/bin \
+            --baas-bin build/conan-macos-appleclang-release-baas/bin \
+            --dest dist/baas-app-bin-macos-arm64 \
+            --commit "${GITHUB_SHA}"
+
+      - name: Upload Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baas-app-bin-macos-arm64
+          path: dist/baas-app-bin-macos-arm64
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Publish macOS Package to BAAS_Cpp_prebuild
+        if: ${{ needs.plan.outputs.publish_channel != 'none' }}
+        env:
+          PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
+          TARGET_BRANCH: macos-arm64${{ needs.plan.outputs.branch_suffix }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PREBUILD_TOKEN}" ]; then
+            echo "error: GHA_TOKEN_SECRET is required to push to pur1fying/BAAS_Cpp_prebuild" >&2
+            exit 1
+          fi
+          rm -rf prebuild
+          git init prebuild
+          git -C prebuild remote add origin "https://x-access-token:${PREBUILD_TOKEN}@github.com/pur1fying/BAAS_Cpp_prebuild.git"
+          if git -C prebuild ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -C prebuild fetch --depth=1 origin "${TARGET_BRANCH}"
+            git -C prebuild checkout -B "${TARGET_BRANCH}" FETCH_HEAD
+          else
+            git -C prebuild checkout --orphan "${TARGET_BRANCH}"
+          fi
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform macos-arm64 \
+            --ocr-bin build/conan-macos-appleclang-release-ocr/bin \
+            --baas-bin build/conan-macos-appleclang-release-baas/bin \
+            --dest prebuild \
+            --commit "${GITHUB_SHA}"
+          git -C prebuild config user.name "github-actions[bot]"
+          git -C prebuild config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C prebuild add -A
+          if git -C prebuild diff --cached --quiet; then
+            echo "No changes to publish for ${TARGET_BRANCH}."
+          else
+            git -C prebuild commit -m "chore(prebuild): sync ${TARGET_BRANCH} from ${GITHUB_SHA}"
+            git -C prebuild push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          fi
+
+  android-ocr:
+    name: Build Android OCR (${{ matrix.target_arch }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target_arch: [arm64-v8a, x86_64]
+    steps:
+      - name: Checkout Exact Source Revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python & Conan
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Conan & Ninja
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "conan==${CONAN_VERSION}" ninja pyyaml
+          conan profile detect --force
+
+      - name: Resolve Android NDK Path
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
+            echo "error: Android NDK not found in ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME" >&2
+            exit 1
+          fi
+          echo "RESOLVED_NDK_PATH=${NDK_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Cache Conan Android Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan2-android-${{ matrix.target_arch }}-${{ hashFiles('deploy/conan/**') }}
+
+      - name: Export Private Conan Recipes & Install Android Dependencies
+        run: |
+          python deploy/conan/scripts/manage_recipes.py export
+          conan install deploy/conan \
+            -of "build/conan/android-clang-release-ocr-${{ matrix.target_arch }}" \
+            -pr:h="deploy/conan/profiles/android-clang-${{ matrix.target_arch }}-release" \
+            -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -c:h "tools.android:ndk_path=${RESOLVED_NDK_PATH}" \
+            -o "&:onnxruntime_use_cuda=False" \
+            -o "&:use_ffmpeg=False" \
+            -o "&:use_benchmark=False" \
+            --build=missing \
+            --no-remote
+
+      - name: Configure & Build Android OCR Shared Library
+        run: |
+          cmake --preset "conan-android-clang-release-ocr-${{ matrix.target_arch }}" \
+            -DANDROID_NDK_PATH="${RESOLVED_NDK_PATH}"
+          cmake --build --preset "conan-android-clang-release-ocr-${{ matrix.target_arch }}" --parallel "$(nproc)"
+
+      - name: Stage & Verify Android OCR Package
+        run: |
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform "android-${{ matrix.target_arch }}" \
+            --ocr-bin "build/conan-android-clang-release-ocr-${{ matrix.target_arch }}/bin" \
+            --dest "dist/baas-ocr-android-lib-${{ matrix.target_arch }}" \
+            --commit "${GITHUB_SHA}"
+
+      - name: Upload Android OCR Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baas-ocr-android-lib-${{ matrix.target_arch }}
+          path: dist/baas-ocr-android-lib-${{ matrix.target_arch }}
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Publish Android OCR to BAAS_Cpp_prebuild
+        if: ${{ needs.plan.outputs.publish_channel != 'none' }}
+        env:
+          PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
+          TARGET_BRANCH: android-${{ matrix.target_arch }}${{ needs.plan.outputs.branch_suffix }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PREBUILD_TOKEN}" ]; then
+            echo "error: GHA_TOKEN_SECRET is required to push to pur1fying/BAAS_Cpp_prebuild" >&2
+            exit 1
+          fi
+          rm -rf prebuild
+          git init prebuild
+          git -C prebuild remote add origin "https://x-access-token:${PREBUILD_TOKEN}@github.com/pur1fying/BAAS_Cpp_prebuild.git"
+          if git -C prebuild ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git -C prebuild fetch --depth=1 origin "${TARGET_BRANCH}"
+            git -C prebuild checkout -B "${TARGET_BRANCH}" FETCH_HEAD
+          else
+            git -C prebuild checkout --orphan "${TARGET_BRANCH}"
+          fi
+          python deploy/conan/scripts/stage_prebuild_package.py \
+            --platform "android-${{ matrix.target_arch }}" \
+            --ocr-bin "build/conan-android-clang-release-ocr-${{ matrix.target_arch }}/bin" \
+            --dest prebuild \
+            --commit "${GITHUB_SHA}"
+          git -C prebuild config user.name "github-actions[bot]"
+          git -C prebuild config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C prebuild add -A
+          if git -C prebuild diff --cached --quiet; then
+            echo "No changes to publish for ${TARGET_BRANCH}."
+          else
+            git -C prebuild commit -m "chore(prebuild): sync ${TARGET_BRANCH} from ${GITHUB_SHA}"
+            git -C prebuild push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          fi
+
+  publish-release:
+    name: Publish Stable GitHub Release & MirrorChyan
+    needs:
+      - plan
+      - workflow-check-linux-x64
+      - desktop-windows-x64
+      - desktop-linux-x64
+      - desktop-macos-arm64
+      - android-ocr
+    if: ${{ needs.plan.outputs.publish_channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download All Staged Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Archive Release Bundles & Compute SHA-256 Checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          (cd artifacts/baas-app-bin-windows-x64 && zip -qr ../../release_assets/baas-app-bin-windows-x64.zip .)
+          (cd artifacts/baas-app-bin-windows-x64-cuda && zip -qr ../../release_assets/baas-app-bin-windows-x64-cuda.zip .)
+          tar -C artifacts/baas-app-bin-linux-x64 -czf release_assets/baas-app-bin-linux-x64.tar.gz .
+          tar -C artifacts/baas-app-bin-macos-arm64 -czf release_assets/baas-app-bin-macos-arm64.tar.gz .
+          (cd artifacts/baas-ocr-android-lib-arm64-v8a && zip -qr ../../release_assets/baas-ocr-android-arm64-v8a.zip . -i '*' '.*')
+          (cd artifacts/baas-ocr-android-lib-x86_64 && zip -qr ../../release_assets/baas-ocr-android-x86_64.zip . -i '*' '.*')
+          tar -C artifacts/baas-workflow-check-linux-x64 -czf release_assets/baas-workflow-check-linux-x64.tar.gz .
+          (cd release_assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release_assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          files: release_assets/*
+          generate_release_notes: true
+          make_latest: true
+
+      - name: Trigger MirrorChyan Upload Workflows
+        if: ${{ github.repository == 'pur1fying/BAAS_Cpp' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run --repo "${GITHUB_REPOSITORY}" mirrorchyan_uploading.yml
+          gh workflow run --repo "${GITHUB_REPOSITORY}" mirrorchyan_release_note.yml
