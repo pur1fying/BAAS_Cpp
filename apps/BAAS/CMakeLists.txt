@@ -56,6 +56,7 @@ set(
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeEventSink.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/mcp/McpServer.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/auto_fight.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/ActionFactory.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/acc_handler.cpp"
@@ -109,6 +110,8 @@ target_link_libraries(
         BAAS::Runtime
         BAAS::YoloEngine
         BAAS::AutoFightWorkflowNative
+        BAAS::AutoFightAuthoringNative
+        BAAS::httplib
 )
 
 if(BUILD_BAAS_DEV_TOOLS)
@@ -123,6 +126,12 @@ add_executable(
         BAAS_APP
         main.cpp
 )
+
+if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
+    target_compile_definitions(BAAS_APP PRIVATE BAAS_GIT_COMMIT="${GIT_COMMIT_HASH}")
+else()
+    target_compile_definitions(BAAS_APP PRIVATE BAAS_GIT_COMMIT="unknown")
+endif()
 
 target_link_libraries(
         BAAS_APP
@@ -161,5 +170,11 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_test(
             NAME BAAS_auto_fight_execution_test
             COMMAND AutoFightExecutionTest
+    )
+    add_test(
+            NAME BAAS_mcp_server_cli_test
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/mcp_server_cli_test.py"
+                    "$<TARGET_FILE:BAAS_APP>"
     )
 endif()

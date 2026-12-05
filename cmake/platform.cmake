@@ -1,5 +1,7 @@
 function(detect_target_platform OUTPUT_VAR)
-    if(BAAS_OCR_ANDROID_BUILD)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR EMSCRIPTEN)
+        set(${OUTPUT_VAR} "Emscripten" PARENT_SCOPE)
+    elseif(BAAS_OCR_ANDROID_BUILD)
         set(${OUTPUT_VAR} "Android" PARENT_SCOPE)
     elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         set(${OUTPUT_VAR} "Linux" PARENT_SCOPE)

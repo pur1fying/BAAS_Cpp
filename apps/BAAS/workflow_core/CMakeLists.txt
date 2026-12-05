@@ -39,3 +39,4 @@ endif()
 
 include("${BAAS_PROJECT_PATH}/cmake/BAASResources.cmake")
 include("${BAAS_PROJECT_PATH}/apps/BAAS/cmake/AutoFightWorkflow.cmake")
+include("${BAAS_PROJECT_PATH}/apps/BAAS/cmake/AutoFightAuthoring.cmake")

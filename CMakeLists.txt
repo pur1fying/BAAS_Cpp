@@ -78,6 +78,7 @@ option(BUILD_BAAS_BENCHMARKS             "Build Google Benchmark suites"        
 option(BUILD_BAAS_NMS_BENCHMARK          "Build BAAS vs OpenCV dnn NMS Google Benchmark executable" OFF)
 option(BUILD_BAAS_DEV_TOOLS              "Build developer image extraction utilities in BAAS_APP"   OFF)
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan"  OFF)
+option(BAAS_BUILD_WASM                   "Build Contract C WASM authoring module"                   OFF)
 
 if(BUILD_TESTING)
     enable_testing()
@@ -124,9 +125,38 @@ if(BUILD_TESTING)
     baas_request_dependencies(opencv nlohmann_json spdlog simdutf onnxruntime)
 endif()
 
-baas_request_dependencies(nlohmann_json)
-
-baas_load_requested_dependencies()
+if(TARGET_OS_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM AND NOT BUILD_APP_BAAS AND NOT BUILD_BAAS_OCR)
+    if(BAAS_WORKFLOW_JSON_INCLUDE_DIR)
+        add_library(BAAS_workflow_json INTERFACE)
+        target_include_directories(BAAS_workflow_json INTERFACE "${BAAS_WORKFLOW_JSON_INCLUDE_DIR}")
+        add_library(BAAS::nlohmann_json ALIAS BAAS_workflow_json)
+    else()
+        find_package(baas-nlohmann-json CONFIG QUIET)
+        if(NOT TARGET BAAS::nlohmann_json)
+            find_package(nlohmann_json CONFIG QUIET)
+            if(TARGET nlohmann_json::nlohmann_json)
+                add_library(BAAS::nlohmann_json ALIAS nlohmann_json::nlohmann_json)
+            else()
+                set(_baas_json_single_hdr "${CMAKE_BINARY_DIR}/_deps/nlohmann_json/include/nlohmann/json.hpp")
+                if(NOT EXISTS "${_baas_json_single_hdr}")
+                    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/_deps/nlohmann_json/include/nlohmann")
+                    file(DOWNLOAD
+                            "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp"
+                            "${_baas_json_single_hdr}"
+                            EXPECTED_HASH SHA256=9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6
+                            SHOW_PROGRESS
+                    )
+                endif()
+                add_library(BAAS_workflow_json INTERFACE)
+                target_include_directories(BAAS_workflow_json INTERFACE "${CMAKE_BINARY_DIR}/_deps/nlohmann_json/include")
+                add_library(BAAS::nlohmann_json ALIAS BAAS_workflow_json)
+            endif()
+        endif()
+    endif()
+else()
+    baas_request_dependencies(nlohmann_json)
+    baas_load_requested_dependencies()
+endif()
 
 if(BUILD_TESTING AND NOT TARGET BAAS::FFmpeg)
     find_package(baas-ffmpeg CONFIG QUIET)
@@ -148,8 +178,9 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/SkillNameBenchmark.cmake")
 
-if(BUILD_APP_BAAS)
+if(BUILD_APP_BAAS OR BAAS_BUILD_WASM)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightAuthoring.cmake")
 endif()
 
 set(BAAS_APP_BAAS_CPP_DIR "${CMAKE_CURRENT_LIST_DIR}/apps/BAAS")

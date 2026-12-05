@@ -1,0 +1,1116 @@
+#include "module/auto_fight/mcp/McpServer.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
+
+#include <algorithm>
+#include <iostream>
+#include <string_view>
+#include <utility>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "module/auto_fight/authoring/AtomicFile.h"
+#include "module/auto_fight/authoring/AuthoringService.h"
+#include "module/auto_fight/authoring/EditableWorkflow.h"
+#include "module/auto_fight/authoring/OperationCodec.h"
+#include "module/auto_fight/workflow/AuthoringHash.h"
+#include "module/auto_fight/workflow/RuleCatalog.h"
+#include "module/auto_fight/workflow/SchemaService.h"
+#include "module/auto_fight/workflow/WorkflowParser.h"
+#include "module/auto_fight/workflow/WorkflowResources.h"
+
+BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+using OrderedJson = nlohmann::ordered_json;
+
+std::filesystem::path utf8_to_fs_path(std::string_view utf8)
+{
+    const std::u8string_view u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
+    return std::filesystem::path(u8);
+}
+
+std::string fs_path_to_utf8(const std::filesystem::path& p)
+{
+    const auto u8 = p.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
+OrderedJson jsonrpc_result(const nlohmann::json& id, OrderedJson result)
+{
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"result", std::move(result)},
+    };
+}
+
+OrderedJson jsonrpc_error(const nlohmann::json& id, int code, const std::string& message)
+{
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"error", {
+            {"code", code},
+            {"message", message},
+        }},
+    };
+}
+
+OrderedJson wrap_tool_result(OrderedJson payload, bool is_error)
+{
+    const std::string text = payload.dump();
+    return {
+        {"content", OrderedJson::array({
+            {
+                {"type", "text"},
+                {"text", text},
+            }
+        })},
+        {"structuredContent", std::move(payload)},
+        {"isError", is_error},
+    };
+}
+
+std::string str_arg(const OrderedJson& args, const std::string& key, const std::string& def = "")
+{
+    const auto it = args.find(key);
+    if (it != args.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    return def;
+}
+
+bool bool_arg(const OrderedJson& args, const std::string& key, bool def = false)
+{
+    const auto it = args.find(key);
+    if (it != args.end() && it->is_boolean()) {
+        return it->get<bool>();
+    }
+    return def;
+}
+
+OrderedJson build_mcp_tools_catalog()
+{
+    return OrderedJson::array({
+        {
+            {"name", "get_contract_info"},
+            {"description", "Return BAAS_Cpp commit, resource_identity, workspace root, server/language profiles, and supported typed operations."},
+            {"inputSchema", {{"type", "object"}, {"properties", OrderedJson::object()}}},
+        },
+        {
+            {"name", "list_workflows"},
+            {"description", "List all .json workflow files inside the configured workspace root."},
+            {"inputSchema", {{"type", "object"}, {"properties", OrderedJson::object()}}},
+        },
+        {
+            {"name", "read_workflow"},
+            {"description", "Read and validate a workflow file inside the workspace root."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"relative_path"}},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "validate_workflow"},
+            {"description", "Validate a workspace file or inline raw_json against BAAS_Cpp Workflow Core."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"raw_json", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"error_mode", {{"type", "string"}, {"enum", {"all", "first"}}}},
+                }},
+            }},
+        },
+        {
+            {"name", "get_contextual_schema"},
+            {"description", "Return contextual JSON Schema grounded in live draft/file context and embedded resources."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"properties", {
+                    {"target", {{"type", "string"}}},
+                    {"relative_path", {{"type", "string"}}},
+                    {"draft_id", {{"type", "string"}}},
+                    {"raw_json", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"partial_input", {{"type", "object"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "list_rules"},
+            {"description", "List authoritative BAAS_Cpp workflow and authoring validation rules."},
+            {"inputSchema", {{"type", "object"}, {"properties", OrderedJson::object()}}},
+        },
+        {
+            {"name", "describe_rule"},
+            {"description", "Describe a specific validation rule by rule_id."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"rule_id"}},
+                {"properties", {{"rule_id", {{"type", "string"}}}}},
+            }},
+        },
+        {
+            {"name", "analyze_compatibility"},
+            {"description", "Perform read-only compatibility analysis against server/language and resource_identity (never auto-migrates)."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"raw_json", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"expected_resource_identity", {{"type", "string"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "create_workflow"},
+            {"description", "Create a new minimal valid workflow file in the workspace (explicit overwrite required if file exists)."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"relative_path"}},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"start_state", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"overwrite", {{"type", "boolean"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "open_draft"},
+            {"description", "Open an existing workspace workflow into an atomic revision-tracked draft."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"relative_path"}},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "apply_draft_operations"},
+            {"description", "Apply an atomic batch of typed domain operations to an open draft (validation failure leaves revision unchanged)."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"draft_id", "operations"}},
+                {"properties", {
+                    {"draft_id", {{"type", "string"}}},
+                    {"operations", {{"type", "array"}}},
+                    {"preview_only", {{"type", "boolean"}}},
+                    {"expected_revision", {{"type", "integer"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "commit_draft"},
+            {"description", "Atomically commit an open valid draft to disk within the workspace."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"draft_id"}},
+                {"properties", {
+                    {"draft_id", {{"type", "string"}}},
+                    {"target_relative_path", {{"type", "string"}}},
+                    {"overwrite", {{"type", "boolean"}}},
+                    {"expected_source_sha256", {{"type", "string"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "apply_file_operations"},
+            {"description", "Atomically apply typed domain operations to a workspace workflow file and save if valid."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"relative_path", "operations"}},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"operations", {{"type", "array"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"expected_sha256", {{"type", "string"}}},
+                    {"preview_only", {{"type", "boolean"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "rename_workflow"},
+            {"description", "Atomically rename a workflow file inside the workspace (explicit overwrite required if destination exists)."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"source_relative_path", "target_relative_path"}},
+                {"properties", {
+                    {"source_relative_path", {{"type", "string"}}},
+                    {"target_relative_path", {{"type", "string"}}},
+                    {"overwrite", {{"type", "boolean"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "delete_workflow"},
+            {"description", "Delete an explicit workflow file inside the workspace (requires confirm_delete=true)."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"relative_path", "confirm_delete"}},
+                {"properties", {
+                    {"relative_path", {{"type", "string"}}},
+                    {"confirm_delete", {{"type", "boolean"}}},
+                    {"expected_sha256", {{"type", "string"}}},
+                }},
+            }},
+        },
+        {
+            {"name", "export_workflow"},
+            {"description", "Export a validated draft or workspace workflow to an explicit target_relative_path inside the workspace."},
+            {"inputSchema", {
+                {"type", "object"},
+                {"required", {"target_relative_path"}},
+                {"properties", {
+                    {"draft_id", {{"type", "string"}}},
+                    {"source_relative_path", {{"type", "string"}}},
+                    {"target_relative_path", {{"type", "string"}}},
+                    {"server", {{"type", "string"}}},
+                    {"language", {{"type", "string"}}},
+                    {"overwrite", {{"type", "boolean"}}},
+                }},
+            }},
+        },
+    });
+}
+
+bool is_allowed_http_origin(const std::string& origin) noexcept
+{
+    if (origin.empty()) {
+        return true;
+    }
+    const std::array<std::string_view, 7> prefixes = {
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]",
+        "https://127.0.0.1",
+        "https://localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    };
+    for (const auto pfx : prefixes) {
+        if (origin.size() >= pfx.size() &&
+            std::string_view(origin.data(), pfx.size()) == pfx) {
+            if (origin.size() == pfx.size() || origin[pfx.size()] == ':' || origin[pfx.size()] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool is_mcp_loopback_host(const std::string& host) noexcept
+{
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+}
+
+bool parse_mcp_cli_options(
+        const std::vector<std::string>& utf8_args,
+        McpCliOptions& out_options,
+        std::string& out_error
+)
+{
+    out_options = McpCliOptions{};
+    bool seen_transport = false;
+
+    auto read_val = [&](std::size_t& idx, const std::string& flag) -> std::optional<std::string> {
+        if (idx + 1 >= utf8_args.size()) {
+            out_error = "Missing value for MCP argument: " + flag;
+            return std::nullopt;
+        }
+        return utf8_args[++idx];
+    };
+
+    for (std::size_t i = 1; i < utf8_args.size(); ++i) {
+        const std::string& arg = utf8_args[i];
+        if (arg == "--mcp") {
+            continue;
+        }
+        if (arg == "--help" || arg == "-h") {
+            out_options.show_help = true;
+            return true;
+        }
+        if (arg == "--transport") {
+            const auto val = read_val(i, arg);
+            if (!val) return false;
+            if (seen_transport && out_options.transport != *val) {
+                out_error = "Conflicting --transport values specified.";
+                return false;
+            }
+            out_options.transport = *val;
+            seen_transport = true;
+        } else if (arg.rfind("--transport=", 0) == 0) {
+            const std::string val = arg.substr(std::string("--transport=").size());
+            if (seen_transport && out_options.transport != val) {
+                out_error = "Conflicting --transport values specified.";
+                return false;
+            }
+            out_options.transport = val;
+            seen_transport = true;
+        } else if (arg == "--workspace") {
+            const auto val = read_val(i, arg);
+            if (!val) return false;
+            out_options.workspace_dir = utf8_to_fs_path(*val);
+        } else if (arg.rfind("--workspace=", 0) == 0) {
+            out_options.workspace_dir = utf8_to_fs_path(arg.substr(std::string("--workspace=").size()));
+        } else if (arg == "--host") {
+            const auto val = read_val(i, arg);
+            if (!val) return false;
+            out_options.host = *val;
+        } else if (arg.rfind("--host=", 0) == 0) {
+            out_options.host = arg.substr(std::string("--host=").size());
+        } else if (arg == "--port") {
+            const auto val = read_val(i, arg);
+            if (!val) return false;
+            try {
+                std::size_t pos = 0;
+                const int parsed = std::stoi(*val, &pos);
+                if (pos != val->size() || parsed < 0 || parsed > 65535) {
+                    out_error = "Invalid --port value: " + *val;
+                    return false;
+                }
+                out_options.port = parsed;
+            } catch (const std::exception&) {
+                out_error = "Invalid --port value: " + *val;
+                return false;
+            }
+        } else if (arg.rfind("--port=", 0) == 0) {
+            const std::string val = arg.substr(std::string("--port=").size());
+            try {
+                std::size_t pos = 0;
+                const int parsed = std::stoi(val, &pos);
+                if (pos != val.size() || parsed < 0 || parsed > 65535) {
+                    out_error = "Invalid --port value: " + val;
+                    return false;
+                }
+                out_options.port = parsed;
+            } catch (const std::exception&) {
+                out_error = "Invalid --port value: " + val;
+                return false;
+            }
+        } else {
+            out_error = "Unsupported argument in exclusive --mcp mode: " + arg;
+            return false;
+        }
+    }
+
+    if (out_options.transport != "stdio" && out_options.transport != "http") {
+        out_error = "Invalid --transport '" + out_options.transport + "' (expected 'stdio' or 'http').";
+        return false;
+    }
+    if (out_options.workspace_dir.empty()) {
+        out_error = "--mcp mode requires explicit --workspace <dir>.";
+        return false;
+    }
+    if (out_options.transport == "http" && !is_mcp_loopback_host(out_options.host)) {
+        out_error = "Non-loopback --host '" + out_options.host + "' is forbidden; only 127.0.0.1, ::1, or localhost are allowed.";
+        return false;
+    }
+    return true;
+}
+
+McpWorkspaceSession::McpWorkspaceSession(
+        PathPolicy policy,
+        std::string baas_cpp_commit
+)
+    : path_policy_(std::move(policy)),
+      recovery_store_(path_policy_.canonical_root() / ".baas_authoring_recovery"),
+      draft_store_(path_policy_, recovery_store_),
+      committer_(draft_store_, path_policy_),
+      baas_cpp_commit_(std::move(baas_cpp_commit))
+{
+}
+
+std::unique_ptr<McpWorkspaceSession> McpWorkspaceSession::create(
+        const std::filesystem::path& workspace_dir,
+        const std::string& baas_cpp_commit,
+        std::string& out_error
+)
+{
+    auto policy = PathPolicy::from_workspace_root(workspace_dir, out_error);
+    if (!policy.has_value()) {
+        return nullptr;
+    }
+    return std::unique_ptr<McpWorkspaceSession>(
+            new McpWorkspaceSession(std::move(*policy), baas_cpp_commit));
+}
+
+std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::string& raw_line)
+{
+    OrderedJson req;
+    try {
+        req = OrderedJson::parse(raw_line);
+    } catch (const std::exception& e) {
+        return jsonrpc_error(nullptr, -32700, std::string("Parse error: ") + e.what()).dump();
+    }
+    if (!req.is_object()) {
+        return jsonrpc_error(nullptr, -32600, "Invalid Request: root must be a JSON object.").dump();
+    }
+
+    const bool has_id = req.contains("id");
+    const nlohmann::json id = has_id ? nlohmann::json(req["id"]) : nlohmann::json(nullptr);
+    if (!req.contains("method") || !req["method"].is_string()) {
+        if (!has_id) {
+            return std::nullopt;
+        }
+        return jsonrpc_error(id, -32600, "Invalid Request: missing string 'method'.").dump();
+    }
+    const std::string method = req["method"].get<std::string>();
+    const OrderedJson params = (req.contains("params") && req["params"].is_object())
+            ? req["params"]
+            : OrderedJson::object();
+
+    // JSON-RPC notifications (e.g. notifications/initialized) produce no response frame.
+    if (!has_id) {
+        return std::nullopt;
+    }
+
+    if (method == "ping") {
+        return jsonrpc_result(id, OrderedJson::object()).dump();
+    }
+
+    if (method == "initialize") {
+        std::string proto_ver = str_arg(params, "protocolVersion", "2025-06-18");
+        OrderedJson init_res = {
+            {"protocolVersion", proto_ver},
+            {"capabilities", {
+                {"tools", {{"listChanged", false}}},
+                {"resources", {{"subscribe", false}, {"listChanged", false}}},
+            }},
+            {"serverInfo", {
+                {"name", "baas-auto-fight-mcp"},
+                {"version", "1.0.0"},
+                {"baas_cpp_commit", baas_cpp_commit_},
+                {"resource_identity", workflow_resources().identity},
+            }},
+        };
+        return jsonrpc_result(id, std::move(init_res)).dump();
+    }
+
+    if (method == "server/discover") {
+        OrderedJson disc = {
+            {"protocol_version", "2026-07-28"},
+            {"baas_cpp_commit", baas_cpp_commit_},
+            {"resource_identity", workflow_resources().identity},
+            {"workspace_root", fs_path_to_utf8(path_policy_.canonical_root())},
+            {"methods", {"initialize", "ping", "server/discover", "tools/list", "tools/call", "resources/list", "resources/read"}},
+            {"tools", build_mcp_tools_catalog()},
+        };
+        return jsonrpc_result(id, std::move(disc)).dump();
+    }
+
+    if (method == "tools/list") {
+        return jsonrpc_result(id, {{"tools", build_mcp_tools_catalog()}}).dump();
+    }
+
+    if (method == "resources/list") {
+        OrderedJson res_list = OrderedJson::array();
+        for (const auto& rel : path_policy_.list_workspace_json_files()) {
+            res_list.push_back({
+                {"uri", "baas-axis:///" + rel},
+                {"name", rel},
+                {"mimeType", "application/json"},
+            });
+        }
+        return jsonrpc_result(id, {{"resources", std::move(res_list)}}).dump();
+    }
+
+    if (method == "resources/read") {
+        const std::string uri = str_arg(params, "uri");
+        const std::string prefix = "baas-axis:///";
+        if (uri.rfind(prefix, 0) != 0) {
+            return jsonrpc_error(id, -32602, "Unsupported resource URI scheme: " + uri).dump();
+        }
+        const std::string rel = uri.substr(prefix.size());
+        ResolvedWorkspacePath resolved;
+        WorkflowErrors path_err;
+        if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+            return jsonrpc_error(id, -32602, path_err.code + ": " + path_err.message).dump();
+        }
+        const auto read_res = atomic_read_regular_file(resolved.target_path);
+        if (!read_res.ok) {
+            return jsonrpc_error(id, -32602, read_res.error_code + ": " + read_res.message).dump();
+        }
+        OrderedJson contents = OrderedJson::array({
+            {
+                {"uri", uri},
+                {"mimeType", "application/json"},
+                {"text", read_res.bytes},
+            }
+        });
+        return jsonrpc_result(id, {{"contents", std::move(contents)}}).dump();
+    }
+
+    if (method == "tools/call") {
+        const std::string tool_name = str_arg(params, "name");
+        const OrderedJson args = (params.contains("arguments") && params["arguments"].is_object())
+                ? params["arguments"]
+                : OrderedJson::object();
+        const std::string server = str_arg(args, "server", "CN");
+        const std::string language = str_arg(args, "language", "zh-cn");
+
+        if (tool_name == "get_contract_info") {
+            OrderedJson info = OrderedJson::parse(dispatch_authoring_json_request(
+                    OrderedJson{{"op", "get_contract_info"}}.dump(), baas_cpp_commit_));
+            info["workspace_root"] = fs_path_to_utf8(path_policy_.canonical_root());
+            return jsonrpc_result(id, wrap_tool_result(std::move(info), false)).dump();
+        }
+
+        if (tool_name == "list_workflows") {
+            OrderedJson items = OrderedJson::array();
+            for (const auto& rel : path_policy_.list_workspace_json_files()) {
+                ResolvedWorkspacePath resolved;
+                WorkflowErrors ignored;
+                if (path_policy_.resolve_json_path(rel, resolved, ignored)) {
+                    const auto rd = atomic_read_regular_file(resolved.target_path);
+                    if (rd.ok) {
+                        items.push_back({
+                            {"relative_path", rel},
+                            {"sha256", rd.sha256},
+                            {"size_bytes", rd.bytes.size()},
+                        });
+                    }
+                }
+            }
+            return jsonrpc_result(id, wrap_tool_result({{"ok", true}, {"workflows", std::move(items)}}, false)).dump();
+        }
+
+        if (tool_name == "read_workflow") {
+            const std::string rel = str_arg(args, "relative_path");
+            ResolvedWorkspacePath resolved;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+            const auto rd = atomic_read_regular_file(resolved.target_path);
+            if (!rd.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+            }
+            OrderedJson parsed = OrderedJson::parse(dispatch_authoring_json_request(
+                    OrderedJson{
+                        {"op", "parse_workflow"},
+                        {"raw_json", rd.bytes},
+                        {"server", server},
+                        {"language", language},
+                    }.dump(),
+                    baas_cpp_commit_
+            ));
+            parsed["relative_path"] = resolved.normalized_relative;
+            parsed["raw_json"] = rd.bytes;
+            return jsonrpc_result(id, wrap_tool_result(std::move(parsed), false)).dump();
+        }
+
+        if (tool_name == "validate_workflow" || tool_name == "analyze_compatibility") {
+            std::string raw_json = str_arg(args, "raw_json");
+            const std::string rel = str_arg(args, "relative_path");
+            if (raw_json.empty() && !rel.empty()) {
+                ResolvedWorkspacePath resolved;
+                WorkflowErrors path_err;
+                if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                }
+                const auto rd = atomic_read_regular_file(resolved.target_path);
+                if (!rd.ok) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+                }
+                raw_json = rd.bytes;
+            }
+            OrderedJson sub_req = {
+                {"op", tool_name == "validate_workflow" ? "parse_workflow" : "analyze_compatibility"},
+                {"raw_json", raw_json},
+                {"server", server},
+                {"language", language},
+                {"error_mode", str_arg(args, "error_mode", "all")},
+                {"expected_resource_identity", str_arg(args, "expected_resource_identity")},
+            };
+            OrderedJson out = OrderedJson::parse(dispatch_authoring_json_request(sub_req.dump(), baas_cpp_commit_));
+            const bool is_err = !out.value("ok", false);
+            return jsonrpc_result(id, wrap_tool_result(std::move(out), is_err)).dump();
+        }
+
+        if (tool_name == "get_contextual_schema") {
+            std::string raw_json = str_arg(args, "raw_json");
+            const std::string draft_id = str_arg(args, "draft_id");
+            const std::string rel = str_arg(args, "relative_path");
+            if (raw_json.empty() && !draft_id.empty()) {
+                const auto snap = draft_store_.get_draft(draft_id);
+                if (!snap.has_value()) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", {{"code", "DRAFT_NOT_FOUND"}, {"message", "Unknown draft_id"}}}}, true)).dump();
+                }
+                raw_json = snap->raw_json;
+            } else if (raw_json.empty() && !rel.empty()) {
+                ResolvedWorkspacePath resolved;
+                WorkflowErrors path_err;
+                if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                }
+                const auto rd = atomic_read_regular_file(resolved.target_path);
+                if (!rd.ok) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+                }
+                raw_json = rd.bytes;
+            }
+            SchemaQueryOptions query;
+            query.target = str_arg(args, "target", "workflow");
+            query.server = server;
+            query.language = language;
+            query.workflow_json = std::move(raw_json);
+            if (args.contains("partial_input") && args["partial_input"].is_object()) {
+                query.partial_input = args["partial_input"];
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"resource_identity", workflow_resources().identity},
+                {"schema", build_contextual_schema(query)},
+            }, false)).dump();
+        }
+
+        if (tool_name == "list_rules" || tool_name == "describe_rule") {
+            OrderedJson sub_req = args;
+            sub_req["op"] = tool_name;
+            OrderedJson out = OrderedJson::parse(dispatch_authoring_json_request(sub_req.dump(), baas_cpp_commit_));
+            const bool is_err = !out.value("ok", false);
+            return jsonrpc_result(id, wrap_tool_result(std::move(out), is_err)).dump();
+        }
+
+        if (tool_name == "create_workflow") {
+            const std::string rel = str_arg(args, "relative_path");
+            const std::string start_st = str_arg(args, "start_state", "start");
+            const bool overwrite = bool_arg(args, "overwrite", false);
+
+            ResolvedWorkspacePath resolved;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+
+            const WorkflowParseOptions opts{
+                .EmulatorServer = server,
+                .EmulatorLanguage = language,
+                .error_mode = WorkflowParseErrorMode::ALL,
+            };
+            const EditableWorkflow wf = EditableWorkflow::create_minimal(start_st, opts);
+            if (wf.model().has_errors()) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(wf.model().Errors.front())}}, true)).dump();
+            }
+
+            const auto wr = atomic_write_regular_file(resolved.target_path, wf.raw_json(), overwrite);
+            if (!wr.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"relative_path", resolved.normalized_relative},
+                {"sha256", wr.sha256},
+                {"raw_json", wf.raw_json()},
+            }, false)).dump();
+        }
+
+        if (tool_name == "open_draft") {
+            const std::string rel = str_arg(args, "relative_path");
+            DraftSnapshot snap;
+            WorkflowErrors err;
+            if (!draft_store_.open_from_file(rel, server, language, snap, err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(err)}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"draft_id", snap.draft_id},
+                {"relative_path", snap.relative_path},
+                {"revision", snap.revision},
+                {"source_sha256", snap.source_sha256},
+                {"draft_sha256", snap.draft_sha256},
+                {"commit_eligible", snap.commit_eligible},
+            }, false)).dump();
+        }
+
+        if (tool_name == "apply_draft_operations") {
+            const std::string draft_id = str_arg(args, "draft_id");
+            if (!args.contains("operations")) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", "MISSING_OPERATIONS"}, {"message", "Missing 'operations' array."}}}}, true)).dump();
+            }
+            OperationBatch batch;
+            std::vector<WorkflowErrors> dec_errs;
+            if (!decode_operation_batch(args["operations"], batch, dec_errs)) {
+                OrderedJson errs = OrderedJson::array();
+                for (const auto& e : dec_errs) errs.push_back(serialize_workflow_diagnostic(e));
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+            }
+            std::optional<std::uint64_t> expected_rev;
+            if (args.contains("expected_revision") && args["expected_revision"].is_number_unsigned()) {
+                expected_rev = args["expected_revision"].get<std::uint64_t>();
+            }
+            const bool preview_only = bool_arg(args, "preview_only", false);
+            const auto res = draft_store_.apply_operations(draft_id, batch, preview_only, expected_rev);
+            OrderedJson out = serialize_batch_result(res);
+            out["draft_id"] = draft_id;
+            return jsonrpc_result(id, wrap_tool_result(std::move(out), res.has_errors)).dump();
+        }
+
+        if (tool_name == "commit_draft") {
+            const std::string draft_id = str_arg(args, "draft_id");
+            const std::string target_rel = str_arg(args, "target_relative_path");
+            const bool overwrite = bool_arg(args, "overwrite", false);
+            const std::string expected_sha = str_arg(args, "expected_source_sha256");
+
+            const auto commit_res = committer_.commit_draft(draft_id, target_rel, overwrite, expected_sha);
+            if (!commit_res.committed) {
+                OrderedJson errs = OrderedJson::array();
+                for (const auto& e : commit_res.errors) errs.push_back(serialize_workflow_diagnostic(e));
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"committed", false}, {"errors", std::move(errs)}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"committed", true},
+                {"draft_id", draft_id},
+                {"relative_path", commit_res.relative_path},
+                {"sha256", commit_res.sha256},
+            }, false)).dump();
+        }
+
+        if (tool_name == "apply_file_operations") {
+            const std::string rel = str_arg(args, "relative_path");
+            const std::string expected_sha = str_arg(args, "expected_sha256");
+            const bool preview_only = bool_arg(args, "preview_only", false);
+            ResolvedWorkspacePath resolved;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+            const auto rd = atomic_read_regular_file(resolved.target_path);
+            if (!rd.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+            }
+            if (!expected_sha.empty() && rd.sha256 != expected_sha) {
+                return jsonrpc_result(id, wrap_tool_result({
+                    {"ok", false},
+                    {"applied", false},
+                    {"error", {{"code", "REVISION_CONFLICT"}, {"message", "File SHA-256 mismatch."}}},
+                }, true)).dump();
+            }
+            if (!args.contains("operations")) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", "MISSING_OPERATIONS"}, {"message", "Missing 'operations'."}}}}, true)).dump();
+            }
+            OperationBatch batch;
+            std::vector<WorkflowErrors> dec_errs;
+            if (!decode_operation_batch(args["operations"], batch, dec_errs)) {
+                OrderedJson errs = OrderedJson::array();
+                for (const auto& e : dec_errs) errs.push_back(serialize_workflow_diagnostic(e));
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+            }
+
+            const WorkflowParseOptions opts{
+                .EmulatorServer = server,
+                .EmulatorLanguage = language,
+                .error_mode = WorkflowParseErrorMode::ALL,
+            };
+            std::vector<WorkflowErrors> init_errs;
+            auto editable = EditableWorkflow::from_json_bytes(rd.bytes, opts, 0, init_errs);
+            if (!editable.has_value()) {
+                OrderedJson errs = OrderedJson::array();
+                for (const auto& e : init_errs) errs.push_back(serialize_workflow_diagnostic(e));
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+            }
+
+            const auto exec_res = execute_operation_batch(*editable, batch, preview_only);
+            if (exec_res.has_errors) {
+                return jsonrpc_result(id, wrap_tool_result(serialize_batch_result(exec_res), true)).dump();
+            }
+            if (!preview_only) {
+                const auto wr = atomic_write_regular_file(resolved.target_path, exec_res.raw_json, true, rd.sha256);
+                if (!wr.ok) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"applied", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+                }
+            }
+            OrderedJson out = serialize_batch_result(exec_res);
+            out["relative_path"] = resolved.normalized_relative;
+            return jsonrpc_result(id, wrap_tool_result(std::move(out), false)).dump();
+        }
+
+        if (tool_name == "rename_workflow") {
+            const std::string src_rel = str_arg(args, "source_relative_path");
+            const std::string dst_rel = str_arg(args, "target_relative_path");
+            const bool overwrite = bool_arg(args, "overwrite", false);
+            ResolvedWorkspacePath src_res;
+            ResolvedWorkspacePath dst_res;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(src_rel, src_res, path_err) ||
+                !path_policy_.resolve_json_path(dst_rel, dst_res, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+            const auto rn = atomic_rename_regular_file(src_res.target_path, dst_res.target_path, overwrite);
+            if (!rn.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", rn.error_code}, {"message", rn.message}}}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"source_relative_path", src_res.normalized_relative},
+                {"target_relative_path", dst_res.normalized_relative},
+                {"sha256", rn.sha256},
+            }, false)).dump();
+        }
+
+        if (tool_name == "delete_workflow") {
+            const std::string rel = str_arg(args, "relative_path");
+            const bool confirm_del = bool_arg(args, "confirm_delete", false);
+            if (!confirm_del) {
+                return jsonrpc_result(id, wrap_tool_result({
+                    {"ok", false},
+                    {"error", {{"code", "CONFIRM_DELETE_REQUIRED"}, {"message", "delete_workflow requires confirm_delete=true."}}},
+                }, true)).dump();
+            }
+            ResolvedWorkspacePath resolved;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+            const auto del = atomic_delete_regular_file(resolved.target_path, str_arg(args, "expected_sha256"));
+            if (!del.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", del.error_code}, {"message", del.message}}}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"deleted", true},
+                {"relative_path", resolved.normalized_relative},
+                {"deleted_sha256", del.sha256},
+            }, false)).dump();
+        }
+
+        if (tool_name == "export_workflow") {
+            const std::string dst_rel = str_arg(args, "target_relative_path");
+            const bool overwrite = bool_arg(args, "overwrite", false);
+            ResolvedWorkspacePath dst_res;
+            WorkflowErrors path_err;
+            if (!path_policy_.resolve_json_path(dst_rel, dst_res, path_err)) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            }
+
+            std::string raw_payload;
+            const std::string draft_id = str_arg(args, "draft_id");
+            const std::string src_rel = str_arg(args, "source_relative_path");
+            if (!draft_id.empty()) {
+                const auto snap = draft_store_.get_draft(draft_id);
+                if (!snap.has_value()) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", {{"code", "DRAFT_NOT_FOUND"}, {"message", "Unknown draft_id."}}}}, true)).dump();
+                }
+                raw_payload = snap->raw_json;
+            } else if (!src_rel.empty()) {
+                ResolvedWorkspacePath src_res;
+                if (!path_policy_.resolve_json_path(src_rel, src_res, path_err)) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                }
+                const auto rd = atomic_read_regular_file(src_res.target_path);
+                if (!rd.ok) {
+                    return jsonrpc_result(id, wrap_tool_result(
+                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+                }
+                raw_payload = rd.bytes;
+            } else {
+                return jsonrpc_result(id, wrap_tool_result({
+                    {"ok", false},
+                    {"error", {{"code", "MISSING_SOURCE"}, {"message", "Provide draft_id or source_relative_path."}}},
+                }, true)).dump();
+            }
+
+            const WorkflowParseOptions opts{
+                .EmulatorServer = server,
+                .EmulatorLanguage = language,
+                .error_mode = WorkflowParseErrorMode::ALL,
+            };
+            const WorkflowModel checked = parse_workflow(raw_payload, opts);
+            if (checked.has_errors()) {
+                OrderedJson errs = OrderedJson::array();
+                for (const auto& d : checked.Errors) {
+                    if (d.severity == DiagnosticSeverity::ERROR_DIAGNOSTIC) {
+                        errs.push_back(serialize_workflow_diagnostic(d));
+                    }
+                }
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"exported", false}, {"errors", std::move(errs)}}, true)).dump();
+            }
+
+            const auto wr = atomic_write_regular_file(dst_res.target_path, raw_payload, overwrite);
+            if (!wr.ok) {
+                return jsonrpc_result(id, wrap_tool_result(
+                        {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+            }
+            return jsonrpc_result(id, wrap_tool_result({
+                {"ok", true},
+                {"exported", true},
+                {"target_relative_path", dst_res.normalized_relative},
+                {"sha256", wr.sha256},
+                {"resource_identity", workflow_resources().identity},
+            }, false)).dump();
+        }
+
+        return jsonrpc_error(id, -32601, "Unknown MCP tool: " + tool_name).dump();
+    }
+
+    return jsonrpc_error(id, -32601, "Method not found: " + method).dump();
+}
+
+int run_auto_fight_mcp_server(
+        const std::vector<std::string>& utf8_args,
+        const std::string& baas_cpp_commit
+)
+{
+    McpCliOptions opts;
+    std::string cli_err;
+    if (!parse_mcp_cli_options(utf8_args, opts, cli_err)) {
+        std::cerr << cli_err << '\n';
+        return 1;
+    }
+
+    if (opts.show_help) {
+        std::cerr << "Usage: BAAS_APP --mcp --workspace <dir> [--transport stdio|http] [--host 127.0.0.1] [--port <port>]\n";
+        return 0;
+    }
+
+    std::string session_err;
+    auto session = McpWorkspaceSession::create(opts.workspace_dir, baas_cpp_commit, session_err);
+    if (session == nullptr) {
+        std::cerr << session_err << '\n';
+        return 1;
+    }
+
+    if (opts.transport == "stdio") {
+#ifdef _WIN32
+        (void)_setmode(_fileno(stdin), _O_BINARY);
+        (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const auto resp = session->handle_jsonrpc_line(line);
+            if (resp.has_value()) {
+                std::cout << *resp << '\n';
+                std::cout.flush();
+            }
+        }
+        return 0;
+    }
+
+    httplib::Server svr;
+    std::mutex session_mutex;
+
+    svr.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
+    });
+
+    svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.remote_addr != "127.0.0.1" && req.remote_addr != "::1" &&
+            req.remote_addr != "::ffff:127.0.0.1") {
+            res.status = 403;
+            res.set_content("{\"error\":\"Loopback clients only\"}", "application/json; charset=utf-8");
+            return;
+        }
+        const std::string origin = req.get_header_value("Origin");
+        if (!is_allowed_http_origin(origin)) {
+            res.status = 403;
+            res.set_content("{\"error\":\"Origin rejected\"}", "application/json; charset=utf-8");
+            return;
+        }
+        if (req.body.size() > MAX_WORKFLOW_FILE_BYTES * 2) {
+            res.status = 413;
+            res.set_content("{\"error\":\"Payload too large\"}", "application/json; charset=utf-8");
+            return;
+        }
+
+        std::optional<std::string> reply;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex);
+            reply = session->handle_jsonrpc_line(req.body);
+        }
+        if (!reply.has_value()) {
+            res.status = 202;
+            return;
+        }
+        res.status = 200;
+        res.set_content(*reply, "application/json; charset=utf-8");
+    });
+
+    const std::string bind_host = (opts.host == "localhost") ? std::string("127.0.0.1") : opts.host;
+    int bound_port = opts.port;
+    if (opts.port == 0) {
+        bound_port = svr.bind_to_any_port(bind_host);
+        if (bound_port <= 0) {
+            std::cerr << "Failed to bind loopback MCP HTTP server on " << bind_host << '\n';
+            return 1;
+        }
+    } else {
+        if (!svr.bind_to_port(bind_host, opts.port)) {
+            std::cerr << "Failed to bind loopback MCP HTTP server on " << bind_host << ":" << opts.port << '\n';
+            return 1;
+        }
+    }
+
+    std::cerr << "MCP_HTTP_LISTENING http://" << bind_host << ":" << bound_port << "/mcp\n";
+    std::cerr.flush();
+    (void)svr.listen_after_bind();
+    return 0;
+}
+
+BAAS_NAMESPACE_END
