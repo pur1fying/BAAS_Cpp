@@ -150,11 +150,64 @@ void BAASImageResource::keys(std::vector<std::string>& out) const
     }
 }
 
+bool BAASImageResource::resolve_key(
+        const std::string& prefix,
+        const std::string& group_and_name,
+        std::string& out_key
+) const
+{
+    const std::string primary = prefix + group_and_name;
+    const std::string fallback = "shared." + group_and_name;
+    std::shared_lock<std::shared_mutex> lock(resource_mutex);
+    if (images.find(primary) != images.end()) {
+        out_key = primary;
+        return true;
+    }
+    if (images.find(fallback) != images.end()) {
+        out_key = fallback;
+        return true;
+    }
+    out_key = primary;
+    return false;
+}
+
+void BAASImageResource::load_shared()
+{
+    const std::string shared_checker = "shared..";
+    {
+        std::unique_lock<std::shared_mutex> lock(resource_mutex);
+        if (images.find(shared_checker) != images.end()) {
+            return;
+        }
+        images.emplace(shared_checker, BAASImage());
+    }
+
+    const std::filesystem::path shared_base = BAAS_IMAGE_RESOURCE_DIR / "shared";
+    const std::filesystem::path info_path = shared_base / "image_info";
+    if (!std::filesystem::exists(info_path)) {
+        return;
+    }
+
+    int total_loaded = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(info_path)) {
+        if (std::filesystem::is_regular_file(entry) && entry.path().extension() == ".json") {
+            total_loaded += load_from_json_root("shared.", "shared", shared_base, entry.path());
+        }
+    }
+
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo(
+                "Image Resource [ shared ] loaded [ " + std::to_string(total_loaded) + " ] images"
+        );
+    }
+}
+
 void BAASImageResource::load(
         const std::string& server,
         const std::string& language
 )
 {
+    load_shared();
     if (BAASGlobalLogger != nullptr) {
         BAASGlobalLogger->BAASInfo(
                 "Load Image Resource Server : [ " + server + " ] Language : [ " + language + " ]"
@@ -178,8 +231,8 @@ void BAASImageResource::load(
     resource_path(server, language, "image_info", info_path);
     if (!std::filesystem::exists(info_path)) {
         if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError(
-                    "Image Resource [ " + server + " ] [ " + language + " ] not found"
+            BAASGlobalLogger->BAASInfo(
+                    "Image Resource [ " + server + " ] [ " + language + " ] has no localized overrides; using shared"
             );
         }
         return;
@@ -216,14 +269,30 @@ int BAASImageResource::load_from_json(
         const std::filesystem::path& json_path
 )
 {
+    std::filesystem::path base_dir;
+    resource_path(server, language, "", base_dir);
+    return load_from_json_root(
+            server + "." + language + ".",
+            server + "." + language,
+            base_dir,
+            json_path
+    );
+}
+
+int BAASImageResource::load_from_json_root(
+        const std::string& key_prefix,
+        const std::string& log_scope,
+        const std::filesystem::path& base_dir,
+        const std::filesystem::path& json_path
+)
+{
     int successfully_loaded_cnt = 0;
     BAASConfig info(json_path, BAASGlobalLogger);
     std::string group = info.getString("group");
     std::string rel_path = info.getString("path");
     std::string json_ptr = "/image";
     nlohmann::json j = info.get(json_ptr, nlohmann::json());
-    std::filesystem::path group_path;
-    resource_path(server, language, rel_path, group_path);
+    const std::filesystem::path group_path = base_dir / rel_path;
     for (const auto& it : j.items()) {
         const std::string& name = it.key();
         std::vector<int> region =
@@ -231,22 +300,25 @@ int BAASImageResource::load_from_json(
         std::uint8_t dir = info.get(json_ptr + "/" + name + "/direction", std::uint8_t(0));
         BAASImage image(region, dir);
         std::filesystem::path image_path = group_path / (name + ".png");
+        const std::string full_key = key_prefix + group + "." + name;
         if (!BAASImageUtil::load(image_path.string(), image.image)) {
             if (BAASGlobalLogger != nullptr) {
                 BAASGlobalLogger->BAASError(
-                        "Image [ " + get_resource_pointer(server, language, group, name) +
-                        " ] load failed, reason : not exist or broken"
+                        "Image [ " + full_key + " ] load failed, reason : not exist or broken"
                 );
                 BAASGlobalLogger->Path(image_path);
             }
             continue;
         }
-        if (!check_shape(image, server, language, group, name)) {
+        if (!check_shape(image, log_scope, "", group, name)) {
             continue;
         }
         image.mean_rgb = BAASImageUtil::get_mean_rgb(image.image);
         ++successfully_loaded_cnt;
-        set(server, language, group, name, image);
+        {
+            std::unique_lock<std::shared_mutex> lock(resource_mutex);
+            images[full_key] = image;
+        }
     }
     return successfully_loaded_cnt;
 }

@@ -12,7 +12,7 @@ extern std::filesystem::path BAAS_AUTO_FIGHT_WORKFLOW_DIR;
 
 extern std::filesystem::path BAAS_YOLO_MODEL_DIR;
 
-void init_globals();
+void init_globals(const std::filesystem::path& project_dir = {});
 
 BAAS_NAMESPACE_END
 

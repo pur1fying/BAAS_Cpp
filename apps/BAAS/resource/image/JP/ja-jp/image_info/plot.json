@@ -1,0 +1,30 @@
+{
+  "group": "plot",
+  "path": "plot",
+  "image": {
+    "skip-plot-button": {
+      "region": [
+        1193,
+        103,
+        1235,
+        132
+      ]
+    },
+    "skip-plot-notice": {
+      "region": [
+        576,
+        124,
+        698,
+        160
+      ]
+    },
+    "formation": {
+      "region": [
+        100,
+        9,
+        300,
+        40
+      ]
+    }
+  }
+}

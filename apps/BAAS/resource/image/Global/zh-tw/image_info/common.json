@@ -1,0 +1,14 @@
+{
+  "group": "common",
+  "path": "common",
+  "image": {
+    "skip-animation-notice": {
+      "region": [
+        570,
+        309,
+        701,
+        353
+      ]
+    }
+  }
+}

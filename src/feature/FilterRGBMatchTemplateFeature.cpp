@@ -138,8 +138,11 @@ bool FilterRGBMatchTemplateFeature::appear(
 
 double FilterRGBMatchTemplateFeature::self_average_cost(const FeatureContext& context) const
 {
-    const std::string image_key = context.image_resource_prefix + group_name;
-    if (resource == nullptr || !resource->is_loaded(image_key)) {
+    if (resource == nullptr) {
+        return 0.0;
+    }
+    std::string image_key;
+    if (!resource->resolve_key(context.image_resource_prefix, group_name, image_key)) {
         return 0.0;
     }
 

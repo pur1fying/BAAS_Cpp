@@ -396,6 +396,26 @@ int main()
         definitions["exception_parent"] = rgb_feature(0);
         definitions["exception_parent"]["and_features"] = {"template"};
         definitions["exception_parent"]["or_features"] = {"filtered"};
+        definitions["hud_default_rgb"] = {
+            {"feature_type", 2},
+            {"rgb_range", {
+                {"default", {
+                    {"positions", {{5, 1}}},
+                    {"range", {{255, 255, 255, 255, 255, 255}}}
+                }},
+                {"JP_ja-jp", {
+                    {"positions", {{6, 1}}},
+                    {"range", {{255, 255, 255, 255, 255, 255}}}
+                }}
+            }}
+        };
+        definitions["shared_template"] = {
+            {"feature_type", 0},
+            {"group", "shared_grp"},
+            {"name", "icon"},
+            {"threshold", 0.9},
+            {"check_mean_rgb", true}
+        };
 
         {
             std::ofstream out(scratch / "resource" / "feature" / "features.json");
@@ -432,6 +452,58 @@ int main()
         require(BAASFeature::get_feature("empty").all_average_cost(default_ctx) == 0.0, "empty cost");
         require(!first.appear("missing"), "unknown feature false");
         require(!std::filesystem::exists(scratch / "output"), "NULL_SINK created no ./output directory");
+
+        // Verify RGB "default" fallback across Global/CN and server-specific override on JP.
+        {
+            FeatureContext tw_ctx = default_ctx;
+            tw_ctx.image_resource_prefix = "Global.zh-tw.";
+            tw_ctx.rgb_feature_key = "Global_zh-tw";
+            FeatureCache tw_cache(tw_ctx);
+
+            FeatureContext jp_ctx = default_ctx;
+            jp_ctx.image_resource_prefix = "JP.ja-jp.";
+            jp_ctx.rgb_feature_key = "JP_ja-jp";
+            FeatureCache jp_cache(jp_ctx);
+
+            auto img_default_only = frame({false, false, false, false, false, true, false});
+            tw_cache.set_screenshot(img_default_only);
+            jp_cache.set_screenshot(img_default_only);
+            require(tw_cache.appear("hud_default_rgb"), "Global_zh-tw falls back to default rgb_range");
+            require(!jp_cache.appear("hud_default_rgb"), "JP_ja-jp uses explicit server override over default");
+
+            auto img_jp_only = frame({false, false, false, false, false, false, true});
+            jp_cache.set_screenshot(img_jp_only);
+            jp_cache.reset_all();
+            require(jp_cache.appear("hud_default_rgb"), "JP_ja-jp matches server-specific coordinate");
+
+            // Verify shared image fallback when <server>.<lang>.<group>.<name> is absent.
+            baas::BAASImage shared_img(20, 20, 36, 32, 0);
+            shared_img.image = cv::Mat(12, 16, CV_8UC3);
+            for (int y = 0; y < 12; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    shared_img.image.at<cv::Vec3b>(y, x) = cv::Vec3b(15 + x * 9, 40 + y * 7, 80 + (x + y) * 3);
+                }
+            }
+            shared_img.mean_rgb = baas::BAASImageUtil::get_mean_rgb(shared_img.image);
+            // Store directly under "shared.shared_grp.icon" by writing to shared/image_info and loading.
+            std::filesystem::create_directories(scratch / "resource" / "image" / "shared" / "image_info");
+            std::filesystem::create_directories(scratch / "resource" / "image" / "shared" / "shared_grp");
+            cv::imwrite((scratch / "resource" / "image" / "shared" / "shared_grp" / "icon.png").string(), shared_img.image);
+            {
+                std::ofstream info_out(scratch / "resource" / "image" / "shared" / "image_info" / "shared_grp.json");
+                info_out << json{
+                    {"group", "shared_grp"},
+                    {"path", "shared_grp"},
+                    {"image", {{"icon", {{"region", {20, 20, 36, 32}}}}}}
+                };
+            }
+            baas::resource->load("JP", "ja-jp");
+            cv::Mat icon_screen = frame({});
+            shared_img.image.copyTo(icon_screen(cv::Rect(20, 20, 16, 12)));
+            jp_cache.set_screenshot(icon_screen);
+            jp_cache.reset_all();
+            require(jp_cache.appear("shared_template"), "JP_ja-jp resolves shared.shared_grp.icon fallback");
+        }
 
         BAASFeature::clear();
         baas::resource->clear();

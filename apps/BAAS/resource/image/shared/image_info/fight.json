@@ -1,0 +1,14 @@
+{
+  "group": "fight",
+  "path": "fight",
+  "image": {
+    "pause-button": {
+      "region": [
+        1215,
+        29,
+        1251,
+        65
+      ]
+    }
+  }
+}

@@ -24,6 +24,7 @@
 
 #include "BAAS.h"
 #include "module/auto_fight/BattleUpdaterScheduler.h"
+#include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/WorkflowRoute.h"
 #include "module/auto_fight/actions/auto_fight_act.h"
 #include "module/auto_fight/auto_fight_d.h"
@@ -59,10 +60,14 @@ public:
 
     void init_workflow(const std::filesystem::path& p = "");
 
+    void init_workflow_file(const std::filesystem::path& explicit_path);
+
     void init_workflow_from_model(
             const WorkflowModel& workflow,
             std::vector<std::unique_ptr<BaseDataUpdater>> custom_updaters
     );
+
+    void set_event_sink(std::shared_ptr<RuntimeEventSink> sink) noexcept;
 
     [[nodiscard]] BattleSnapshot& snapshot() noexcept
     {
@@ -93,6 +98,8 @@ private:
     void _ensure_running();
 
     void _resolve_workflow_path(const std::filesystem::path& name);
+
+    void _load_and_apply_workflow();
 
     void _init_skills(const FormationConfig& formation, bool load_templates);
 
@@ -179,7 +186,7 @@ public:
 
     void ensure_fighting_page();
 
-    void start_state_transition();
+    void start_state_transition(bool skip_enter_fight = false);
 
     void run_state_transition_loop();
 
@@ -248,9 +255,11 @@ private:
     long long _state_cond_j_loop_start_t = 0;
     long long _state_cond_j_elapsed_t = 0;
     std::optional<std::uint64_t> _state_trans_next_state_idx;
+    std::optional<std::size_t> _state_trans_cond_list_idx;
     bool _state_flg_all_trans_cond_dissatisfied = false;
     bool _state_cond_j_loop_running_flg = false;
     std::string start_state_name;
+    std::shared_ptr<RuntimeEventSink> event_sink_;
 END_AUTO_FIGHT_STATES
 
 BEGIN_AUTO_FIGHT_ACTIONS

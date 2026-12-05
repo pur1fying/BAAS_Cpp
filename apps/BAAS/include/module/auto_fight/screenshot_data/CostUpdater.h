@@ -49,10 +49,7 @@ public:
         return detect_max_cost_when;
     }
 
-    inline std::string cost_value_to_mask_name(double cost) const
-    {
-        return image_resource_prefix + "plot_cost_mask." + std::format("{:.1f}", cost);
-    }
+    std::string cost_value_to_mask_name(double cost) const;
 
     void display_cost_info_map() const;
 

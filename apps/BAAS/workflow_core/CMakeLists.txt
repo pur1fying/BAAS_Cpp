@@ -6,6 +6,18 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(NOT DEFINED GIT_COMMIT_HASH OR "${GIT_COMMIT_HASH}" STREQUAL "")
+    execute_process(
+            COMMAND git rev-parse HEAD
+            WORKING_DIRECTORY "${BAAS_PROJECT_PATH}"
+            OUTPUT_VARIABLE GIT_COMMIT_HASH
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+    )
+    if("${GIT_COMMIT_HASH}" STREQUAL "")
+        set(GIT_COMMIT_HASH "unknown")
+    endif()
+endif()
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
 option(BUILD_TESTING "Build Workflow Core CTest suites" ON)
 if(BUILD_TESTING)

@@ -40,12 +40,18 @@ public:
         return act_name_idx_map;
     }
 
+    [[nodiscard]] const std::string& action_name(std::uint64_t act_id) const noexcept
+    {
+        return act_names[act_id];
+    }
+
     void _init_all_act(const std::map<std::string, std::optional<ActionConfig>>& actions);
 
 private:
     BattleActionContext& ctx;
     BAASLogger* logger = nullptr;
     std::map<std::string, std::uint64_t> act_name_idx_map;
+    std::vector<std::string> act_names;
     std::vector<std::vector<std::unique_ptr<base_handler>>> all_act;
 };
 

@@ -38,6 +38,24 @@ def classes_from_yaml(path):
     return [line.partition(':')[2][1:] for line in lines[start:end]]
 
 
+def collect_groups(directory, image_root, inputs):
+    groups = {}
+    info_root = directory / 'image_info'
+    if not info_root.is_dir():
+        return groups
+    for index in sorted(info_root.rglob('*.json')):
+        inputs["images/" + index.relative_to(image_root).as_posix()] = index
+        info = json.loads(index.read_text(encoding='utf-8'))
+        names = set()
+        for name in info['image']:
+            image = directory / info['path'] / (name + '.png')
+            if image.is_file():
+                names.add(name)
+                inputs["images/" + image.relative_to(image_root).as_posix()] = image
+        groups.setdefault(info['group'], set()).update(names)
+    return groups
+
+
 def generate(static_path, image_root, model_root, output):
     static = json.loads(static_path.read_text(encoding='utf-8'))
     fight = static['BAAS']['auto_fight']
@@ -48,21 +66,13 @@ def generate(static_path, image_root, model_root, output):
     defaults = fight['Skill']['default_templates']
     overrides = fight['Skill']['templates']
     inputs = {"static.json": static_path}
+    shared_groups = collect_groups(image_root / 'shared', image_root, inputs)
     profiles = {}
     for server, languages in static['server_language_choice'].items():
         for language in languages:
-            directory = image_root / server / language
-            groups = {}
-            for index in sorted((directory / 'image_info').glob('*.json')):
-                inputs["images/" + index.relative_to(image_root).as_posix()] = index
-                info = json.loads(index.read_text(encoding='utf-8'))
-                names = set()
-                for name in info['image']:
-                    image = directory / info['path'] / (name + '.png')
-                    if image.is_file():
-                        names.add(name)
-                        inputs["images/" + image.relative_to(image_root).as_posix()] = image
-                groups.setdefault(info['group'], set()).update(names)
+            groups = {group: set(names) for group, names in shared_groups.items()}
+            for group, names in collect_groups(image_root / server / language, image_root, inputs).items():
+                groups.setdefault(group, set()).update(names)
             candidates = set(overrides)
             for names in groups.values():
                 candidates.update(names)

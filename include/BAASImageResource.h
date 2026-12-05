@@ -94,6 +94,24 @@ public:
 
     void keys(std::vector<std::string>& out) const;
 
+    [[nodiscard]] bool resolve_key(
+            const std::string& prefix,
+            const std::string& group_and_name,
+            std::string& out_key
+    ) const;
+
+    [[nodiscard]] inline bool resolve_key(
+            const std::string& prefix,
+            const std::string& group,
+            const std::string& name,
+            std::string& out_key
+    ) const
+    {
+        return resolve_key(prefix, group + "." + name, out_key);
+    }
+
+    void load_shared();
+
     void load(
             const std::string& server,
             const std::string& language
@@ -140,6 +158,13 @@ public:
     );
 
 private:
+    int load_from_json_root(
+            const std::string& key_prefix,
+            const std::string& log_scope,
+            const std::filesystem::path& base_dir,
+            const std::filesystem::path& json_path
+    );
+
     static BAASImageResource* instance;
 
     BAASImageResource();

@@ -249,6 +249,9 @@ std::shared_ptr<UpdaterRoundRequest> AutoFight::_build_round_request(
         req->feature_context = baas->make_feature_context(false);
     } else {
         req->feature_context.image_resource_prefix = catalog_.image_resource_prefix;
+        req->feature_context.rgb_feature_key = catalog_.server.empty()
+                ? std::string("default")
+                : (catalog_.server + "_" + catalog_.language);
         req->feature_context.screen_ratio = 1.0;
         req->feature_context.show_log = false;
     }
@@ -313,9 +316,35 @@ void AutoFight::display_screenshot_extracted_data()
     }
 }
 
+void AutoFight::set_event_sink(std::shared_ptr<RuntimeEventSink> sink) noexcept
+{
+    event_sink_ = std::move(sink);
+    if (event_sink_) {
+        event_sink_->set_workflow_identity(workflow_name, workflow_resources().identity);
+    }
+}
+
 void AutoFight::init_workflow(const std::filesystem::path& name)
 {
     _resolve_workflow_path(name);
+    _load_and_apply_workflow();
+}
+
+void AutoFight::init_workflow_file(const std::filesystem::path& explicit_path)
+{
+    workflow_path = explicit_path;
+    const auto stem_u8 = explicit_path.stem().u8string();
+    workflow_name.assign(stem_u8.begin(), stem_u8.end());
+    if (logger) {
+        logger->hr("Load WorkFlow");
+        logger->BAASInfo("Name : " + workflow_name);
+        logger->Path(workflow_path);
+    }
+    _load_and_apply_workflow();
+}
+
+void AutoFight::_load_and_apply_workflow()
+{
     const auto* connection = baas->get_connection();
     const WorkflowParseOptions options{
         .EmulatorServer = connection->get_server(),
@@ -345,6 +374,9 @@ void AutoFight::init_workflow(const std::filesystem::path& name)
     _init_skills(workflow.formation, true);
     _init_data_updaters(workflow);
     _bind_workflow_graph(workflow);
+    if (event_sink_) {
+        event_sink_->set_workflow_identity(workflow_name, workflow_resources().identity);
+    }
 }
 
 void AutoFight::init_workflow_from_model(
@@ -374,6 +406,12 @@ void AutoFight::init_workflow_from_model(
     updaters_ = std::move(custom_updaters);
     round_flags_.reset_for_round(static_cast<std::size_t>(catalog_.slot_count), 0);
     _bind_workflow_graph(workflow);
+    if (event_sink_) {
+        event_sink_->set_workflow_identity(
+                workflow_name.empty() ? std::string("inline") : workflow_name,
+                workflow_resources().identity
+        );
+    }
 }
 
 void AutoFight::_bind_workflow_graph(const WorkflowModel& workflow)
@@ -403,8 +441,7 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
     BAASImage img;
 
     for (const auto& group : templates.active) {
-        res_ptr = BAASImageResource::resource_pointer(catalog_.image_resource_prefix, group, skill_name);
-        if (resource->is_loaded(res_ptr)) {
+        if (resource->resolve_key(catalog_.image_resource_prefix, group, skill_name, res_ptr)) {
             resource->get(res_ptr, img);
         } else {
             if (logger) {
@@ -418,8 +455,7 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
     }
 
     for (const auto& group : templates.inactive) {
-        res_ptr = BAASImageResource::resource_pointer(catalog_.image_resource_prefix, group, skill_name);
-        if (resource->is_loaded(res_ptr)) {
+        if (resource->resolve_key(catalog_.image_resource_prefix, group, skill_name, res_ptr)) {
             resource->get(res_ptr, img);
         } else {
             if (logger) {
@@ -599,16 +635,40 @@ void AutoFight::display_state_idx_name_map() const noexcept
     }
 }
 
-void AutoFight::start_state_transition()
+void AutoFight::start_state_transition(bool skip_enter_fight)
 {
     if (logger) {
         logger->BAASInfo("Auto Fight Start");
     }
-    enter_fight();
-    if (cost_updater_ != nullptr && cost_updater_->get_detect_max_cost_when() == "enter_fight") {
-        cv::Mat screenshot;
-        baas->get_latest_screenshot(screenshot);
-        cost_updater_->detect_max_cost(screenshot, baas->make_feature_context(false));
+    try {
+        if (skip_enter_fight) {
+            ensure_fighting_page();
+        } else {
+            baas->i_update_screenshot_array();
+            baas->reset_all_feature();
+            if (!BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
+                const std::string form_key =
+                        baas->get_image_resource_prefix() + "total_assault.formation";
+                if (resource != nullptr && resource->is_loaded(form_key)) {
+                    enter_fight();
+                } else {
+                    ensure_fighting_page();
+                }
+            }
+        }
+        if (cost_updater_ != nullptr && cost_updater_->get_detect_max_cost_when() == "enter_fight") {
+            cv::Mat screenshot;
+            baas->get_latest_screenshot(screenshot);
+            cost_updater_->detect_max_cost(screenshot, baas->make_feature_context(false));
+        }
+    } catch (const std::exception& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            event_sink_->emit_run_failed(curr, e.what());
+        }
+        throw;
     }
     _start_state_transition_loop();
 }
@@ -620,6 +680,22 @@ void AutoFight::run_state_transition_loop()
 
 void AutoFight::ensure_fighting_page()
 {
+    if (baas == nullptr) {
+        return;
+    }
+    const long long start_ms = BAASChronoUtil::getCurrentTimeMS();
+    constexpr long long kFightHudTimeoutMs = 30000;
+    while (true) {
+        _ensure_running();
+        baas->i_update_screenshot_array();
+        baas->reset_all_feature();
+        if (BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
+            return;
+        }
+        if (BAASChronoUtil::getCurrentTimeMS() - start_ms >= kFightHudTimeoutMs) {
+            throw GameStuckError("Timed out waiting for battle HUD (fight_pause-button_appear).");
+        }
+    }
 }
 
 void AutoFight::enter_fight()
@@ -632,11 +708,16 @@ void AutoFight::enter_fight()
 
 void AutoFight::restart_fight(bool update_room_left_time)
 {
-    baas->solve_procedure("UI-GO-TO_PAGE_fight-pause", true);
+    if (logger) {
+        logger->hr("Fight Restart");
+    }
+    baas->solve_procedure("UI-GO-TO_fight_pause_page", true);
     if (update_room_left_time) {
         // Reserved for room timer refresh.
     }
-    baas->solve_procedure("fight_confirm_restart", true);
+    snapshot_.last_rel_skill_slot_idx.clear();
+    baas->solve_procedure("fight_execute_restart", true);
+    snapshot_.reset_all();
 }
 
 bool AutoFight::_state_start_trans_cond_j_loop()
@@ -726,6 +807,7 @@ void AutoFight::_state_reset_all_cond()
 {
     _state_flg_all_trans_cond_dissatisfied = false;
     _state_trans_next_state_idx.reset();
+    _state_trans_cond_list_idx.reset();
     std::fill(_cond_self_matched.begin(), _cond_self_matched.end(), std::nullopt);
     std::fill(_cond_is_matched_recorder.begin(), _cond_is_matched_recorder.end(), std::nullopt);
 
@@ -752,27 +834,79 @@ bool AutoFight::_state_cond_timeout_update()
 
 void AutoFight::_start_state_transition_loop()
 {
-    while (true) {
-        _ensure_running();
-        if (all_states[_curr_state_idx].act_id.has_value()) {
-            const bool act_ret = _actions->_execute(all_states[_curr_state_idx].act_id.value());
-            if (!act_ret && all_states[_curr_state_idx].act_fail_trans.has_value()) {
-                if (logger) {
-                    logger->BAASInfo("Execute State [ Action Fail Transition ]");
+    if (event_sink_ && _curr_state_idx < all_states.size()) {
+        event_sink_->emit_run_started(all_states[_curr_state_idx].name);
+    }
+
+    try {
+        while (true) {
+            _ensure_running();
+            const std::string curr_name = all_states[_curr_state_idx].name;
+            if (all_states[_curr_state_idx].act_id.has_value()) {
+                const std::uint64_t act_id = all_states[_curr_state_idx].act_id.value();
+                const std::string& act_name = _actions->action_name(act_id);
+                if (event_sink_) {
+                    event_sink_->emit_action_started(curr_name, act_name);
                 }
-                _state_trans_next_state_idx = all_states[_curr_state_idx].act_fail_trans.value();
-                _execute_state_transition();
-                continue;
+                const bool act_ret = _actions->_execute(act_id);
+                if (event_sink_) {
+                    event_sink_->emit_action_completed(curr_name, act_name, act_ret);
+                }
+                if (!act_ret && all_states[_curr_state_idx].act_fail_trans.has_value()) {
+                    if (logger) {
+                        logger->BAASInfo("Execute State [ Action Fail Transition ]");
+                    }
+                    _state_trans_next_state_idx = all_states[_curr_state_idx].act_fail_trans.value();
+                    _state_trans_cond_list_idx.reset();
+                    const std::string next_name = all_states[_state_trans_next_state_idx.value()].name;
+                    if (event_sink_) {
+                        event_sink_->emit_transition_selected(
+                                curr_name,
+                                next_name,
+                                "action-fail",
+                                std::nullopt
+                        );
+                    }
+                    _execute_state_transition();
+                    if (event_sink_) {
+                        event_sink_->emit_state_entered(next_name);
+                    }
+                    continue;
+                }
+            }
+
+            if (!_state_start_trans_cond_j_loop()) {
+                break;
+            }
+
+            assert(_state_trans_next_state_idx.has_value());
+            const std::string next_name = all_states[_state_trans_next_state_idx.value()].name;
+            if (event_sink_) {
+                const bool is_cond = _state_trans_cond_list_idx.has_value();
+                event_sink_->emit_transition_selected(
+                        curr_name,
+                        next_name,
+                        is_cond ? "condition" : "default",
+                        _state_trans_cond_list_idx
+                );
+            }
+            _execute_state_transition();
+            if (event_sink_) {
+                event_sink_->emit_state_entered(next_name);
             }
         }
-
-        if (!_state_start_trans_cond_j_loop()) {
-            break;
+    } catch (const std::exception& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            event_sink_->emit_run_failed(curr, e.what());
         }
+        throw;
+    }
 
-        assert(_state_trans_next_state_idx.has_value());
-
-        _execute_state_transition();
+    if (event_sink_ && _curr_state_idx < all_states.size()) {
+        event_sink_->emit_run_completed(all_states[_curr_state_idx].name);
     }
 }
 
@@ -801,6 +935,7 @@ void AutoFight::_state_cond_j()
                         : WorkflowConditionResult::DISSATISFIED;
             });
     _state_trans_next_state_idx = route.condition_transition;
+    _state_trans_cond_list_idx = route.transition_index;
     _state_flg_all_trans_cond_dissatisfied = route.all_conditions_dissatisfied;
 }
 
@@ -918,6 +1053,7 @@ bool AutoFight::_try_default_trans()
         if (logger) {
             logger->BAASInfo("[ Default Trans ]");
         }
+        _state_trans_cond_list_idx.reset();
         _state_trans_next_state_idx = all_states[_curr_state_idx].default_trans.value();
         return true;
     }

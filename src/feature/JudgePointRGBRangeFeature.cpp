@@ -60,6 +60,9 @@ bool JudgePointRGBRangeFeature::appear(
 
     auto it = rgb_info.find(context.rgb_feature_key);
     if (it == rgb_info.end()) {
+        it = rgb_info.find("default");
+    }
+    if (it == rgb_info.end()) {
         return false;
     }
 
@@ -140,6 +143,9 @@ bool JudgePointRGBRangeFeature::appear(
 double JudgePointRGBRangeFeature::self_average_cost(const FeatureContext& context) const
 {
     auto it = rgb_info.find(context.rgb_feature_key);
+    if (it == rgb_info.end()) {
+        it = rgb_info.find("default");
+    }
     return it == rgb_info.end() ? 0.0 : static_cast<double>(it->second.size() * 8);
 }
 

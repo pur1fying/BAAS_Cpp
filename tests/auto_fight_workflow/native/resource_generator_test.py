@@ -70,6 +70,22 @@ def main():
         module.generate(static_path, images, models, output)
         assert output.read_text(encoding="utf-8") != before, "Model update must change identity"
         assert module.quoted('a"b\\c') == '"a\\"b\\\\c"'
+
+        # Shared image groups populate all 5 server/language profiles and merge localized overrides.
+        static["server_language_choice"]["Global"] = ["en-us", "zh-tw", "ko-kr"]
+        static_path.write_text(json.dumps(static), encoding="utf-8")
+        shared_profile = images / "shared"
+        (shared_profile / "image_info").mkdir(parents=True)
+        (shared_profile / "active").mkdir()
+        (shared_profile / "image_info" / "active.json").write_text(
+            json.dumps({"group": "active", "path": "active", "image": {"Ako": {}}}),
+            encoding="utf-8")
+        (shared_profile / "active" / "Ako.png").write_bytes(b"shared ako template")
+        module.generate(static_path, images, models, output)
+        with_shared = output.read_text(encoding="utf-8")
+        for expected_profile in ("CN.zh-cn", "JP.ja-jp", "Global.en-us", "Global.zh-tw", "Global.ko-kr"):
+            assert f'"{expected_profile}"' in with_shared, expected_profile
+        assert with_shared.count('{"Ako", {{"active"}, {}}}') == 5
     # Frozen behavioral evidence stays untouched, including its recorded digest.
     for folder in ("base_oracle", "condition_base_oracle", "workflow_base_oracle"):
         for provenance in (root / "tests/auto_fight_workflow" / folder).glob("*.provenance.json"):

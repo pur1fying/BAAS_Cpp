@@ -63,6 +63,17 @@ std::string CostUpdater::data_name() const
     return "Cost";
 }
 
+std::string CostUpdater::cost_value_to_mask_name(double cost) const
+{
+    const std::string cost_key = std::format("{:.1f}", cost);
+    if (resource != nullptr) {
+        std::string resolved;
+        (void)resource->resolve_key(image_resource_prefix, "plot_cost_mask", cost_key, resolved);
+        return resolved;
+    }
+    return image_resource_prefix + "plot_cost_mask." + cost_key;
+}
+
 void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
 {
     detect_max_cost_when = user_config != nullptr

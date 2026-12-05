@@ -14,10 +14,10 @@ std::filesystem::path BAAS_AUTO_FIGHT_WORKFLOW_DIR;
 
 std::filesystem::path BAAS_YOLO_MODEL_DIR;
 
-void init_globals()
+void init_globals(const std::filesystem::path& project_dir)
 {
     BAASSystemUtil::initWinsock();
-    init_path();
+    init_path(project_dir);
 
     const RuntimePaths& paths = runtime_paths();
     BAAS_AUTO_FIGHT_WORKFLOW_DIR = paths.workflow_dir;

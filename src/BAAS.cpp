@@ -83,6 +83,23 @@ BAAS::BAAS(const std::string& config_name)
 
     const std::filesystem::path user_cfg_rel = std::filesystem::path(config_name) / "config.json";
     config = std::make_unique<BAASUserConfig>(user_cfg_rel);
+    _init_from_loaded_config();
+}
+
+BAAS::BAAS(
+        const std::filesystem::path& config_file_path,
+        const std::string& instance_name
+)
+{
+    logger = BAASLogger::get(instance_name);
+    logger->hr("BAAS Instance [ " + instance_name + " ]");
+
+    config = std::make_unique<BAASUserConfig>(config_file_path, logger, false);
+    _init_from_loaded_config();
+}
+
+void BAAS::_init_from_loaded_config()
+{
     if (config_name_change != nullptr) {
         config->update_name();
     }

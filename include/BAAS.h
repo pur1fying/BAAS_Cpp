@@ -30,6 +30,11 @@ public:
 
     explicit BAAS(const std::string& config_name);
 
+    BAAS(
+            const std::filesystem::path& config_file_path,
+            const std::string& instance_name
+    );
+
     ~BAAS();
 
     BAAS(const BAAS&) = delete;
@@ -236,6 +241,8 @@ public:
     );
 
 private:
+    void _init_from_loaded_config();
+
     void ensure_running() const;
 
     std::string image_resource_prefix;

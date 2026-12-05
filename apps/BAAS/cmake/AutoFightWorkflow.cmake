@@ -62,6 +62,31 @@ add_library(BAAS_auto_fight_workflow_native STATIC
 add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
 target_link_libraries(BAAS_auto_fight_workflow_native PUBLIC BAAS::AutoFightWorkflowCore)
 
+if(NOT EMSCRIPTEN AND NOT TARGET_OS_NAME STREQUAL "Android")
+    add_executable(baas_workflow_check
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/workflow_check_main.cpp")
+    target_link_libraries(baas_workflow_check PRIVATE BAAS::AutoFightWorkflowNative)
+    if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
+        target_compile_definitions(baas_workflow_check PRIVATE BAAS_GIT_COMMIT="${GIT_COMMIT_HASH}")
+    else()
+        target_compile_definitions(baas_workflow_check PRIVATE BAAS_GIT_COMMIT="unknown")
+    endif()
+    set(_baas_workflow_check_out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    if(NOT _baas_workflow_check_out)
+        set(_baas_workflow_check_out "${CMAKE_BINARY_DIR}/bin")
+    endif()
+    set_target_properties(baas_workflow_check PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${_baas_workflow_check_out}"
+            RUNTIME_OUTPUT_DIRECTORY_DEBUG "${_baas_workflow_check_out}"
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${_baas_workflow_check_out}"
+            RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${_baas_workflow_check_out}"
+            RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${_baas_workflow_check_out}"
+    )
+    if(WIN32)
+        target_link_libraries(baas_workflow_check PRIVATE shell32)
+    endif()
+endif()
+
 option(BAAS_BUILD_WORKFLOW_FUZZER "Build libFuzzer harness for Workflow Core" OFF)
 if(BAAS_BUILD_WORKFLOW_FUZZER)
     add_executable(BAAS_workflow_fuzzer
@@ -133,4 +158,14 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
                     "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/resource_generator_test.py"
                     "${BAAS_PROJECT_PATH}"
     )
+
+    if(TARGET baas_workflow_check)
+        add_test(
+                NAME BAASWorkflowCheckCliTest
+                COMMAND "${Python3_EXECUTABLE}"
+                        "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/workflow_check_cli_test.py"
+                        "$<TARGET_FILE:baas_workflow_check>"
+                        "${BAAS_PROJECT_PATH}"
+        )
+    endif()
 endif()

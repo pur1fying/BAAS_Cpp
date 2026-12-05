@@ -131,7 +131,8 @@ std::filesystem::path detect_project_root(const std::filesystem::path& exe_path)
     for (auto cur : starts) {
         for (int depth = 0; depth < 8 && !cur.empty(); ++depth) {
             if (std::filesystem::exists(cur / "resource" / "static.json") &&
-                std::filesystem::exists(cur / "apps" / "BAAS" / "resource" / "image" / "CN" / "zh-cn" / "skill" / "active")) {
+                (std::filesystem::exists(cur / "apps" / "BAAS" / "resource" / "image" / "shared" / "skill" / "active") ||
+                 std::filesystem::exists(cur / "apps" / "BAAS" / "resource" / "image" / "CN" / "zh-cn" / "skill" / "active"))) {
                 return cur;
             }
             cur = cur.parent_path();
@@ -222,7 +223,10 @@ void init_fixture(const BenchmarkOptions& opts)
         );
     }
 
-    const auto skill_dir = opts.project_root / "apps" / "BAAS" / "resource" / "image" / "CN" / "zh-cn" / "skill";
+    const auto shared_skill_dir = opts.project_root / "apps" / "BAAS" / "resource" / "image" / "shared" / "skill";
+    const auto skill_dir = std::filesystem::exists(shared_skill_dir / "active")
+            ? shared_skill_dir
+            : (opts.project_root / "apps" / "BAAS" / "resource" / "image" / "CN" / "zh-cn" / "skill");
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(skill_dir / "active")) {
         if (entry.path().extension() == ".png") {

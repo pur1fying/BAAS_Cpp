@@ -104,7 +104,7 @@
   "server_language_choice": {
     "JP": ["ja-jp"],
     "CN": ["zh-cn"],
-    "Global": ["en-us"]
+    "Global": ["en-us", "zh-tw", "ko-kr"]
   },
   "activity_name": {
     "com.bandainamcoent.idolmaster_gakuen" : "com.google.firebase.MessagingUnityPlayerActivity",

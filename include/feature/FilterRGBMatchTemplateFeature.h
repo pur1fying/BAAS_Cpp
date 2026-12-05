@@ -32,7 +32,8 @@ public:
             BAASImage& out
     ) const
     {
-        const std::string resource_ptr = context.image_resource_prefix + group_name;
+        std::string resource_ptr;
+        (void)resource->resolve_key(context.image_resource_prefix, group_name, resource_ptr);
         resource->get(resource_ptr, out);
     }
 

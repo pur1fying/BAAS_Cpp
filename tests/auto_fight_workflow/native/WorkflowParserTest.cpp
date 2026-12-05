@@ -325,6 +325,34 @@ void new_contract()
     bad_options.EmulatorServer = "absent";
     require(parse_workflow(minimal().dump(), bad_options).has_errors(), "server selection");
 
+    // All 5 server/language profiles resolve shared student skills cleanly.
+    const std::vector<std::pair<std::string, std::string>> five_profiles = {
+        {"CN", "zh-cn"},
+        {"JP", "ja-jp"},
+        {"Global", "en-us"},
+        {"Global", "zh-tw"},
+        {"Global", "ko-kr"},
+    };
+    auto skill_wf = minimal();
+    skill_wf["formation"]["all_appeared_skills"] = Json::array({"Ako", "Himari", "Mika"});
+    for (const auto& [srv, lang] : five_profiles) {
+        const WorkflowParseOptions prof_opts{
+            .EmulatorServer = srv,
+            .EmulatorLanguage = lang,
+            .error_mode = WorkflowParseErrorMode::ALL,
+        };
+        const auto prof_res = parse_workflow(skill_wf.dump(), prof_opts);
+        require(!prof_res.has_errors(), "5-server skill profile failed: " + srv + "/" + lang);
+    }
+    const WorkflowParseOptions unsupported_lang{
+        .EmulatorServer = "Global",
+        .EmulatorLanguage = "fr-fr",
+        .error_mode = WorkflowParseErrorMode::FIRST,
+    };
+    const auto bad_lang = parse_workflow(skill_wf.dump(), unsupported_lang);
+    require(bad_lang.has_errors() && bad_lang.Errors.front().code == "LANGUAGE_NOT_SUPPORTED",
+            "unsupported Global language rejected");
+
     const auto path = std::filesystem::temp_directory_path() / std::filesystem::path(u8"BAAS-轴校验-测试.json");
     const auto text = minimal().dump();
     {

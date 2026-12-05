@@ -22,14 +22,21 @@ if (MSVC)
     add_compile_options(/W0)
 endif()
 
-baas_require_runtime_resources(
+option(BAAS_BUNDLE_ADB "Copy adb binaries into bin/" ON)
+
+set(
+        _baas_app_runtime_resources
         global_config
         static_config
-        adb
         scrcpy_server
         ocr_models
         yolo_models
 )
+if(BAAS_BUNDLE_ADB)
+    list(APPEND _baas_app_runtime_resources adb)
+endif()
+
+baas_require_runtime_resources(${_baas_app_runtime_resources})
 
 baas_copy_local_runtime_resources(
         BASE_DIR "${CMAKE_CURRENT_LIST_DIR}/resource"
@@ -47,6 +54,7 @@ message(STATUS "BAAS_APP Use CUDA : ${BAAS_APP_USE_CUDA}")
 set(
         BAAS_APP_MODULE_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeEventSink.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/auto_fight.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/ActionFactory.cpp"

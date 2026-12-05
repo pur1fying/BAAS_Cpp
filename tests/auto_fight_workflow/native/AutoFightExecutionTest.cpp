@@ -21,9 +21,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include "BAASExceptions.h"
 #include "module/auto_fight/BattleUpdaterScheduler.h"
+#include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/auto_fight.h"
 #include "module/auto_fight/workflow/WorkflowParser.h"
+#include "module/auto_fight/workflow/WorkflowResources.h"
 
 namespace {
 
@@ -553,6 +556,187 @@ void test_action_fail_transition_and_skill_handler_check()
     }
 }
 
+// 4. Verify Contract A NDJSON RuntimeEventSink sequence, transition_index, ordering, file stream, and run-failed.
+void test_runtime_event_sink_contract_a()
+{
+    // Case A: Full graph traversing action-fail -> condition (index 1) -> default -> terminal run-completed.
+    {
+        Json doc = {
+            {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array({"Ako"})}}},
+            {"start_state", "entry"},
+            {"actions", {
+                {"fail_skill", Json::array({
+                    {
+                        {"t", "skill"},
+                        {"op", "name"},
+                        {"skill_n", "Ako"},
+                        {"target", {{"op", "fixed"}, {"x", 400}, {"y", 300}}},
+                        {"check", {{"op", "C_decrease"}, {"value", 3.0}, {"timeout", 20}}}
+                    }
+                })},
+                {"set_acc2", Json::array({{{"t", "acc"}, {"op", "2"}}})}
+            }},
+            {"conditions", {
+                {"impossible_cost", {{"type", "cost"}, {"op", "over"}, {"value", 9.5}, {"timeout", 1}}},
+                {"reachable_cost", {{"type", "cost"}, {"op", "over"}, {"value", 5.0}, {"timeout", 5000}}},
+                {"timeout_cond", {{"type", "cost"}, {"op", "over"}, {"value", 9.9}, {"timeout", 1}}}
+            }},
+            {"states", {
+                {"entry", {
+                    {"action", "fail_skill"},
+                    {"action_fail_transition", "branch_hub"}
+                }},
+                {"branch_hub", {
+                    {"transitions", Json::array({
+                        {{"condition", "impossible_cost"}, {"next", "wrong_state"}},
+                        {{"condition", "reachable_cost"}, {"next", "fallback_hub"}}
+                    })}
+                }},
+                {"fallback_hub", {
+                    {"action", "set_acc2"},
+                    {"transitions", Json::array({
+                        {{"condition", "timeout_cond"}, {"next", "wrong_state"}}
+                    })},
+                    {"default_transition", "done_state"}
+                }},
+                {"done_state", Json::object()},
+                {"wrong_state", Json::object()}
+            }}
+        };
+
+        const auto temp_ndjson = std::filesystem::temp_directory_path() / "baas_contract_a_test.ndjson";
+        std::filesystem::remove(temp_ndjson);
+
+        std::vector<Json> seen;
+        auto cb_sink = RuntimeEventSink::to_callback(
+                [&](const Json& ev) { seen.push_back(ev); },
+                "wf-hovercraft",
+                "",
+                "run-42"
+        );
+
+        auto ctx = std::make_unique<HeadlessTestActionContext>([]() { return 6.0; });
+        auto* raw_ctx = ctx.get();
+        AutoFight fight(
+                nullptr,
+                std::move(ctx),
+                AutoFight::HeadlessHooks{
+                    .ensure_running = []() {},
+                    .next_fight_frame = [](cv::Mat& out) {
+                        out = cv::Mat(8, 8, CV_8UC3, cv::Scalar(0, 0, 0));
+                        return true;
+                    }
+                },
+                2
+        );
+        raw_ctx->bind(&fight);
+        fight.set_event_sink(cb_sink);
+
+        std::vector<std::unique_ptr<BaseDataUpdater>> updaters;
+        updaters.push_back(std::make_unique<StubCostUpdater>(6.0));
+
+        fight.init_workflow_from_model(parse_checked_workflow(doc), std::move(updaters));
+        fight.snapshot().cost = 6.0;
+        fight.snapshot().skill_last_detect[0].index = 0;
+
+        fight.run_state_transition_loop();
+
+        std::vector<std::string> kinds;
+        for (std::size_t i = 0; i < seen.size(); ++i) {
+            const auto& ev = seen[i];
+            require(ev.at("protocol_version") == 1, "protocol_version == 1");
+            require(ev.at("workflow_id") == "wf-hovercraft", "workflow_id preserved");
+            require(ev.at("resource_identity") == workflow_resources().identity, "resource_identity populated");
+            require(ev.at("run_id") == "run-42", "run_id preserved");
+            require(ev.at("seq") == i + 1, "monotonic 1-based seq");
+            require(ev.at("ts_ms").is_number_integer(), "ts_ms integer");
+            kinds.push_back(ev.at("kind").get<std::string>());
+        }
+
+        const std::vector<std::string> expected_kinds = {
+            "run-started",
+            "action-started",
+            "action-completed",
+            "transition-selected",
+            "state-entered",
+            "transition-selected",
+            "state-entered",
+            "action-started",
+            "action-completed",
+            "transition-selected",
+            "state-entered",
+            "run-completed",
+        };
+        require(kinds == expected_kinds, "exact Contract A event kind ordering (transition-selected before state-entered)");
+
+        require(seen[0].at("state_id") == "entry", "run-started state_id");
+        require(seen[1].at("action_id") == "fail_skill", "action-started action_id");
+        require(seen[2].at("success") == false, "failed skill reports success=false");
+
+        require(seen[3].at("from") == "entry" && seen[3].at("to") == "branch_hub" &&
+                seen[3].at("transition_kind") == "action-fail" && seen[3].at("transition_index").is_null(),
+                "action-fail transition metadata");
+        require(seen[4].at("state_id") == "branch_hub", "state-entered branch_hub");
+
+        require(seen[5].at("from") == "branch_hub" && seen[5].at("to") == "fallback_hub" &&
+                seen[5].at("transition_kind") == "condition" && seen[5].at("transition_index") == 1,
+                "condition transition reports exact 0-based transition_index == 1");
+        require(seen[6].at("state_id") == "fallback_hub", "state-entered fallback_hub");
+
+        require(seen[8].at("action_id") == "set_acc2" && seen[8].at("success") == true,
+                "set_acc2 reports success=true");
+        require(seen[9].at("from") == "fallback_hub" && seen[9].at("to") == "done_state" &&
+                seen[9].at("transition_kind") == "default" && seen[9].at("transition_index").is_null(),
+                "default transition metadata");
+        require(seen[11].at("state_id") == "done_state", "run-completed terminal state_id");
+
+        // Verify NDJSON file sink flushes valid JSON lines and run-failed on stop signal.
+        {
+            auto file_sink = RuntimeEventSink::to_file(temp_ndjson, "wf-stop", "res-id", "run-stop");
+            auto stop_ctx = std::make_unique<HeadlessTestActionContext>([]() { return 0.0; });
+            auto* raw_stop_ctx = stop_ctx.get();
+            AutoFight stop_fight(
+                    nullptr,
+                    std::move(stop_ctx),
+                    AutoFight::HeadlessHooks{
+                        .ensure_running = []() { throw HumanTakeOverError("Stop signaled"); },
+                        .next_fight_frame = [](cv::Mat&) { return false; }
+                    },
+                    1
+            );
+            raw_stop_ctx->bind(&stop_fight);
+            stop_fight.set_event_sink(file_sink);
+            stop_fight.init_workflow_from_model(parse_checked_workflow({
+                {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array()}}},
+                {"start_state", "entry"},
+                {"actions", Json::object()},
+                {"conditions", Json::object()},
+                {"states", {{"entry", Json::object()}}}
+            }), {});
+
+            bool stopped = false;
+            try {
+                stop_fight.run_state_transition_loop();
+            } catch (const HumanTakeOverError&) {
+                stopped = true;
+            }
+            require(stopped, "stop signal propagated");
+        }
+
+        std::ifstream in(temp_ndjson);
+        std::string line1, line2;
+        require(static_cast<bool>(std::getline(in, line1)) && static_cast<bool>(std::getline(in, line2)),
+                "NDJSON file contains 2 lines");
+        const Json ev1 = Json::parse(line1);
+        const Json ev2 = Json::parse(line2);
+        require(ev1.at("kind") == "run-started" && ev2.at("kind") == "run-failed" &&
+                ev2.at("state_id") == "entry" && ev2.at("message") == "Stop signaled",
+                "NDJSON file recorded run-started and run-failed");
+        in.close();
+        std::filesystem::remove(temp_ndjson);
+    }
+}
+
 } // namespace
 
 int main()
@@ -561,7 +745,8 @@ int main()
         test_multi_producer_same_round_completions();
         test_stale_round_race_and_immutable_round_request();
         test_action_fail_transition_and_skill_handler_check();
-        std::cout << "AutoFight race-free scheduler, immutable round request, and action_fail_transition passed.\n";
+        test_runtime_event_sink_contract_a();
+        std::cout << "AutoFight race-free scheduler, immutable round request, action_fail_transition, and Contract A passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -176,12 +176,19 @@ int main()
             [](const trans_info& item) { return item.cond_idx; },
             [](const trans_info& item) { return item.next_sta_idx; },
             [](std::uint64_t) { return WorkflowConditionResult::SATISFIED; });
-    require(route.condition_transition == 0);
+    require(route.condition_transition == 0 && route.transition_index == 0);
+    const auto second_route = select_baas_workflow_route(state.transitions,
+            [](const trans_info& item) { return item.cond_idx; },
+            [](const trans_info& item) { return item.next_sta_idx; },
+            [](std::uint64_t cond_idx) {
+                return cond_idx == 0 ? WorkflowConditionResult::SATISFIED : WorkflowConditionResult::DISSATISFIED;
+            });
+    require(second_route.condition_transition == 1 && second_route.transition_index == 1);
     const auto pending = select_baas_workflow_route(state.transitions,
             [](const trans_info& item) { return item.cond_idx; },
             [](const trans_info& item) { return item.next_sta_idx; },
             [](std::uint64_t) { return WorkflowConditionResult::PENDING; });
-    require(!pending.condition_transition && !pending.all_conditions_dissatisfied);
+    require(!pending.condition_transition && !pending.transition_index && !pending.all_conditions_dissatisfied);
 
     std::vector<std::unique_ptr<BaseCondition>> conditions;
     conditions.push_back(std::make_unique<FixedCondition>(true));

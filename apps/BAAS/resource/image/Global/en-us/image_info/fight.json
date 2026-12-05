@@ -1,0 +1,30 @@
+{
+  "group": "fight",
+  "path": "fight",
+  "image": {
+    "pause-button": {
+      "region": [
+        1219,
+        28,
+        1252,
+        64
+      ]
+    },
+    "pause-notice": {
+      "region": [
+        586,
+        140,
+        695,
+        180
+      ]
+    },
+    "retreat-notice": {
+      "region": [
+        428,
+        311,
+        863,
+        351
+      ]
+    }
+  }
+}
