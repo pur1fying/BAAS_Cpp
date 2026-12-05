@@ -1,0 +1,267 @@
+name: BAAS Auto-Fight WASM Contract C
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths:
+      - 'apps/BAAS/**'
+      - 'cmake/**'
+      - 'include/core_defines.h'
+      - 'resource/static.json'
+      - 'resources.lock.json'
+      - 'scripts/fetch_resources.py'
+      - 'tools/auto_fight_workflow/**'
+      - '.github/workflows/baas_wasm.yaml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'apps/BAAS/**'
+      - 'cmake/**'
+      - 'include/core_defines.h'
+      - 'resource/static.json'
+      - 'resources.lock.json'
+      - 'scripts/fetch_resources.py'
+      - 'tools/auto_fight_workflow/**'
+      - '.github/workflows/baas_wasm.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions:
+  contents: write
+
+env:
+  EMSDK_VERSION: '3.1.74'
+  NODE_VERSION: '22'
+  PYTHON_VERSION: '3.13'
+
+jobs:
+  build-wasm:
+    name: Build & Verify Emscripten WASM (Contract C)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Pinned Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+
+      - name: Install Ninja & PyYAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+          python -m pip install --upgrade pip pyyaml
+
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-wasm-${{ hashFiles('resources.lock.json') }}
+
+      - name: Prepare Pinned nlohmann_json Headers & Locked YOLO Metadata
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import tarfile
+          import urllib.request
+          import yaml
+
+          meta = yaml.safe_load(Path("deploy/conan/recipes/baas-nlohmann-json/versions/3.11.3.yml").read_text(encoding="utf-8"))
+          src = meta["sources"]["3.11.3"]
+          url = src["url"]
+          expected_sha = src["sha256"].strip().lower()
+
+          dl_dir = Path("build/wasm-deps")
+          dl_dir.mkdir(parents=True, exist_ok=True)
+          archive = dl_dir / "nlohmann_json.tar.xz"
+          urllib.request.urlretrieve(url, archive)
+          actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if actual_sha != expected_sha:
+              raise SystemExit(f"nlohmann_json sha256 mismatch: expected {expected_sha}, got {actual_sha}")
+
+          extract_dir = dl_dir / "extracted"
+          extract_dir.mkdir(parents=True, exist_ok=True)
+          with tarfile.open(archive) as tf:
+              tf.extractall(extract_dir)
+          include_dirs = list(extract_dir.glob("*/single_include")) or list(extract_dir.glob("*/include"))
+          if not include_dirs:
+              raise SystemExit("Could not locate nlohmann/json.hpp include root")
+          target_inc = dl_dir / "include"
+          if target_inc.exists():
+              import shutil
+              shutil.rmtree(target_inc)
+          include_dirs[0].rename(target_inc)
+          assert (target_inc / "nlohmann" / "json.hpp").is_file()
+          print(f"Verified nlohmann_json headers at {target_inc}")
+          PY
+          python scripts/fetch_resources.py \
+            --lock resources.lock.json \
+            --output-root build/baas-resources/resource \
+            --download-root build/baas-resource-downloads \
+            --resource yolo_models
+
+      - name: Configure & Build WASM Module
+        run: |
+          set -euo pipefail
+          if [ -f "apps/BAAS/wasm/CMakeLists.txt" ] && grep -q "cmake_minimum_required" "apps/BAAS/wasm/CMakeLists.txt"; then
+            CMAKE_SRC="apps/BAAS/wasm"
+          elif grep -q "BAAS_BUILD_WASM" "apps/BAAS/workflow_core/CMakeLists.txt"; then
+            CMAKE_SRC="apps/BAAS/workflow_core"
+          else
+            CMAKE_SRC="."
+          fi
+          echo "Selected WASM CMake source root: ${CMAKE_SRC}"
+          emcmake cmake -S "${CMAKE_SRC}" -B build/wasm \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DBAAS_BUILD_WASM=ON \
+            -DGIT_COMMIT_HASH="${GITHUB_SHA}" \
+            -DBAAS_FETCH_RESOURCES=OFF \
+            -DBAAS_RESOURCE_OUTPUT_ROOT="${GITHUB_WORKSPACE}/build/baas-resources" \
+            -DBAAS_WORKFLOW_MODEL_DIR="${GITHUB_WORKSPACE}/build/baas-resources/resource/yolo_models" \
+            -DBAAS_WORKFLOW_JSON_INCLUDE_DIR="${GITHUB_WORKSPACE}/build/wasm-deps/include"
+          cmake --build build/wasm --parallel "$(nproc)"
+
+      - name: Smoke-Verify Contract C Exports (_baas_afw_invoke / _baas_afw_free) & Emit Manifest
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'EOF'
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          function findFiles(dir, ext, acc = []) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) findFiles(full, ext, acc);
+              else if (entry.isFile() && entry.name.endsWith(ext)) acc.push(full);
+            }
+            return acc;
+          }
+
+          const wasmCandidates = findFiles("build/wasm", ".wasm");
+          if (wasmCandidates.length === 0) {
+            throw new Error("No .wasm binary produced under build/wasm");
+          }
+          const wasmPath =
+            wasmCandidates.find((p) => path.basename(p) === "baas_afw.wasm") ?? wasmCandidates[0];
+          const stem = wasmPath.slice(0, -5);
+          const jsPath = [`${stem}.js`, `${stem}.mjs`].find((p) => fs.existsSync(p));
+          if (!jsPath) {
+            throw new Error(`No Emscripten JS glue found alongside ${wasmPath}`);
+          }
+
+          const wasmBytes = fs.readFileSync(wasmPath);
+          if (wasmBytes.byteLength < 1024) {
+            throw new Error(`Unexpectedly small WASM binary (${wasmBytes.byteLength} bytes)`);
+          }
+          const compiled = await WebAssembly.compile(wasmBytes);
+          const exportNames = new Set(WebAssembly.Module.exports(compiled).map((e) => e.name));
+          const hasInvoke = exportNames.has("baas_afw_invoke") || exportNames.has("_baas_afw_invoke");
+          const hasFree = exportNames.has("baas_afw_free") || exportNames.has("_baas_afw_free");
+          if (!hasInvoke || !hasFree) {
+            throw new Error(
+              `Missing Contract C exports in ${wasmPath}; saw: ${Array.from(exportNames).join(", ")}`
+            );
+          }
+
+          const imported = await import(pathToFileURL(path.resolve(jsPath)).href);
+          const factory = imported.default ?? imported.createBaasAfwModule ?? imported;
+          const mod = typeof factory === "function" ? await factory({ wasmBinary: wasmBytes }) : factory;
+          if (typeof mod._baas_afw_invoke !== "function" || typeof mod._baas_afw_free !== "function") {
+            throw new Error("Emscripten module did not expose _baas_afw_invoke and _baas_afw_free");
+          }
+
+          const encoder = new TextEncoder();
+          const decoder = new TextDecoder();
+          const reqBytes = encoder.encode(JSON.stringify({ op: "get_contract_info" }));
+          const reqPtr = mod._malloc(reqBytes.byteLength);
+          const outLenPtr = mod._malloc(4);
+          let resPtr = 0;
+          let info;
+          try {
+            mod.HEAPU8.set(reqBytes, reqPtr);
+            resPtr = mod._baas_afw_invoke(reqPtr, reqBytes.byteLength, outLenPtr);
+            if (!resPtr) {
+              throw new Error("_baas_afw_invoke returned null pointer");
+            }
+            const resLen = mod.HEAPU32[outLenPtr >>> 2];
+            const resText = decoder.decode(mod.HEAPU8.subarray(resPtr, resPtr + resLen));
+            info = JSON.parse(resText);
+          } finally {
+            if (resPtr) mod._baas_afw_free(resPtr);
+            mod._free(outLenPtr);
+            mod._free(reqPtr);
+          }
+
+          const payload = info?.result ?? info;
+          if (!payload || typeof payload.resource_identity !== "string" || payload.resource_identity.length < 16) {
+            throw new Error(`Invalid get_contract_info payload: ${JSON.stringify(info)}`);
+          }
+
+          fs.mkdirSync("dist/wasm", { recursive: true });
+          fs.copyFileSync(wasmPath, "dist/wasm/baas_afw.wasm");
+          fs.copyFileSync(jsPath, "dist/wasm/baas_afw.js");
+
+          const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+          const manifest = {
+            protocol_version: payload.protocol_version ?? 1,
+            baas_cpp_commit: payload.baas_cpp_commit ?? process.env.EXPECTED_COMMIT ?? "unknown",
+            resource_identity: payload.resource_identity,
+            emsdk_version: process.env.EMSDK_VERSION,
+            wasm_file: "baas_afw.wasm",
+            wasm_size_bytes: wasmBytes.byteLength,
+            wasm_sha256: sha256(wasmBytes),
+            glue_file: "baas_afw.js",
+            glue_sha256: sha256(fs.readFileSync(jsPath)),
+          };
+          fs.writeFileSync("dist/wasm/contract-manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+          console.log("Verified WASM Contract C manifest:", manifest);
+          EOF
+
+      - name: Upload WASM Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baas-afw-wasm
+          path: dist/wasm/*
+          if-no-files-found: error
+
+      - name: Attach WASM Bundle to GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tar -C dist/wasm -czf baas-afw-wasm.tar.gz baas_afw.wasm baas_afw.js contract-manifest.json
+          sha256sum baas-afw-wasm.tar.gz > baas-afw-wasm.tar.gz.sha256
+        
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            baas-afw-wasm.tar.gz
+            baas-afw-wasm.tar.gz.sha256

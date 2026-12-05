@@ -38,6 +38,19 @@
       }
     },
     {
+      "name": "conan-linux-gcc-release-baas",
+      "displayName": "Conan Linux GCC Release BAAS",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/conan-linux-gcc-release-baas",
+      "cacheVariables": {
+        "BUILD_APP_BAAS": "ON",
+        "BAAS_APP_USE_CUDA": "OFF",
+        "BAAS_BUNDLE_ADB": "OFF",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/linux-gcc-release-baas/generators/conan_toolchain.cmake"
+      }
+    },
+    {
       "name": "conan-linux-gcc-release-ocr",
       "displayName": "Conan Linux GCC Release OCR Server",
       "binaryDir": "${sourceDir}/build/conan-linux-gcc-release-ocr",
@@ -46,6 +59,19 @@
         "BAAS_OCR_SERVER_USE_CUDA": "OFF",
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/linux-gcc-release-ocr/generators/conan_toolchain.cmake"
+      }
+    },
+    {
+      "name": "conan-macos-appleclang-release-baas",
+      "displayName": "Conan macOS AppleClang Release BAAS",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/conan-macos-appleclang-release-baas",
+      "cacheVariables": {
+        "BUILD_APP_BAAS": "ON",
+        "BAAS_APP_USE_CUDA": "OFF",
+        "BAAS_BUNDLE_ADB": "OFF",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/macos-appleclang-release-baas/generators/conan_toolchain.cmake"
       }
     },
     {
@@ -128,8 +154,16 @@
       "configurePreset": "conan-windows-msvc-release-ocr"
     },
     {
+      "name": "conan-linux-gcc-release-baas",
+      "configurePreset": "conan-linux-gcc-release-baas"
+    },
+    {
       "name": "conan-linux-gcc-release-ocr",
       "configurePreset": "conan-linux-gcc-release-ocr"
+    },
+    {
+      "name": "conan-macos-appleclang-release-baas",
+      "configurePreset": "conan-macos-appleclang-release-baas"
     },
     {
       "name": "conan-macos-appleclang-release-ocr",
@@ -179,8 +213,22 @@
       }
     },
     {
+      "name": "conan-linux-gcc-release-baas",
+      "configurePreset": "conan-linux-gcc-release-baas",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "conan-linux-gcc-release-ocr",
       "configurePreset": "conan-linux-gcc-release-ocr",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-macos-appleclang-release-baas",
+      "configurePreset": "conan-macos-appleclang-release-baas",
       "output": {
         "outputOnFailure": true
       }
