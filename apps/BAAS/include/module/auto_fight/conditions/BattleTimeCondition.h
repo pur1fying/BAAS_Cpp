@@ -1,65 +1,47 @@
-//
-// Created by Administrator on 2026/2/18.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BATTLETIMECONDITION_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BATTLETIMECONDITION_H_
 
-#include "BaseCondition.h"
+#include <optional>
+#include <string>
+
+#include "module/auto_fight/conditions/BaseCondition.h"
+#include "module/auto_fight/workflow/ConditionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BattleTimeCondition : public BaseCondition {
-
 public:
-
-    enum Op {
-        OVER,
-        BELOW,
-        IN_RANGE,
-        INCREASE,
-        DECREASE
-    };
+    using Op = NumericConditionOp;
+    static constexpr auto OVER = Op::OVER;
+    static constexpr auto BELOW = Op::BELOW;
+    static constexpr auto IN_RANGE = Op::IN_RANGE;
+    static constexpr auto INCREASE = Op::INCREASE;
+    static constexpr auto DECREASE = Op::DECREASE;
 
     BattleTimeCondition(
-            BAAS* baas,
-            auto_fight_d* data,
-            const BAASConfig& config
+            const ConditionConfig& config,
+            const ConditionIndex& indices = {}
     );
 
     void reset_state() override;
 
-    void display() const noexcept override;
+    void display(const ConditionLogCallback& log) const noexcept override;
 
-    void set_d_update_flag() override;
+    void set_d_update_flag(UpdaterScheduleFlags& flags) const override;
 
-    const static std::map<std::string, Op> op_map;
-
-    const static std::vector<std::string> op_st_list;
-
-    std::optional<bool> try_match() override;
+    std::optional<bool> try_match(const BattleSnapshot& snapshot) override;
 
 private:
-
-    void _parse_config_value();
-
-    void _parse_config_range();
-
-    void _parse_op();
-
     Op _op;
-
-    int _value, _range_min, _range_max;
-
+    int _value = 0;
+    int _range_min = 0;
+    int _range_max = 0;
     std::string _time_str;
-
     std::optional<int> _last_recorded_time;
-
-    int _time_increment;
-
-    bool is_first_frame;
+    int _time_increment = 0;
+    bool is_first_frame = true;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BATTLETIMECONDITION_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BATTLETIMECONDITION_H_

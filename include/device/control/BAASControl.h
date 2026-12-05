@@ -1,15 +1,13 @@
-//
-// Created by pc on 2024/8/9.
-//
-
-#ifndef BAAS_DEVICE_CONTROL_BAASCONTROL_H_
-#define BAAS_DEVICE_CONTROL_BAASCONTROL_H_
+#ifndef BAAS_CPP_DEVICE_CONTROL_BAASCONTROL_H_
+#define BAAS_CPP_DEVICE_CONTROL_BAASCONTROL_H_
 
 #include <cstdint>
+#include <memory>
 #include <set>
 #include <string>
 
-#include "BaseControl.h"
+#include "BAASTypes.h"
+#include "device/control/BaseControl.h"
 
 #define OFFSET_TYPE_NOCHANGE 0
 #define OFFSET_TYPE_RECTANGLE 1
@@ -18,14 +16,23 @@
 BAAS_NAMESPACE_BEGIN
 
 class BAASControl {
-
 public:
-
-    explicit BAASControl(
+    BAASControl(
             const std::string& method,
             double screen_ratio,
             BAASConnection* connection
     );
+
+    BAASControl(
+            std::unique_ptr<BaseControl> custom_backend,
+            double screen_ratio = 1.0,
+            BAASLogger* explicit_logger = nullptr
+    );
+
+    ~BAASControl();
+
+    BAASControl(const BAASControl&) = delete;
+    BAASControl& operator=(const BAASControl&) = delete;
 
     void init();
 
@@ -37,7 +44,7 @@ public:
     void click(
             int x,
             int y,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5,
             const std::string& description = ""
     );
@@ -45,7 +52,7 @@ public:
     void click(
             BAASPoint point,
             int count,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5,
             double interval = 0.0,
             double pre_wait = 0.0,
@@ -57,7 +64,7 @@ public:
             int x,
             int y,
             int count,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5,
             double click_interval = 0.0,
             double pre_wait = 0.0,
@@ -68,7 +75,7 @@ public:
     void long_click(
             BAASPoint point,
             double duration,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5
     );
 
@@ -76,7 +83,7 @@ public:
             int x,
             int y,
             double duration,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5
     );
 
@@ -98,13 +105,18 @@ public:
 
     void set_control_method(
             const std::string& method,
-            bool exit = true
+            bool exit_previous = true
+    );
+
+    void set_backend(
+            std::unique_ptr<BaseControl> custom_backend,
+            bool exit_previous = true
     );
 
     void set_x_y_offset(
             int& x,
             int& y,
-            uint8_t type,
+            std::uint8_t type,
             int size
     );
 
@@ -124,20 +136,16 @@ public:
     );
 
 private:
-
-    BAASLogger* logger;
-
-    double ratio;
-
-    BAASConnection* connection;
-
+    BAASLogger* logger = nullptr;
+    double ratio = 1.0;
+    BAASConnection* connection = nullptr;
     std::string control_method;
+    std::unique_ptr<BaseControl> control;
+    bool exited_ = true;
 
     static const std::set<std::string> available_methods;
-
-    BaseControl* control;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_CONTROL_BAASCONTROL_H_
+#endif // BAAS_CPP_DEVICE_CONTROL_BAASCONTROL_H_

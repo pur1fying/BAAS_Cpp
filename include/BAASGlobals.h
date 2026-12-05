@@ -1,15 +1,11 @@
-//
-// Created by pc on 2024/4/12.
-//
-
-#ifndef BAAS_BAASGLOBALS_H_
-#define BAAS_BAASGLOBALS_H_
+#ifndef BAAS_CPP_BAASGLOBALS_H_
+#define BAAS_CPP_BAASGLOBALS_H_
 
 #include <filesystem>
+#include <string>
 
+#include "RuntimePaths.h"
 #include "core_defines.h"
-
-#include <filesystem>
 
 BAAS_NAMESPACE_BEGIN
 
@@ -39,11 +35,14 @@ extern std::filesystem::path DEVELOPER_PROJECT_DIR;
 
 extern std::string CURRENT_TIME_STRING;
 
+const RuntimePaths& runtime_paths() noexcept;
+
+void apply_runtime_paths(const RuntimePaths& paths);
+
 void log_git_info();
 
-// init resource / output path
-void init_path(const std::filesystem::path res_dir = "");
+void init_path(const std::filesystem::path& res_dir = {});
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_BAASGLOBALS_H_
+#endif // BAAS_CPP_BAASGLOBALS_H_

@@ -1,38 +1,39 @@
-//
-// Created by pc on 2024/4/12.
-//
+#ifndef BAAS_CPP_BAAS_H_
+#define BAAS_CPP_BAAS_H_
 
-#ifndef BAAS_BAAS_H_
-#define BAAS_BAAS_H_
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
-#include "ocr/OcrStruct.h"
-#include "procedure/BaseProcedure.h"
+#include <opencv2/opencv.hpp>
+
 #include "device/control/BAASControl.h"
 #include "device/screenshot/BAASScreenshot.h"
-
-#define PROCEDURE_BEGIN
-#define PROCEDURE_END
+#include "feature/FeatureCache.h"
+#include "feature/FeatureContext.h"
+#include "ocr/OcrStruct.h"
+#include "procedure/ProcedureContext.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BAAS {
-
 public:
-
-    void register_module_implement_func(
-            const std::string& module_name,
-            std::function<bool(BAAS*)> module
-    );
-
-    bool solve(const std::string& module_name);
-
-    static void check_config(std::string& config_name);
+    static void check_config(const std::string& config_name);
 
     static void check_user_config(const std::string& config_name);
 
     static void write_all_default_config(const std::filesystem::path& dir);
 
-    explicit BAAS(std::string& config_name);
+    explicit BAAS(const std::string& config_name);
+
+    ~BAAS();
+
+    BAAS(const BAAS&) = delete;
+    BAAS& operator=(const BAAS&) = delete;
 
     void update_screenshot_array();
 
@@ -42,9 +43,7 @@ public:
 
     void get_latest_screenshot(cv::Mat& img);
 
-    inline void set_latest_screenshot(cv::Mat& img) {
-        latest_screenshot = img;
-    }
+    void set_latest_screenshot(cv::Mat& img);
 
     void get_latest_screenshot(
             cv::Mat& img,
@@ -61,120 +60,96 @@ public:
             const cv::Vec3b& max
     );
 
-    inline bool has_screenshot()
+    [[nodiscard]] bool has_screenshot() const;
+
+    [[nodiscard]] inline bool is_running() const noexcept
     {
-        return !latest_screenshot.empty();
+        return flag_run.load(std::memory_order_acquire);
     }
 
-    ~BAAS();
-
-    [[nodiscard]] inline bool is_running() const
+    inline void stop() noexcept
     {
-        return flag_run;
+        flag_run.store(false, std::memory_order_release);
     }
 
-    inline BAASConnection* get_connection() const
+    [[nodiscard]] inline BAASConnection* get_connection() const noexcept
     {
-        return connection;
+        return connection.get();
     }
 
-    inline BAASUserConfig* get_config() const
+    [[nodiscard]] inline BAASUserConfig* get_config() const noexcept
     {
-        return config;
+        return config.get();
     }
 
-    inline BAASLogger* get_logger() const
+    [[nodiscard]] inline BAASLogger* get_logger() const noexcept
     {
         return logger;
     }
 
-    inline BAASScreenshot* get_screenshot() const
+    [[nodiscard]] inline BAASScreenshot* get_screenshot() const noexcept
     {
-        return screenshot;
+        return screenshot.get();
     }
 
-    inline BAASControl* get_control() const
+    [[nodiscard]] inline BAASControl* get_control() const noexcept
     {
-        return control;
+        return control.get();
     }
 
-    [[nodiscard]] inline double get_screen_ratio() const
+    [[nodiscard]] inline double get_screen_ratio() const noexcept
     {
         return screen_ratio;
     }
 
-    inline void click(
+    void click(
             BAASPoint point,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->click(point, description);
-    }
+    );
 
-    inline void click(
+    void click(
             BAASPoint point,
-            int count=1,
-            uint8_t type = 1,
+            int count = 1,
+            std::uint8_t type = 1,
             int offset = 5,
             double click_interval = 0.0,
             double pre_wait = 0.0,
             double post_wait = 0.0,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->click(point, count, type, offset, click_interval, pre_wait, post_wait, description);
-    }
+    );
 
-    inline void click(
+    void click(
             int x,
             int y,
-            int count=1,
-            uint8_t type = 1,
+            int count = 1,
+            std::uint8_t type = 1,
             int offset = 5,
             double click_interval = 0.0,
             double pre_wait = 0.0,
             double post_wait = 0.0,
             const std::string& description = ""
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->click(x, y, count, type, offset, click_interval, pre_wait, post_wait, description);
-    }
+    );
 
     void long_click(
             BAASPoint point,
             double duration,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->long_click(point, duration, type, offset);
-    }
+    );
 
     void long_click(
             int x,
             int y,
             double duration,
-            uint8_t type = 1,
+            std::uint8_t type = 1,
             int offset = 5
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->long_click(x, y, duration, type, offset);
-    }
+    );
 
     void swipe(
             BAASPoint start,
             BAASPoint end,
             double duration
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->swipe(start, end, duration);
-    }
+    );
 
     void swipe(
             int x1,
@@ -182,18 +157,14 @@ public:
             int x2,
             int y2,
             double duration
-    )
-    {
-        if (!flag_run) throw HumanTakeOverError("Flag Run turned to false manually");
-        control->swipe(x1, y1, x2, y2, duration);
-    }
+    );
 
     void wait_region_static(
             const BAASRectangle& region,
             double frame_diff_ratio = 0.8,
-            double min_static_time = 2,
+            double min_static_time = 2.0,
             int min_frame_cnt = 5,
-            double max_execute_time = 60
+            double max_execute_time = 60.0
     );
 
     void screenshot_cut(
@@ -202,50 +173,44 @@ public:
     );
 
     void ocr_for_single_line(
-            const std::string& language,
+            const std::string& language_code,
             TextLine& result,
             const BAASRectangle& region = {0, 0, 1280, 720},
             const std::string& log_content = std::string(),
-            const std::string& candidates = std::string());
+            const std::string& candidates = std::string()
+    );
 
     void ocr(
-            const std::string& language,
+            const std::string& language_code,
             OcrResult& result,
             const BAASRectangle& region = {0, 0, 1280, 720},
-            const std::string& candidates = std::string());
+            const std::string& candidates = std::string()
+    );
+
+    [[nodiscard]] FeatureContext make_feature_context(bool show_log = false) const;
 
     bool feature_appear(
             const std::string& feature_name,
-            BAASConfig& output,
+            FeatureMatchResult& output,
             bool show_log = false
     );
 
     bool feature_appear(const std::string& feature_name);
 
-    inline void reset_feature(const std::string& name) {
-        auto it = feature_state_map.find(name);
-        if(it != feature_state_map.end()) it->second.round_feature_appear_state.reset();
-    }
+    void reset_feature(const std::string& name);
 
-    inline void reset_all_feature() {
-        for (auto &i: feature_state_map)
-            i.second.round_feature_appear_state.reset();
-    }
+    void reset_all_feature();
 
-    [[nodiscard]] inline const std::string get_image_resource_prefix() const
+    [[nodiscard]] inline const std::string& get_image_resource_prefix() const noexcept
     {
         return image_resource_prefix;
     }
 
-    [[nodiscard]] inline const std::string get_rgb_feature_key() const
+    [[nodiscard]] inline const std::string& get_rgb_feature_key() const noexcept
     {
         return rgb_feature_key;
     }
 
-PROCEDURE_BEGIN
-
-public:
-
     void solve_procedure(
             const std::string& procedure_name,
             bool skip_first_screenshot = false
@@ -253,92 +218,43 @@ public:
 
     void solve_procedure(
             const std::string& procedure_name,
-            const BAASConfig& patch,
+            const ProcedurePatch& patch,
             bool skip_first_screenshot = false
     );
 
     void solve_procedure(
             const std::string& procedure_name,
-            BAASConfig& output,
+            ProcedureResult& result,
             bool skip_first_screenshot = false
     );
 
     void solve_procedure(
             const std::string& procedure_name,
-            BAASConfig& output,
-            const BAASConfig& patch,
+            ProcedureResult& result,
+            const ProcedurePatch& patch,
             bool skip_first_screenshot = false
     );
 
 private:
-
-    void _init_procedures();
-
-    int _load_procedure_from_json(const std::filesystem::path& j_path);
-
-    BaseProcedure* _create_procedure(const std::string& procedure_name, const BAASConfig& cfg, bool insert = true);
-
-    std::map<std::string, std::unique_ptr<BaseProcedure>> procedures;
-
-PROCEDURE_END
-
-    static std::map<std::string, std::function<bool(BAAS*)>> module_implement_funcs;
+    void ensure_running() const;
 
     std::string image_resource_prefix;
-
     std::string rgb_feature_key;
-
     std::string server;
-
     std::string language;
-
-    bool script_show_image_compare_log;
-
-    bool flag_run;
-
+    bool script_show_image_compare_log = false;
+    std::atomic<bool> flag_run{false};
     cv::Mat latest_screenshot;
+    double screen_ratio = 1.0;
 
-    double screen_ratio;
-
-    BAASConnection* connection;
-
-    BAASUserConfig* config;
-
-    BAASLogger* logger;
-
-    BAASScreenshot* screenshot;
-
-    BAASControl* control;
-
-    struct feature_state {
-        // record if a feature is check in screenshot, when screenshot update ,state should be reset.
-        std::optional<bool> round_feature_appear_state;
-
-        // time cost for a image feature to detect
-        double feature_average_cost;
-
-        void reset() {
-            round_feature_appear_state.reset();
-        }
-    };
-
-    std::map<std::string, feature_state> feature_state_map;
-
-    void _init_feature_state_map();
-
-    friend class BAASFeature;
-
-    friend class FilterRGBMatchTemplateFeature;
-
-    friend class MatchTemplateFeature;
-
-    friend class JudgePointRGBRangeFeature;
-
-    friend class AppearThenClickProcedure;
-
-    friend class BaseProcedure;
+    BAASLogger* logger = nullptr;
+    std::unique_ptr<BAASUserConfig> config;
+    std::unique_ptr<BAASConnection> connection;
+    std::unique_ptr<BAASScreenshot> screenshot;
+    std::unique_ptr<BAASControl> control;
+    FeatureCache feature_cache_;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_BAAS_H_
+#endif // BAAS_CPP_BAAS_H_

@@ -1,43 +1,34 @@
-//
-// Created by pc on 2025/4/24.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BASEDATAUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BASEDATAUPDATER_H_
 
-#include "BAAS.h"
+#include <string>
+
+#include "BAASLogger.h"
+#include "feature/FeatureContext.h"
 #include "module/auto_fight/auto_fight_d.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BaseDataUpdater {
-
 public:
+    explicit BaseDataUpdater(BAASLogger* logger);
 
-    explicit BaseDataUpdater(BAAS* baas, auto_fight_d* data);
+    virtual ~BaseDataUpdater() = default;
 
-    bool at_fight_page();
+    static bool at_fight_page(const FeatureContext& ctx);
 
-    virtual void update();
+    virtual UpdaterResult update(const UpdaterRoundRequest& req);
 
-    virtual double estimated_time_cost();
+    virtual double estimated_time_cost(const UpdaterScheduleFlags& flags) const;
 
-    virtual constexpr std::string data_name();
+    virtual std::string data_name() const;
 
-    virtual void display_data();
-
-    virtual void write_result_into_data();
+    virtual void display_data(const BattleSnapshot& snapshot) const;
 
 protected:
-
-    BAASLogger* logger;
-
-    BAAS* baas;
-
-    auto_fight_d* data;
+    BAASLogger* logger = nullptr;
 };
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BASEDATAUPDATER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_BASEDATAUPDATER_H_

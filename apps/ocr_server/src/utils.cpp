@@ -23,10 +23,9 @@ void _init(const std::filesystem::path& res_dir)
     log_git_info();
 
     BAASGlobalLogger->Path(BAAS_PROJECT_DIR);
-    baas_ocr = BAASOCR::get_instance();
 
     static_config = BAASStaticConfig::getStaticConfig();
-    baas::BAASOCR::update_valid_languages();
+    baas::BAASOCR::shared().update_valid_languages();
 
     default_global_setting = new BAASConfig(CONFIG_TYPE_DEFAULT_GLOBAL_SETTING);
 
@@ -48,12 +47,14 @@ void _cleanup()
 #ifndef __ANDROID__
     Shared_Memory::release_all();
 #endif // __ANDROID__
+    BAASOCR::shared().shutdown();
     delete default_global_setting;
     delete global_setting;
     delete static_config;
-    baas_ocr->shutdown();
-    BAASGlobalLogger->sub_title("Logger Shutdown");
-    delete BAASGlobalLogger;
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("Logger Shutdown");
+    }
+    BAASLogger::shutdown_all();
     spdlog::shutdown();
 }
 

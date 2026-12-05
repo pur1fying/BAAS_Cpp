@@ -1,0 +1,80 @@
+# BAAS_Cpp Agent 开发指南
+
+本文件是 `pur1fying/BAAS_Cpp` 的工程红线、分层架构索引与跨仓契约守则（单文件严格控制在 24KB 规则预算内）。
+
+---
+
+## 1. 多仓库职责与权威边界
+
+1. **`BAAS_Cpp`（本仓，`.`）**：自动战斗工作流（轴文件 / Axis File）解析器、校验器、WASM/`--mcp` 契约与战斗运行时（`BAAS_APP`）的**唯一语义权威**，并维护跨平台 C++ OCR 服务端（`BAAS_ocr_server` / Android `libBAAS_ocr_server.so`，发布至 `pur1fying/BAAS_Cpp_prebuild`）。
+2. **`blue_archive_auto_script`（`../blue_archive_auto_script`）**：Python 外围编排核心、无头 FastAPI `service/` 与历史轴文档（用户向文档逐步迁入 `../baas-tauri/docs`，均须遵循本仓 C++ 实现）。
+3. **`baas-tauri`（`../baas-tauri`）**：主力桌面 / Android / WebUI 客户端、Rust 更新器（`crates/baas-updater`）及**权威文档站**（`docs/` → `https://baas.wiki`）。
+4. **`GO_BAAS`（`../GO_BAAS`）**：轴仓库/分发与实例编排服务端（产品网络 API 以版本化 OpenAPI 文档为准，但不拥有轴编写 MCP、Schema 或校验器；须无损保留原始轴 JSON 字节并遵循 C++ 语义；现有早期 MySQL 表、邮件与 `/readiness` 草稿非架构约束）。
+5. **`baas-auto-fight-webui`（`../baas-auto-fight-webui`）**：自动战斗可视化与编写前端，消费 `GO_BAAS` 版本化 API 类型与锁定的 `BAAS_Cpp` WASM/`--mcp` 契约，严禁在本地自建服务端字段、权限生命周期或独立语义校验器。
+
+当文档、后端模型或前端假设与当前 C++ 解析器及可执行运行时不一致时，**以当前可执行 C++ 代码为准**（修文档/后端/前端，不为迁就过期假设改 C++）。修改轴字段、解析器、校验器、Schema 或示例前，须同时核对 C++ 解析点与运行时消费点，从真实执行路径推导可接受类型、必填/可选、默认值、范围、枚举、求值顺序、转移优先级与终态行为，严禁仅凭示例推断更严限制。
+
+---
+
+## 2. 权威开发文档指引
+
+涉及模块解耦、分层 CMake 目标、并发模型、更新器联动或前端接入时，**优先读本地 `../baas-tauri/docs/content/docs/zh/reference/`**（英文镜像在 `en/reference/`；未检出时查 `https://baas.wiki/docs/zh/reference/`）：
+
+| 文档（`../baas-tauri/docs/content/docs/zh/reference/`） | 核心内容 |
+| --- | --- |
+| `cpp-architecture.mdx` | **必读**：`BAAS_Cpp` 四层单向 CMake DAG、Execution Context 模式（`FeatureContext` / `ProcedureContext` / `BattleSnapshot`）、无状态算子、RAII 与并发红线 |
+| `auto-fight-dev.mdx` | 自动战斗状态机模型、识别数据更新器队列、截图后端与 OCR 机制 |
+| `updater-internals.mdx` | `baas-updater` 对 `BAAS_Cpp_prebuild` / Mirror 酱同步、进程回收与 Android `.so` 边界 |
+| `development.mdx` | `baas-tauri` 文档站构建（`bun run build`）、`meta.json` 注册与中英文 1:1 同步规范 |
+
+本仓本地编码参考 `docs/C++coding style gudie.txt`（其中 `include` 与 `src` 描述写反：头文件放 `include`，实现放 `src`；Google C++ 风格仅作参考）及 `docs/auto-fight/workflow-core-native.md`；历史设计稿 `docs/superpowers/specs/2026-08-30-auto-fight-workflow-mcp-design.md` 凡与本文件第 3–6 节冲突，一律以本文件与 `cpp-architecture.mdx` 为准。
+
+---
+
+## 3. Execution Context 架构、分层 CMake 与并发红线
+
+1. **Execution Context 模式与无状态算子（严禁传递上帝类 `BAAS`）**：
+   - 配置数据用公开字段的普通 `struct`，行为归类或函数（不为包装配置字段堆砌 getter/setter、继承、注册表或初始化服务）。算子类（`BaseFeature`、`BaseProcedure`、`BaseCondition`）初始化后不可变（执行方法标 `const`），单次循环计数、匹配缓存与临时图像放栈上或宿主缓存，严禁存为算子成员。
+   - 只读判断算子（`BaseFeature`、`BaseCondition`）接收本模块头文件定义的纯数据快照 `struct`（如 `FeatureContext`、`BattleSnapshot`）；有副作用算子（`BaseProcedure`、`base_handler`）接收本模块头文件定义的窄能力接口（如 `ProcedureContext`、`BattleActionContext`）。
+   - **严禁在 `feature/`、`procedure/`、`device/`、`ocr/`、`yolo/` 或 `conditions/` 中 `#include "BAAS.h"`、前向声明 `class BAAS;` 或在 `BAAS.h` 中新增 `friend class`。**
+2. **四层单向 CMake 目标图（禁用根级单体 `GLOB_RECURSE`）**：
+   - `Layer 0`（纯数据/解析：`CoreTypes`、`AutoFightWorkflowCore`）→ `Layer 1`（基础设施/推理：进程唯一 `Ort::Env`、`std::shared_mutex` 保护的 `OcrEngine`/`YoloEngine`/`BAASImageResource`、不含 `<opencv2/opencv.hpp>` 的 `BAASConfig.h`、支持 `StderrOnly`/`Null` 的 `BAASLogger`、加锁 RAII `Ipc`）→ `Layer 2`（自动化原语：`Feature`、`Procedure`、输入 `DeviceConnectConfig` 输出 `ResolvedDeviceInfo` 且严禁探测时调 `config->save()` 的 RAII `Device`）→ `Layer 3/4`（`Runtime`、`AutoFightRuntime`、薄可执行入口；生产目标严禁链接 `benchmark` 或调用 `system("pause")`）。
+3. **并发与跨线程生命周期**：
+   - 停止标志统一用 `std::atomic<bool>`；`condition_variable::wait` 必须携带显式谓词。
+   - `AutoFight` 状态拆分为只读 `BattleCatalog`、单轮只读 `UpdaterRoundRequest` 与仅主线程可写的 `BattleSnapshot`；跨线程结果经 `SafeQueue` 汇合，状态转移或退出本轮前须由 RAII 守卫排空在途任务，严禁在更新线程池内嵌套引擎子线程池。
+
+---
+
+## 4. C++20 编码、命名与智能指针规范
+
+1. **文件、职责归属与头文件保护宏**：
+   - C++20，`.h` 声明与同名 `.cpp` 实现配对且归属清晰（禁止跨无关 `.cpp` 塞主体实现）；纯数据头无需空 `.cpp`，程序/测试入口无需空头。
+   - 通用基础设施带 `BAAS` 前缀（`BAASConfig.h`、`BAASLogger.h`）；领域模块按职责命名（`WorkflowParser.h`、`ActionConfig.h`、`CostCondition.h`——Native/MCP/WASM 共用不等于通用基础设施）。保留既有业务文件名（`auto_handler.h/.cpp`、`skip_ani_handler.h/.cpp`）及未改旧模块、第三方头与冻结历史测试源码；改文件名时同步更新 include、CMake 与测试引用（不强制改既有 C++ 类型名）。
+   - 使用唯一 `#ifndef` / `#define` / `#endif` 宏（**禁用 `#pragma once`**），统一按 `BAAS_CPP_<PATH>_<FILE>_H_` 派生并在 `#endif // ...` 重复注释（如 `BAAS_CPP_MODULE_AUTO_FIGHT_WORKFLOW_WORKFLOWPARSER_H_`、`BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_ACC_HANDLER_H_`；与文件名是否含 `BAAS` 无关）。
+2. **命名与数据类型**：
+   - 新类/结构体/枚举用 `UpperCamelCase`（保留 `WorkflowParseOptions`、`WorkflowParseErrorMode`）；枚举值用 `UPPER_SNAKE_CASE`（`FIRST`、`ALL`、`ACC`、`SKILL`、`IN_RANGE`）；函数、参数、局部变量与普通结构体成员用指明业务数据的 `lower_snake_case`（如 `parse_ocr_region` 而非 `read_region`；保留 `EmulatorServer`、`EmulatorLanguage` 与 `WorkflowModel::Errors` 例外）。保留既有运行时类型名与私有成员风格（`acc_handler`、`CostCondition`、`state_info`、`_op`），不做无关全仓重命名。
+   - 业务文本用 `std::string`，只读入参用 `const std::string&`（不为省临时串滥用 `std::string_view`）；严禁在项目接口用 `char*`、`const char*`、C 数组或 `void*` 承载文本/缓冲（用 `std::vector` / `std::array`，C/第三方指针转换留在调用边界）。
+3. **智能指针、RAII 与异常边界**：
+   - 项目自有接口严禁新增裸指针成员/参数/返回值或裸 `new` / `delete`；独占优先 `std::unique_ptr`，共享才用 `std::shared_ptr`（非拥有回链用 `std::weak_ptr`），仅借用传 `T&` 或 `const T&`（严禁从 `this` 或借用地址构造新智能指针；成员函数直接访问自身实例）。
+   - 多态基类须声明 `virtual ~Base...() = default;`；外部句柄用带 deleter 的 RAII 封装；`extern "C"` 边界须完整 `try/catch` 转为错误码；自定义异常继承持有 `std::string` 的 `BAASException : public std::runtime_error`。
+4. **Include、命名空间、排版与构建测试纪律**：
+   - `.cpp` 首行含配对头，再按 C 标准库、C++ 标准库、第三方库、项目内其他头分组空行；头文件须自包含并直接 include 所需声明（仅破既有环时留前向声明）。
+   - 用 `BAAS_NAMESPACE_BEGIN` / `BAAS_NAMESPACE_END`（Workflow Core 与自动战斗均直接在扁平 `baas` 命名空间，禁按目录套子命名空间，头文件禁 `using namespace`）。
+   - 4 空格缩进；普通函数 `{` 独占一行；长参数一行一参；禁单行挤压多条业务语句或复杂分支/循环；普通实现放 `.cpp`，头内联 ≤ 10 行且禁内联递归；生成代码同守此规；禁全仓跑默认 Google 格式化器或加作者/日期注释；标识符与新增注释用英文 ASCII（保留必需 UTF-8 资源/游戏原文），严格保留 LF/CRLF。
+   - **先完成全部代码再首次构建测试**：完成所有生产代码、CMake 配置、重命名与测试更新后再首次构建跑测（不做测试先行或半成品穿插跑测）。保留冻结的动作/条件/整轴 `base_oracle` 基线（禁为过测重算期望值，禁恢复机器绑定性能门禁；基准输出仅放 `build/` 或 CI 产物）。
+
+---
+
+## 5. Workflow Core 依赖边界与 2026-09-05 重构决策
+
+- **归属与纯净边界**：Workflow Core 位于 `apps/BAAS/{include,src}/module/auto_fight/workflow`、构建在 `apps/BAAS/cmake`、独立入口在 `apps/BAAS/workflow_core`（公共头 `module/auto_fight/workflow/...`，非显式请求时其他应用不构建/不链接）。依赖方向 `BAAS runtime -> native file adapter -> Workflow Core`（Core 仅依赖 C++20 标准库、`nlohmann_json`、自身纯模块、`core_defines.h` 与构建生成的嵌入资源元数据；严禁引入 `BAAS.h`、`BAASConfig.h`、日志/异常、`auto_fight_d`、handlers、运行时条件/更新器、OpenCV、ONNX、OCR、ADB、截图/控制、网络或编写/恢复服务）。`parse_workflow_file` 隔离在独立 Native 头/源与目标中，纯解析头禁含文件适配层或 `<filesystem>`。
+- **单配置模型与直接返回**：统一用 `ActionConfig`、`ActionStepConfig`、`ConditionConfig`、`StateConfig` 聚合至 `WorkflowModel`（不拆子类型 Config 或 `RuntimeConfig`/`Snapshot` 转换链）。`parse_workflow` / `parse_workflow_file` 接收 `WorkflowParseOptions`（`EmulatorServer`、`EmulatorLanguage`、默认 `WorkflowParseErrorMode::FIRST`、`ALL` 收集独立错误；`"auto"` 在 Core 外解析）并**直接返回 `WorkflowModel`**（含 `std::vector<WorkflowErrors> Errors` 与 `has_errors()`，无外层包装；语法/根类型/读文件失败返回空配置加错误；保留独立成功单元、缺失项名称与下标占位、引用失败局部配置及告警；`has_errors()` 为真时 `BAAS` 必须在构造执行对象前整轴拒绝）。
+- **单通解析、嵌入资源与语义保持**：Core 只解析校验，不改写原始 JSON（移除无损往返字段、反向序列化、`ValidationContext`、请求预算、取消回调与输入输出计量；保留语义校验、条件环检测与图遍历）。运行时单次解析直消费配置，严禁二次解析或悬挂引用。嵌入资源元数据构建期从锁定部署输入生成（含服/语言模板与有序 YOLO 类别列表，同版发布，不加动态目录覆盖或监听）。结构重写期间保持既有可执行语义（未接线的 `action_fail_transition` 与 `BattleTime` 读路径缺陷须立项单修）。待迁移的 `authoring` / `SchemaService` / `RuleCatalog` 保持源码态排除在构建外，恢复开发时迁入 `apps/BAAS` 适配扁平 Core（绝不恢复旧 Core 接口）。
+
+---
+
+## 6. MCP/WASM 轴编写边界、同步守则与状态图契约
+
+- **`--mcp` 与 WASM 边界**：MCP 与 Native/WASM 核心归 `BAAS_Cpp`（`GO_BAAS` 仅作客户端/启动器）。`BAAS_APP --mcp` 排他运行，不初始化设备/战斗；`stdio`（`stdout` 仅协议帧）与仅回环 `Streamable HTTP` 共用服务与结果模型。仅读写/创建/重命名/导出显式配置根目录内的轴文件（防路径穿越，覆盖/删除须显式指定目标），不管账号、发布、分享或运行控制。AI 决定战术与迁移操作；MCP 严禁调模型、猜策略、给修复建议/`fix_id`/补丁或自动迁移（迁移仅只读分析）。编辑须走原子批次类型化域操作（引用安全重命名更新引用，校验失败不改修订号；禁文本替换、JSON Patch/Pointer、任意路径写或隐式级联删除）。同源上下文 JSON Schema 仅作引导，不替代元素与整图语义校验；校验器禁含设备等待、重试或网络。契约身份跟随 `BAAS_Cpp` 提交 SHA（脏构建附源码摘要）与资源摘要。
+- **变更同步与产品参考**：`BAAS_Cpp` 字段/解析/范围/校验/Schema/事件变更须同步核查消费方、基线、示例与文档；`GO_BAAS` OpenAPI/生命周期变更须同步客户端、WebUI 与文档；文档勘误改行为描述时须引用 C++ 源码位置；避免跨仓复制语义常量（必要时补兼容夹具）。产品层级/REST/OpenAPI/异步导入导出参考 CVAT Community，可变草稿与不可变版本交互参考 Activepieces / Windmill（核查许可证，仅作设计参考；首期个人命名空间预留组织扩展，严格区分草稿、发布版本、导出产物与运行实例）。
+- **GUI 参考与状态图契约**：GUI 节点、端口、连线、选中/悬停、画布导航、执行高亮与错误展示参考本地 `../ComfyUI`（及其 `requirements.txt` 锁定的前端包源码；语义归 `BAAS_Cpp`）。首期为只读状态图：一状态一节点，含动作引用（隐藏步骤细节，点击展开或跳转）及三类独立端口与连线样式的转移（有序 `transitions`、`default_transition`、`action_fail_transition`）；唯一入口由 `start_state` 决定，允许多终态，区分确定终态（无出边）与带失败逃逸的成功终态（仅 `action_fail_transition`）；解析数据不可变，运行态为独立临时覆盖层；运行时事件须带稳定 `workflow`/`version`/`run` 标识，支持高亮活跃状态并在目标状态激活前精确动画展示选中的转移连线。

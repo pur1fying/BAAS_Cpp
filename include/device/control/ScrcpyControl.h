@@ -1,20 +1,18 @@
-//
-// Created by pc on 2024/7/27.
-//
+#ifndef BAAS_CPP_DEVICE_CONTROL_SCRCPYCONTROL_H_
+#define BAAS_CPP_DEVICE_CONTROL_SCRCPYCONTROL_H_
 
-#ifndef BAAS_DEVICE_CONTROL_SCRCPYCONTROL_H_
-#define BAAS_DEVICE_CONTROL_SCRCPYCONTROL_H_
+#include <memory>
 
-#include "BaseControl.h"
 #include "device/BAASScrcpyClient.h"
+#include "device/control/BaseControl.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class ScrcpyControl : public BaseControl {
-
 public:
-
     explicit ScrcpyControl(BAASConnection* connection);
+
+    ~ScrcpyControl() override = default;
 
     void init() override;
 
@@ -40,13 +38,9 @@ public:
     void exit() override;
 
 private:
-
-    BAASConnection* connection;
-
     std::shared_ptr<BAASScrcpyClient> client;
-
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_CONTROL_SCRCPYCONTROL_H_
+#endif // BAAS_CPP_DEVICE_CONTROL_SCRCPYCONTROL_H_

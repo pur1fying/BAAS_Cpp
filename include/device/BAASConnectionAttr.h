@@ -1,117 +1,143 @@
-//
-// Created by pc on 2024/7/20.
-//
+#ifndef BAAS_CPP_DEVICE_BAASCONNECTIONATTR_H_
+#define BAAS_CPP_DEVICE_BAASCONNECTIONATTR_H_
 
-#ifndef BAAS_DEVICE_BAASCONNECTIONATTR_H_
-#define BAAS_DEVICE_BAASCONNECTIONATTR_H_
+#include <string>
 
-#include "utils.h"
-#include "utils/BAASStringUtil.h"
+#include "BAASLogger.h"
 #include "config/BAASUserConfig.h"
+#include "device/utils.h"
+#include "utils/BAASStringUtil.h"
 
-// connection information with config
 BAAS_NAMESPACE_BEGIN
+
+struct DeviceConnectConfig {
+    std::string serial = "auto";
+    std::string package_name = "auto";
+    std::string server = "auto";
+    std::string language = "auto";
+    std::string emulator_folder_path;
+
+    [[nodiscard]] static DeviceConnectConfig from_user_config(const BAASUserConfig& cfg);
+};
+
+struct ResolvedDeviceInfo {
+    std::string serial;
+    std::string package_name;
+    std::string activity_name;
+    std::string server;
+    std::string language;
+    std::string emulator_folder_path;
+};
 
 class BAASConnectionAttr {
 public:
+    explicit BAASConnectionAttr(
+            const DeviceConnectConfig& cfg,
+            BAASLogger* logger = nullptr
+    );
+
+    explicit BAASConnectionAttr(const BAASUserConfig& cfg);
+
     explicit BAASConnectionAttr(BAASUserConfig* cfg);
 
     explicit BAASConnectionAttr(const std::string& cfg_path);
 
-    static std::string adb_binary();
+    virtual ~BAASConnectionAttr() = default;
+
+    [[nodiscard]] static std::string adb_binary();
+
+    [[nodiscard]] static std::string revise_serial_value(std::string value);
 
     void revise_serial();
 
     void serial_check();
 
-    inline int port()
+    [[nodiscard]] inline int port() const
     {
         return serial2port(serial);
     }
 
-    inline bool is_mumu12_family()
+    [[nodiscard]] inline bool is_mumu12_family() const
     {
-        int p = port();
+        const int p = port();
         return p >= 16384 && p <= 17408;
     }
 
-    inline bool is_mumu_family()
+    [[nodiscard]] inline bool is_mumu_family() const
     {
-        int p = port();
-        return (p == 7555 || is_mumu12_family());
+        const int p = port();
+        return p == 7555 || is_mumu12_family();
     }
 
-    inline bool is_nox_family()
+    [[nodiscard]] inline bool is_nox_family() const
     {
-        int p = port();
+        const int p = port();
         return p >= 62001 && p <= 63025;
     }
 
-    inline bool is_wsa()
+    [[nodiscard]] inline bool is_wsa() const
     {
-        std::regex pattern(R"(^wsa)");
-        return std::regex_search(serial, pattern);
+        return serial.starts_with("wsa");
     }
 
-    inline bool is_emulator()
+    [[nodiscard]] inline bool is_emulator() const
     {
         return serial.starts_with("emulator-") || serial.starts_with("127.0.0.1:");
     }
 
-    inline bool is_network_device()
+    [[nodiscard]] inline bool is_network_device() const
     {
         return BAASStringUtil::re_match(serial, R"(\d+\.\d+\.\d+\.\d+:\d+)");
     }
 
-    inline bool is_over_http() const
+    [[nodiscard]] inline bool is_over_http() const
     {
         return BAASStringUtil::re_match(serial, R"(^https?://)");
     }
 
-    inline bool is_chinac_phone_cloud() const
+    [[nodiscard]] inline bool is_chinac_phone_cloud() const
     {
         return BAASStringUtil::re_match(serial, R"(:30[0-9]$)");
     }
 
-    inline bool is_bluestacks4_hyperv()
+    [[nodiscard]] inline bool is_bluestacks4_hyperv() const
     {
         return serial.find("bluestacks4-hyperv") != std::string::npos;
     }
 
-    inline bool is_bluestacks5_hyperv()
+    [[nodiscard]] inline bool is_bluestacks5_hyperv() const
     {
         return serial.find("bluestacks5-hyperv") != std::string::npos;
     }
 
-    inline bool is_bluestacks_hyperv()
+    [[nodiscard]] inline bool is_bluestacks_hyperv() const
     {
         return is_bluestacks4_hyperv() || is_bluestacks5_hyperv();
     }
 
-    ~BAASConnectionAttr();
-
-    [[nodiscard]] inline BAASLogger* get_logger() const
+    [[nodiscard]] inline BAASLogger* get_logger() const noexcept
     {
         return logger;
     }
 
-    [[nodiscard]] inline std::string get_serial()
+    [[nodiscard]] inline const std::string& get_serial() const noexcept
     {
         return serial;
     }
 
-    static int LDPlayer_serial2instance_id(const std::string& serial);
+    [[nodiscard]] inline const DeviceConnectConfig& connect_config() const noexcept
+    {
+        return connect_cfg_;
+    }
+
+    [[nodiscard]] static int LDPlayer_serial2instance_id(const std::string& serial);
 
 protected:
-
-    BAASUserConfig* config;
-
-    BAASLogger* logger;
-
+    DeviceConnectConfig connect_cfg_;
+    BAASLogger* logger = nullptr;
     std::string serial;
-
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_BAASCONNECTIONATTR_H_
+#endif // BAAS_CPP_DEVICE_BAASCONNECTIONATTR_H_

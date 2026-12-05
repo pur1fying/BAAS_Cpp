@@ -1,109 +1,95 @@
-//
-// Created by Administrator on 2025/5/6.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BASECONDITION_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BASECONDITION_H_
 
-#define BAAS_AUTO_FIGHT_CONDITION_DEFAULT_TIMEOUT 5000
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
-#include <config/BAASConfig.h>
-#include <BAAS.h>
-
-#include "module/auto_fight/auto_fight_d.h"
+#include "core_defines.h"
+#include "module/auto_fight/BattleSnapshot.h"
+#include "module/auto_fight/workflow/ConditionConfig.h"
+#include "module/auto_fight/workflow/WorkflowNames.h"
 
 BAAS_NAMESPACE_BEGIN
 
+using ConditionIndex = std::map<std::string, std::uint64_t>;
+using SkillIndexMap = std::map<std::string, int>;
+using ConditionLogCallback = std::function<void(const std::string&)>;
+
 class BaseCondition {
-
 public:
+    static constexpr auto A_COMBINED = ConditionType::AND_COMBINED;
+    static constexpr auto O_COMBINED = ConditionType::OR_COMBINED;
+    static constexpr auto COST = ConditionType::COST;
+    static constexpr auto SKILL_NAME = ConditionType::SKILL_NAME;
+    static constexpr auto BOSS_HEALTH = ConditionType::BOSS_HEALTH;
+    static constexpr auto BATTLE_TIME = ConditionType::BATTLE_TIME;
 
-    enum ConditionType {
-        A_COMBINED,
-        O_COMBINED,
-        COST,
-        SKILL_NAME,
-        SKILL_COST,
-        ACC_PHASE,
-        AUTO_STATE,
-        BOSS_HEALTH,
-        BATTLE_TIME
-    };
+    BaseCondition() = default;
 
-    BaseCondition(BAAS* baas, auto_fight_d* data, const BAASConfig& config);
+    BaseCondition(
+            const ConditionConfig& config,
+            const ConditionIndex& indices = {}
+    );
 
-    BaseCondition(BAAS* baas, auto_fight_d* data, long long _timeout = BAAS_AUTO_FIGHT_CONDITION_DEFAULT_TIMEOUT);
+    virtual ~BaseCondition() = default;
 
-    virtual std::optional<bool> try_match();
+    virtual std::optional<bool> try_match(const BattleSnapshot& snapshot);
 
     virtual void reset_state();
 
-    virtual void set_d_update_flag();
+    virtual void set_d_update_flag(UpdaterScheduleFlags& flags) const;
 
-    virtual ~BaseCondition();
+    virtual void display(const ConditionLogCallback& log) const noexcept;
 
-    virtual void display() const noexcept;
-
-    void set_and_cond(const std::vector<uint64_t>& and_cond) {
+    void set_and_cond(const std::vector<std::uint64_t>& and_cond)
+    {
         and_conditions = and_cond;
     }
 
-    void set_or_cond(const std::vector<uint64_t>& or_cond) {
+    void set_or_cond(const std::vector<std::uint64_t>& or_cond)
+    {
         or_conditions = or_cond;
     }
 
-    inline const std::vector<uint64_t>& get_and_cond() const noexcept {
+    inline const std::vector<std::uint64_t>& get_and_cond() const noexcept
+    {
         return and_conditions;
     }
 
-    inline const std::vector<uint64_t>& get_or_cond() const noexcept {
+    inline const std::vector<std::uint64_t>& get_or_cond() const noexcept
+    {
         return or_conditions;
     }
 
-    inline const std::vector<std::string> get_or_cond_st() const noexcept {
-        return config.get<std::vector<std::string>>("or", {});
-    }
-
-    inline const std::vector<std::string> get_and_cond_st() const noexcept {
-        return config.get<std::vector<std::string>>("and", {});
-    }
-
-    inline bool has_or_cond() const noexcept {
+    inline bool has_or_cond() const noexcept
+    {
         return !or_conditions.empty();
     }
 
-    inline bool has_and_cond() const noexcept {
+    inline bool has_and_cond() const noexcept
+    {
         return !and_conditions.empty();
     }
 
-    inline long long get_timeout() {
+    inline long long get_timeout() const noexcept
+    {
         return timeout;
     }
 
-    static const std::map<std::string, BaseCondition::ConditionType> cond_type_map;
-
-    static const std::vector<std::string> cond_type_st_list;
-
 protected:
+    void _display_basic_info(const ConditionLogCallback& log) const noexcept;
 
-    void _display_basic_info() const noexcept;
-
-    BAAS* baas;
-    BAASLogger* logger;
-    auto_fight_d* data;
-    BAASConfig config;
-
-    std::vector<uint64_t> or_conditions;
-    std::vector<uint64_t> and_conditions;
-
-    long long timeout;
-
-    ConditionType type;
-
+    std::vector<std::uint64_t> or_conditions;
+    std::vector<std::uint64_t> and_conditions;
+    long long timeout = 5000;
+    ConditionType type = ConditionType::AND_COMBINED;
     std::string desc;
-
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BASECONDITION_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_BASECONDITION_H_

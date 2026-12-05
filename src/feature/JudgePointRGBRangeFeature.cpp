@@ -1,111 +1,135 @@
-//
-// Created by pc on 2024/8/13.
-//
-
 #include "feature/JudgePointRGBRangeFeature.h"
 
-#include "BAAS.h"
+#include <cstddef>
+
+#include "BAASLogger.h"
 #include "utils/BAASImageUtil.h"
-
-/*  example
- * "feature_name" : {
- *      "feature_type": 2
- *      "server": "JP",
- *      "language": "ja-jp",
- *      "direction": 1,
- *      "rgb_range": {
- *          "JP_ja-jp": {                       // server_language
- *              "position" : [[x1, y1], [x2, y2]],
- *              "range" : [[r1_min, r1_max, g1_min, g2_max, b1_min, b1_max], [r2_min, r2_max, g2_min, g2_max, b2_min, b2_max]]
- *          }
- *      }
- * }
- */
-
-using namespace std;
-using namespace nlohmann;
 
 BAAS_NAMESPACE_BEGIN
 
 const std::map<int, JudgePointRGBRangeFeature::Op> JudgePointRGBRangeFeature::op_map = {
-        {0, Op::ALL},
-        {1, Op::ANY},
-        {2, Op::ALL_NOT},
-        {3, Op::ANY_NOT}
+    {0, Op::ALL},
+    {1, Op::ANY},
+    {2, Op::ALL_NOT},
+    {3, Op::ANY_NOT}
 };
 
-bool JudgePointRGBRangeFeature::appear(
-        const BAAS* baas,
-        BAASConfig& output
-)
+JudgePointRGBRangeFeature::JudgePointRGBRangeFeature(std::unique_ptr<BAASConfig> feature_config)
+    : BaseFeature(std::move(feature_config))
 {
-    cv::Mat image = baas->latest_screenshot;
+    const nlohmann::json& j = config->get_config();
+    check_around = config->getBool("check_around", false);
+    around_range = config->getInt("around_range", 0);
+    if (!j.is_object() || !j.contains("rgb_range") || !j["rgb_range"].is_object()) {
+        throw JudgePointRGBRangeFeatureError("rgb_range Feature format error");
+    }
 
-    int dir = 1;
-    if (image.cols > image.rows) dir = 0;
-    if (dir != feature_direction) return false;
+    std::vector<RGBInfo> temp_rgb_info_vec;
+    for (const auto& item : j["rgb_range"].items()) {
+        _decode_single_rgb_info(item.value(), temp_rgb_info_vec);
+        rgb_info[item.key()] = temp_rgb_info_vec;
+    }
 
-    auto it = rgb_info.find(baas->rgb_feature_key);
-    if (it == rgb_info.end()) return false;
+    feature_direction = config->getInt("direction", 0);
+    const int t_op = config->getInt("op", 0);
+    auto it = op_map.find(t_op);
+    if (it == op_map.end()) {
+        throw JudgePointRGBRangeFeatureError(
+                "Invalid [ JudgePointRGBRangeFeature ] Op [ " + std::to_string(t_op) + " ]"
+        );
+    }
+    _op = it->second;
+}
+
+bool JudgePointRGBRangeFeature::appear(
+        const FeatureContext& context,
+        FeatureMatchResult& output
+) const
+{
+    output.clear();
+
+    const cv::Mat& image = context.screenshot;
+    if (image.empty()) {
+        return false;
+    }
+
+    const int dir = (image.cols > image.rows) ? 0 : 1;
+    if (dir != feature_direction) {
+        return false;
+    }
+
+    auto it = rgb_info.find(context.rgb_feature_key);
+    if (it == rgb_info.end()) {
+        return false;
+    }
 
     switch (_op) {
-        // all point rgb should match
-        case Op::ALL :{
-            for (int i = 0; i < it->second.size(); i++)
+        case Op::ALL: {
+            for (const auto& info : it->second) {
                 if (!BAASImageUtil::judge_rgb_range(
-                        image,
-                        it->second[i].p,
-                        it->second[i]._min,
-                        it->second[i]._max,
-                        baas->screen_ratio,
-                        check_around,
-                        around_range))
+                            image,
+                            info.p,
+                            info._min,
+                            info._max,
+                            context.screen_ratio,
+                            check_around,
+                            around_range
+                    )) {
                     return false;
+                }
+            }
+            output.matched = true;
             return true;
         }
-
-        // one match then true
-        case Op::ANY : {
-            for (int i = 0; i < it->second.size(); i++)
+        case Op::ANY: {
+            for (const auto& info : it->second) {
                 if (BAASImageUtil::judge_rgb_range(
-                        image,
-                        it->second[i].p,
-                        it->second[i]._min,
-                        it->second[i]._max,
-                        baas->screen_ratio,
-                        check_around,
-                        around_range)
-                        )
+                            image,
+                            info.p,
+                            info._min,
+                            info._max,
+                            context.screen_ratio,
+                            check_around,
+                            around_range
+                    )) {
+                    output.matched = true;
                     return true;
+                }
+            }
             return false;
         }
-        // all point rgb should not match
-        case Op::ALL_NOT : {
-            for (int i = 0; i < it->second.size(); i++)
+        case Op::ALL_NOT: {
+            for (const auto& info : it->second) {
                 if (BAASImageUtil::judge_rgb_range(
-                        image,
-                        it->second[i].p,
-                        it->second[i]._min,
-                        it->second[i]._max,
-                        baas->screen_ratio,
-                        check_around,
-                        around_range))
+                            image,
+                            info.p,
+                            info._min,
+                            info._max,
+                            context.screen_ratio,
+                            check_around,
+                            around_range
+                    )) {
                     return false;
+                }
+            }
+            output.matched = true;
             return true;
         }
-        // one not match then true
-        case Op::ANY_NOT : {
-            for (int i = 0; i < it->second.size(); i++)
+        case Op::ANY_NOT: {
+            for (const auto& info : it->second) {
                 if (!BAASImageUtil::judge_rgb_range(
-                        image,
-                        it->second[i].p,
-                        it->second[i]._min,
-                        it->second[i]._max,
-                        baas->screen_ratio,
-                        check_around,
-                        around_range))
+                            image,
+                            info.p,
+                            info._min,
+                            info._max,
+                            context.screen_ratio,
+                            check_around,
+                            around_range
+                    )) {
+                    output.matched = true;
                     return true;
-
+                }
+            }
             return false;
         }
     }
@@ -113,93 +137,73 @@ bool JudgePointRGBRangeFeature::appear(
     return false;
 }
 
-JudgePointRGBRangeFeature::JudgePointRGBRangeFeature(BAASConfig* config) : BaseFeature(config)
+double JudgePointRGBRangeFeature::self_average_cost(const FeatureContext& context) const
 {
-    json j = config->get_config();
-    check_around = config->getBool("check_around", false);
-    around_range = config->getInt("around_range", 0);
-    if (!j.is_object() || !j.contains("rgb_range") || !j["rgb_range"].is_object()) {
-        throw JudgePointRGBRangeFeatureError("rgb_range Feature format error");
-    }
-    vector<RGBInfo> temp_rgb_info_vec;
-    for (auto &i: j["rgb_range"].items()) {
-        _decode_single_rgb_info(i.value(), temp_rgb_info_vec);
-        rgb_info[i.key()] = temp_rgb_info_vec;
-    }
-
-    feature_direction = config->getInt("direction", 0);
-    int t_op = config->getInt("op", 0);
-    auto it = op_map.find(t_op);
-    if (it == op_map.end())
-        throw JudgePointRGBRangeFeatureError("Invalid [ JudgePointRGBRangeFeature ] Op [ " + to_string(t_op) + " ]");
-
-    _op = it->second;
-
+    auto it = rgb_info.find(context.rgb_feature_key);
+    return it == rgb_info.end() ? 0.0 : static_cast<double>(it->second.size() * 8);
 }
 
-double JudgePointRGBRangeFeature::self_average_cost(const BAAS* baas)
+void JudgePointRGBRangeFeature::show() const
 {
-    string server_language = baas->rgb_feature_key;
-    auto it = rgb_info.find(server_language);
-    return 1.0 * double(it->second.size() * 8);
-}
-
-void JudgePointRGBRangeFeature::show()
-{
+    if (BAASGlobalLogger == nullptr) {
+        return;
+    }
     BAASGlobalLogger->sub_title("JudgePointRGBRangeFeature");
     _display_basic_info();
-    BAASGlobalLogger->BAASInfo("Op : " + to_string(_op));
-    for (const auto &i: rgb_info) {
-        BAASGlobalLogger->BAASInfo("Server Language : " + i.first);
-        for (const auto &j: i.second) {
-            BAASGlobalLogger->BAASInfo("Position            : " + j.get_position());
-            BAASGlobalLogger->BAASInfo("RGB Range           : " + j.get_rgb_range());
+    BAASGlobalLogger->BAASInfo("Op : " + std::to_string(_op));
+    for (const auto& [key, vec] : rgb_info) {
+        BAASGlobalLogger->BAASInfo("Server Language : " + key);
+        for (const auto& info : vec) {
+            BAASGlobalLogger->BAASInfo("Position            : " + info.get_position());
+            BAASGlobalLogger->BAASInfo("RGB Range           : " + info.get_rgb_range());
         }
     }
 }
 
 void JudgePointRGBRangeFeature::_decode_single_rgb_info(
         const nlohmann::json& j,
-        std::vector<RGBInfo> &out
+        std::vector<RGBInfo>& out
 )
 {
     if (!j.is_object()) {
         throw JudgePointRGBRangeFeatureError("Single rgb_info should be object position type.");
     }
     if (!j.contains("positions") || !j.contains("range")) {
-        throw JudgePointRGBRangeFeatureError("'position' and 'range' should be in rgb_info");
+        throw JudgePointRGBRangeFeatureError("'positions' and 'range' should be in rgb_info");
     }
     if (!j["positions"].is_array() || !j["range"].is_array()) {
-        throw JudgePointRGBRangeFeatureError("'position' and 'range' should be array");
+        throw JudgePointRGBRangeFeatureError("'positions' and 'range' should be array");
     }
     if (j["positions"].size() != j["range"].size()) {
-        throw JudgePointRGBRangeFeatureError("'position' and 'range' length not match");
+        throw JudgePointRGBRangeFeatureError("'positions' and 'range' length not match");
     }
+
     out.clear();
-    unsigned int size = j["positions"].size();
+    const std::size_t size = j["positions"].size();
     out.resize(size);
-    int count = 0;
-    for (auto &_p: j["positions"]) {
-        if (!_p.is_array() || _p.size() != 2)
+    std::size_t count = 0;
+    for (const auto& pos : j["positions"]) {
+        if (!pos.is_array() || pos.size() != 2) {
             throw JudgePointRGBRangeFeatureError("single position length should be 2");
-        out[count].p.x = _p[0];
-        out[count].p.y = _p[1];
-        count++;
+        }
+        out[count].p.x = pos[0].get<int>();
+        out[count].p.y = pos[1].get<int>();
+        ++count;
     }
+
     count = 0;
-    for (auto &_r: j["range"]) {
-        if (!_r.is_array() || _r.size() != 6)
+    for (const auto& rng : j["range"]) {
+        if (!rng.is_array() || rng.size() != 6) {
             throw JudgePointRGBRangeFeatureError("single range length should be 6");
-        out[count]._min[0] = _r[0];
-        out[count]._max[0] = _r[1];
-        out[count]._min[1] = _r[2];
-        out[count]._max[1] = _r[3];
-        out[count]._min[2] = _r[4];
-        out[count]._max[2] = _r[5];
-        count++;
+        }
+        out[count]._min[0] = rng[0].get<std::uint8_t>();
+        out[count]._max[0] = rng[1].get<std::uint8_t>();
+        out[count]._min[1] = rng[2].get<std::uint8_t>();
+        out[count]._max[1] = rng[3].get<std::uint8_t>();
+        out[count]._min[2] = rng[4].get<std::uint8_t>();
+        out[count]._max[2] = rng[5].get<std::uint8_t>();
+        ++count;
     }
 }
 
 BAAS_NAMESPACE_END
-
-

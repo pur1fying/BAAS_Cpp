@@ -1,148 +1,223 @@
-//
-// Created by pc on 2024/4/12.
-//
 #include "BAASLogger.h"
 
-#include <fstream>
-#include <spdlog/async.h>
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 
-#include "BAASGlobals.h"
+#include <spdlog/sinks/null_sink.h>
+
 #include "BAASExceptions.h"
-
-using namespace std;
+#include "BAASGlobals.h"
 
 BAAS_NAMESPACE_BEGIN
 
-std::filesystem::path GlobalLogger::folder_path;
+std::mutex BAASLogger::logger_mutex;
+LoggerMode BAASLogger::global_mode = LoggerMode::CONSOLE_AND_FILE;
+std::filesystem::path BAASLogger::folder_path;
+std::unique_ptr<BAASLogger> BAASLogger::global_logger;
+std::map<std::string, std::unique_ptr<BAASLogger>> BAASLogger::instances;
 
-GlobalLogger* GlobalLogger::global_logger = nullptr;
+BAASLogger* BAASGlobalLogger = nullptr;
 
-const string BAAS_LOGGER_HR_LINE = std::string(80, '-');
+const std::string BAAS_LOGGER_HR_LINE = std::string(80, '-');
+const std::string BAAS_LOGGER_DIVIDER_LINE = std::string(80, '=');
 
-const string BAAS_LOGGER_DIVIDER_LINE = std::string(80, '=');
+namespace {
 
-std::string GlobalLogger::current_time_string()
+constexpr const char* kLogPattern = "[%Y-%m-%d %H:%M:%S.%e] [%l] %v";
+
+void configure_spdlog_instance(const std::shared_ptr<spdlog::logger>& logger_ptr)
+{
+    if (!logger_ptr) {
+        return;
+    }
+    logger_ptr->set_pattern(kLogPattern);
+    logger_ptr->set_level(spdlog::level::debug);
+}
+
+} // namespace
+
+std::string BAASLogger::current_time_string()
 {
     auto now = std::chrono::system_clock::now();
-    auto timeT = std::chrono::system_clock::to_time_t(now);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-    std::tm localTime = *std::localtime(&timeT);
+    std::time_t time_val = std::chrono::system_clock::to_time_t(now);
+    std::tm local_time{};
+#ifdef _WIN32
+    localtime_s(&local_time, &time_val);
+#else
+    localtime_r(&time_val, &local_time);
+#endif
     std::ostringstream oss;
-    oss << std::put_time(&localTime, "%Y-%m-%d_%H.%M.%S");
-    std::string formattedTime = oss.str();
-    CURRENT_TIME_STRING = oss.str();
-    return CURRENT_TIME_STRING;
+    oss << std::put_time(&local_time, "%Y-%m-%d_%H.%M.%S");
+    std::string formatted = oss.str();
+    CURRENT_TIME_STRING = formatted;
+    return formatted;
 }
 
 void gen_hr_msg(
-        const string& msg,
-        string& out
+        const std::string& msg,
+        std::string& out
 )
 {
-    int msg_len = int(msg.length());
-    int left_space_len = (80 - 2 - msg_len) / 2;    // space len / 2
-    int right_space_len = 80 - msg_len - left_space_len - 2;
-    out = "|" + std::string(left_space_len, ' ') + msg + std::string(right_space_len, ' ') + "|";
+    const int msg_len = static_cast<int>(msg.length());
+    const int left_space_len = std::max(0, (80 - 2 - msg_len) / 2);
+    const int right_space_len = std::max(0, 80 - msg_len - left_space_len - 2);
+    out = "|" + std::string(static_cast<std::size_t>(left_space_len), ' ') +
+          msg +
+          std::string(static_cast<std::size_t>(right_space_len), ' ') + "|";
 }
 
-
-GlobalLogger* GlobalLogger::getGlobalLogger()
+void BAASLogger::set_global_mode(LoggerMode mode)
 {
+    std::lock_guard<std::mutex> lock(logger_mutex);
+    if (global_mode == mode && global_logger != nullptr) {
+        return;
+    }
+    global_mode = mode;
+    instances.clear();
+    if (global_logger != nullptr) {
+        global_logger.reset(new BAASLogger("global", true, global_mode));
+        BAASGlobalLogger = global_logger.get();
+    }
+}
+
+LoggerMode BAASLogger::get_global_mode() noexcept
+{
+    std::lock_guard<std::mutex> lock(logger_mutex);
+    return global_mode;
+}
+
+std::filesystem::path BAASLogger::get_folder_path()
+{
+    std::lock_guard<std::mutex> lock(logger_mutex);
+    return folder_path;
+}
+
+void BAASLogger::ensure_log_folder_unlocked()
+{
+    if (!folder_path.empty() && std::filesystem::exists(folder_path)) {
+        return;
+    }
+    const std::filesystem::path output_root =
+            BAAS_OUTPUT_DIR.empty() ? std::filesystem::path("output") : BAAS_OUTPUT_DIR;
+    folder_path = output_root / current_time_string();
+    std::filesystem::create_directories(folder_path);
+}
+
+BAASLogger* BAASLogger::getGlobalLogger()
+{
+    std::lock_guard<std::mutex> lock(logger_mutex);
     if (global_logger == nullptr) {
-        mutex m;
-        m.lock();
-        if (global_logger == nullptr) {
-            global_logger = new GlobalLogger();
-        }
-        m.unlock();
+        global_logger.reset(new BAASLogger("global", true, global_mode));
+        BAASGlobalLogger = global_logger.get();
     }
-    return global_logger;
+    return global_logger.get();
 }
-
-GlobalLogger::GlobalLogger()
-{
-    try {
-        enable = 0b11;
-#ifndef __EMSCRIPTEN__
-        spdlog::init_thread_pool(8192, 1);
-#endif // __EMSCRIPTEN__
-        consoleLogger = spdlog::stdout_color_mt("console");
-        if (!filesystem::exists(BAAS_OUTPUT_DIR)) filesystem::create_directory(BAAS_OUTPUT_DIR);
-        string currTime = current_time_string();
-        folder_path = BAAS_OUTPUT_DIR / currTime;
-        filesystem::create_directory(folder_path);
-        fstream file(folder_path / "global_log.txt", ios::out);
-        // iterate current dir and print all file recursive
-        std::filesystem::path current_path = filesystem::current_path();
-        file.close();
-        fileLogger = spdlog::basic_logger_mt("file_logger", (folder_path / "global_log.txt").string());
-    }
-    catch (const spdlog::spdlog_ex& ex) {
-        std::string msg = "Logger Init Failed : " + std::string(ex.what());
-        throw RuntimeError(msg);
-    }
-    spdlog::set_default_logger(consoleLogger);
-    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
-    consoleLogger->set_level(spdlog::level::debug);
-    fileLogger->set_level(spdlog::level::debug);
-}
-
-
-void GlobalLogger::clearLogData()
-{
-    for (filesystem::directory_iterator itr(BAAS_OUTPUT_DIR); itr != filesystem::directory_iterator(); ++itr) {
-        if ((itr->path().string() != folder_path) && filesystem::is_directory(itr->path())) {
-            BAASGlobalLogger->BAASInfo("Remove folder : [ " + itr->path().string() + " ].");
-            filesystem::remove_all(itr->path());
-        }
-    }
-}
-
-GlobalLogger::GlobalLogger(const int)
-{
-
-}
-
-GlobalLogger::~GlobalLogger()
-{
-    flush();
-    fileLogger.reset();
-    consoleLogger.reset();
-    BAASGlobalLogger = nullptr;
-}
-
-GlobalLogger* BAASGlobalLogger = nullptr;
-
-map<string, BAASLogger*> BAASLogger::instances;
 
 BAASLogger* BAASLogger::get(const std::string& name)
 {
+    std::lock_guard<std::mutex> lock(logger_mutex);
     auto it = instances.find(name);
-    if (it != instances.end()) return it->second;
-
-    instances[name] = new BAASLogger(name);
-    return instances[name];
-}
-
-BAASLogger::BAASLogger(const string& name) : GlobalLogger(1)
-{
-    enable = 0b11;
-    consoleLogger = spdlog::stdout_color_mt(name + "_console");
-    if (!filesystem::exists("output")) {
-        filesystem::create_directory("output");
+    if (it != instances.end()) {
+        return it->second.get();
     }
-    string currTime = current_time_string();
-    filename = name + ".txt";
-    fstream file(GlobalLogger::folder_path / filename, ios::out);
-    file.close();
-    fileLogger = spdlog::basic_logger_mt<spdlog::async_factory>(
-                                                name + "_file_logger", 
-                                                (GlobalLogger::folder_path / filename).string(),
-                                                true
-                                            );
+    std::unique_ptr<BAASLogger> created(new BAASLogger(name, false, global_mode));
+    BAASLogger* raw_ptr = created.get();
+    instances.emplace(name, std::move(created));
+    return raw_ptr;
 }
 
+void BAASLogger::shutdown_all() noexcept
+{
+    std::lock_guard<std::mutex> lock(logger_mutex);
+    instances.clear();
+    global_logger.reset();
+    BAASGlobalLogger = nullptr;
+}
 
-BAASLogger::~BAASLogger() = default;
+void BAASLogger::clearLogData()
+{
+    if (BAAS_OUTPUT_DIR.empty() || !std::filesystem::exists(BAAS_OUTPUT_DIR)) {
+        return;
+    }
+    const std::filesystem::path active_folder = get_folder_path();
+    for (const auto& entry : std::filesystem::directory_iterator(BAAS_OUTPUT_DIR)) {
+        if (entry.is_directory() && entry.path() != active_folder) {
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->BAASInfo("Remove folder : [ " + entry.path().string() + " ].");
+            }
+            std::filesystem::remove_all(entry.path());
+        }
+    }
+}
+
+BAASLogger::BAASLogger(
+        LoggerMode mode,
+        const std::string& logger_name
+)
+    : BAASLogger(logger_name, false, mode)
+{
+}
+
+BAASLogger::BAASLogger(
+        const std::string& name,
+        bool is_global_instance,
+        LoggerMode mode
+)
+    : mode_(mode)
+{
+    try {
+        if (mode_ == LoggerMode::NULL_SINK) {
+            enable = 0b00;
+            return;
+        }
+
+        if (mode_ == LoggerMode::STDERR_ONLY) {
+            enable = 0b01;
+            auto stderr_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
+            consoleLogger = std::make_shared<spdlog::logger>(name + "_stderr", std::move(stderr_sink));
+            configure_spdlog_instance(consoleLogger);
+            return;
+        }
+
+        enable = 0b11;
+        ensure_log_folder_unlocked();
+
+        auto stdout_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+        const std::string console_name = is_global_instance ? "console" : (name + "_console");
+        consoleLogger = std::make_shared<spdlog::logger>(console_name, std::move(stdout_sink));
+        configure_spdlog_instance(consoleLogger);
+
+        filename = is_global_instance ? "global_log.txt" : (name + ".txt");
+        const std::filesystem::path log_file_path = folder_path / filename;
+        if (log_file_path.has_parent_path()) {
+            std::filesystem::create_directories(log_file_path.parent_path());
+        }
+        auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_file_path.string(), true);
+        const std::string file_logger_name = is_global_instance ? "file_logger" : (name + "_file_logger");
+        fileLogger = std::make_shared<spdlog::logger>(file_logger_name, std::move(file_sink));
+        configure_spdlog_instance(fileLogger);
+
+        spdlog::drop(file_logger_name);
+        spdlog::register_logger(fileLogger);
+    } catch (const spdlog::spdlog_ex& ex) {
+        throw RuntimeError("Logger Init Failed : " + std::string(ex.what()));
+    }
+}
+
+BAASLogger::~BAASLogger()
+{
+    flush();
+    if (fileLogger) {
+        spdlog::drop(fileLogger->name());
+        fileLogger.reset();
+    }
+    consoleLogger.reset();
+    if (BAASGlobalLogger == this) {
+        BAASGlobalLogger = nullptr;
+    }
+}
 
 BAAS_NAMESPACE_END

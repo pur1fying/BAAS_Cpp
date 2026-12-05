@@ -1,81 +1,103 @@
-//
-// Created by pc on 2024/8/7.
-//
-
-#include <stdexcept>
-
 #include "feature/BaseFeature.h"
-#include "feature/BAASFeature.h"
 
-using namespace std;
-using namespace nlohmann;
+#include <algorithm>
+#include <cstddef>
+
+#include "BAASExceptions.h"
+#include "BAASLogger.h"
+#include "feature/BAASFeature.h"
 
 BAAS_NAMESPACE_BEGIN
 
-BaseFeature::BaseFeature(BAASConfig* config)
+BaseFeature::BaseFeature(std::unique_ptr<BAASConfig> in_config)
+    : config(std::move(in_config))
 {
-    and_feature_ptr.clear();
-    or_feature_ptr.clear();
-    this->config = config;
-    this->feature_type = config->getInt("feature_type", -1);
+    feature_type = this->config->getInt("feature_type", -1);
+    and_features = this->config->get<std::vector<std::string>>("and_features", {});
+    or_features = this->config->get<std::vector<std::string>>("or_features", {});
 }
 
 bool BaseFeature::appear(
-        const BAAS* baas,
-        BAASConfig& output
-)
+        const FeatureContext& context,
+        FeatureMatchResult& output
+) const
 {
-    throw std::runtime_error("Base Feature class appear should not be called.");
+    (void)context;
+    (void)output;
+    throw RuntimeError("BaseFeature::appear should not be called directly.");
 }
 
-double BaseFeature::self_average_cost(const BAAS* baas)
+double BaseFeature::self_average_cost(const FeatureContext& context) const
 {
-    throw std::runtime_error("Base Feature class self_average_cost should not be called.");
+    (void)context;
+    throw RuntimeError("BaseFeature::self_average_cost should not be called directly.");
 }
 
-double BaseFeature::all_average_cost(const BAAS* baas)
+double BaseFeature::all_average_cost(const FeatureContext& context) const
 {
-    vector<double> all_costs;
-    // self cost
-    if (config->getInt("feature_type", -1) != -1) all_costs.push_back(self_average_cost(baas));
-
-    // and_feature and or_feature cost
-    for (const auto &i: and_feature_ptr)
-        all_costs.push_back(i->all_average_cost(baas));
-    for (const auto &i: or_feature_ptr)
-        all_costs.push_back(i->all_average_cost(baas));
-
-    double sum = 0;
-
-    sort(all_costs.begin(), all_costs.end());
-    int size = int(all_costs.size());
-    // assume every feature has same appear possibility, calculate average cost
-    for (int i = 0; i < all_costs.size(); i++) sum += all_costs[i] * (size--);
-    return sum / int(all_costs.size());
+    std::vector<double> all_costs;
+    if (feature_type != -1) {
+        all_costs.push_back(self_average_cost(context));
+    }
+    for (const auto& child_name : and_features) {
+        all_costs.push_back(BAASFeature::get_feature(child_name).all_average_cost(context));
+    }
+    for (const auto& child_name : or_features) {
+        all_costs.push_back(BAASFeature::get_feature(child_name).all_average_cost(context));
+    }
+    if (all_costs.empty()) {
+        return 0.0;
+    }
+    std::sort(all_costs.begin(), all_costs.end());
+    double sum = 0.0;
+    for (std::size_t i = 0; i < all_costs.size(); ++i) {
+        sum += all_costs[i] * static_cast<double>(all_costs.size() - i);
+    }
+    return sum / static_cast<double>(all_costs.size());
 }
 
-std::vector<BaseFeature*> BaseFeature::get_and_feature_ptr()
+const std::vector<std::string>& BaseFeature::get_and_features() const
 {
-    return and_feature_ptr;
+    return and_features;
 }
 
-std::vector<BaseFeature*> BaseFeature::get_or_feature_ptr()
+const std::vector<std::string>& BaseFeature::get_or_features() const
 {
-    return or_feature_ptr;
+    return or_features;
 }
 
-void BaseFeature::show()
+bool BaseFeature::is_primitive() const
 {
+    return and_features.empty() && or_features.empty();
+}
+
+bool BaseFeature::has_and_feature() const
+{
+    return !and_features.empty();
+}
+
+bool BaseFeature::has_or_feature() const
+{
+    return !or_features.empty();
+}
+
+void BaseFeature::_display_basic_info() const
+{
+    if (BAASGlobalLogger == nullptr) {
+        return;
+    }
+    BAASGlobalLogger->BAASInfo("is_primitive        : [ " + std::to_string(is_primitive()) + " ]");
+    BAASGlobalLogger->BAASInfo("and_feature_count   : [ " + std::to_string(and_features.size()) + " ]");
+    BAASGlobalLogger->BAASInfo("or_feature_count    : [ " + std::to_string(or_features.size()) + " ]");
+}
+
+void BaseFeature::show() const
+{
+    if (BAASGlobalLogger == nullptr) {
+        return;
+    }
     BAASGlobalLogger->sub_title("BaseFeature");
-    BAASGlobalLogger->BAASInfo("is_primitive        : [ " + std::to_string(_is_primitive) + " ]");
-    BAASGlobalLogger->BAASInfo("and_feature_count   : [ " + std::to_string(and_feature_ptr.size()) + " ]");
-    BAASGlobalLogger->BAASInfo("or_feature_count    : [ " + std::to_string(or_feature_ptr.size()) + " ]");
-}
-
-BaseFeature::~BaseFeature()
-{
-    delete config;
+    _display_basic_info();
 }
 
 BAAS_NAMESPACE_END
-

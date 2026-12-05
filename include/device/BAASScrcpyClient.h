@@ -1,9 +1,5 @@
-//
-// Created by pc on 2024/7/27.
-//
-
-#ifndef BAAS_DEVICE_BAASSCRCPYCLIENT_H_
-#define BAAS_DEVICE_BAASSCRCPYCLIENT_H_
+#ifndef BAAS_CPP_DEVICE_BAASSCRCPYCLIENT_H_
+#define BAAS_CPP_DEVICE_BAASSCRCPYCLIENT_H_
 
 extern "C" {
 #include "libavcodec/avcodec.h"
@@ -11,8 +7,22 @@ extern "C" {
 #include "libswscale/swscale.h"
 }
 
+#include <climits>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <opencv2/opencv.hpp>
+
+#include "BAASExceptions.h"
 #include "BAASSocket.h"
-#include "BAASConnection.h"
+#include "device/BAASAdbUtils.h"
+#include "device/BAASConnection.h"
 #include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -322,55 +332,46 @@ enum ScrcpyConst {
     TYPE_ROTATE_DEVICE = 11
 };
 
+class ScrcpyError : public BAASException {
+public:
+    ScrcpyError()
+        : BAASException("Scrcpy Error")
+    {
+    }
+
+    explicit ScrcpyError(const std::string& msg)
+        : BAASException(msg.empty() ? std::string("Scrcpy Error") : msg)
+    {
+    }
+};
 
 class BAASScrcpyClient {
-
 public:
-
     static std::shared_ptr<BAASScrcpyClient> get_client(BAASConnection* connection);
 
     static void try_release_client(std::shared_ptr<BAASScrcpyClient>& client);
 
-    // continuous start and stop seems to have memory leak problem, reason unknown
+    ~BAASScrcpyClient();
+
     bool start();
 
     bool stop();
 
     bool screenshot(cv::Mat& output);
 
-    inline long long get_last_frame_arrive_time()
-    {
-        std::lock_guard<std::mutex> lock(time_mutex);
-        return last_frame_arrive_time;
-    }
+    [[nodiscard]] long long get_last_frame_arrive_time();
 
-    inline void set_last_frame_arrive_time()
-    {
-        std::lock_guard<std::mutex> lock(time_mutex);
-        last_frame_arrive_time = BAASChronoUtil::getCurrentTimeMS();
-    }
+    void set_last_frame_arrive_time();
 
-    inline std::pair<uint16_t, uint16_t> get_resolution()
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        return resolution;
-    }
+    [[nodiscard]] std::pair<std::uint16_t, std::uint16_t> get_resolution();
 
-    inline uint16_t get_resolution_x()
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        return resolution.first;
-    }
+    [[nodiscard]] std::uint16_t get_resolution_x();
 
-    inline uint16_t get_resolution_y()
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        return resolution.second;
-    }
+    [[nodiscard]] std::uint16_t get_resolution_y();
 
     void keycode(
             int keycode,
-            uint8_t action = ScrcpyConst::ACTION_DOWN,
+            std::uint8_t action = ScrcpyConst::ACTION_DOWN,
             int repeat = 0
     );
 
@@ -379,8 +380,8 @@ public:
     void touch(
             int x,
             int y,
-            uint8_t action = ScrcpyConst::ACTION_DOWN,
-            unsigned long long touch_id = 0x1234567887654321
+            std::uint8_t action = ScrcpyConst::ACTION_DOWN,
+            unsigned long long touch_id = 0x1234567887654321ULL
     );
 
     void scroll(
@@ -390,7 +391,7 @@ public:
             int v
     );
 
-    void back_or_turn_screen_on(uint8_t action = ScrcpyConst::ACTION_DOWN);
+    void back_or_turn_screen_on(std::uint8_t action = ScrcpyConst::ACTION_DOWN);
 
     void expand_notification_panel();
 
@@ -405,7 +406,7 @@ public:
             bool paste = false
     );
 
-    void set_screen_power_mode(int8_t mode);
+    void set_screen_power_mode(std::int8_t mode);
 
     void rotate_device();
 
@@ -418,99 +419,21 @@ public:
             double step_delay = 0.005
     );
 
-    inline bool get_alive()
-    {
-        std::lock_guard<std::mutex> lock(alive_mutex);
-        return alive;
-    }
+    [[nodiscard]] bool get_alive();
+
 private:
-
-    inline bool ffmpeg_init()
-    {
-        codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-        parser = av_parser_init(codec->id);
-        codecContext = avcodec_alloc_context3(codec);
-        packet = av_packet_alloc();
-        frame = av_frame_alloc();
-        avcodec_open2(codecContext, codec, nullptr);
-        return true;
-    }
-
-    inline bool ffmpeg_release_resource()
-    {
-        av_parser_close(parser);
-        avcodec_free_context(&codecContext);
-        av_packet_free(&packet);
-        av_frame_free(&frame);
-        return true;
-    }
-
-    inline void set_alive(bool state)
-    {
-        std::lock_guard<std::mutex> lock(alive_mutex);
-        alive = state;
-    }
-
-    inline void set_resolution(
-            uint16_t width,
-            uint16_t height
-    )
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        resolution = std::make_pair(width, height);
-    }
-
-    inline void set_resolution_x(uint16_t width)
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        resolution.first = width;
-    }
-
-    inline void set_resolution_y(uint16_t height)
-    {
-        std::lock_guard<std::mutex> lock(resolution_mutex);
-        resolution.second = height;
-    }
-
     explicit BAASScrcpyClient(BAASConnection* connection);
 
-    static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;
+    bool ffmpeg_init();
 
-    BAASLogger* logger;
+    bool ffmpeg_release_resource() noexcept;
 
-    cv::Mat last_frame;
+    void set_alive(bool state);
 
-    std::mutex frame_mutex;
-
-    long long last_frame_arrive_time = LLONG_MIN;
-
-    std::mutex time_mutex;
-
-    bool alive = false;
-
-    std::mutex alive_mutex;
-
-    int maxWidth = 0;
-
-    int maxFPS = 0;
-
-    int bitrate = 8000000;
-
-    std::pair<uint16_t, uint16_t> resolution;
-
-    std::mutex resolution_mutex;
-
-    std::string encoderName;
-
-    BAASSocket_t videoSocket;
-
-    BAASSocket_t controlSocket;
-
-    std::mutex control_socket_mutex;
-
-    BAASConnection* connection;
-
-    BAASAdbConnection* serverStream;
+    void set_resolution(
+            std::uint16_t width,
+            std::uint16_t height
+    );
 
     bool deploy_server();
 
@@ -518,54 +441,45 @@ private:
 
     bool screenshot_loop();
 
-    char ret_buffer[1 << 16];
+    void control_socket_send(const std::string& msg);
 
-    BAASAdbDevice* device = nullptr;
+    static std::mutex clients_mutex;
+    static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;
 
-    char* rawH264;
+    BAASLogger* logger = nullptr;
+    cv::Mat last_frame;
+    std::mutex frame_mutex;
+    long long last_frame_arrive_time = LLONG_MIN;
+    std::mutex time_mutex;
+    bool alive = false;
+    std::mutex alive_mutex;
 
+    int maxWidth = 0;
+    int maxFPS = 0;
+    int bitrate = 8000000;
+
+    std::pair<std::uint16_t, std::uint16_t> resolution = {0, 0};
+    std::mutex resolution_mutex;
+    std::string encoderName;
+
+    BAASSocket_t videoSocket = INVALID_SOCKET;
+    BAASSocket_t controlSocket = INVALID_SOCKET;
+    std::mutex control_socket_mutex;
+
+    BAASConnection* connection = nullptr;
+    std::string client_serial_;
+    std::unique_ptr<BAASAdbConnection> serverStream;
+    std::unique_ptr<BAASAdbDevice> device;
+    std::vector<char> ret_buffer_ = std::vector<char>(1U << 16U, 0);
     std::thread screenshotThread;
 
-    const AVCodec* codec;
-
-    AVCodecParserContext* parser;
-
-    AVCodecContext* codecContext;
-
-    AVPacket* packet;
-
-    AVFrame* frame;
-
-    inline void control_socket_send(std::string& msg)
-    {
-        std::lock_guard<std::mutex> lock(control_socket_mutex);
-        send(controlSocket, msg.c_str(), int(msg.size()), 0);
-    }
-};
-
-
-class ScrcpyError : public std::exception {
-
-public:
-
-    ScrcpyError() = default;
-
-    explicit ScrcpyError(const char* msg)
-    {
-        message = msg;
-    }
-
-    [[nodiscard]] const char* what() const noexcept override
-    {
-        if (message.empty()) return "Scrcpy Error";
-        return message.c_str();
-    }
-
-private:
-
-    std::string message;
+    const AVCodec* codec = nullptr;
+    AVCodecParserContext* parser = nullptr;
+    AVCodecContext* codecContext = nullptr;
+    AVPacket* packet = nullptr;
+    AVFrame* frame = nullptr;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_BAASSCRCPYCLIENT_H_
+#endif // BAAS_CPP_DEVICE_BAASSCRCPYCLIENT_H_

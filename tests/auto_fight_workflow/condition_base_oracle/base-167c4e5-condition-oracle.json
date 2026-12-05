@@ -1,0 +1,1574 @@
+{
+  "axis_cases": [
+    {
+      "accepted": true,
+      "conditions": 37,
+      "named_order": [
+        "[10]",
+        "[12]",
+        "[13]",
+        "[5]",
+        "[7]",
+        "[8]",
+        "boss_health_below_1",
+        "boss_health_below_10_657_721",
+        "boss_health_below_2_500_000",
+        "boss_health_below_4_800_000",
+        "boss_health_below_8_600_000",
+        "cost_below_2",
+        "cost_decrease_5.5",
+        "cost_in_range_5_6",
+        "cost_over_2",
+        "cost_over_2.05",
+        "cost_over_3.05",
+        "cost_over_4",
+        "cost_over_4.6",
+        "cost_over_5.05",
+        "cost_over_6",
+        "cost_over_6.8",
+        "cost_over_7",
+        "cost_over_9",
+        "cost_over_9.05",
+        "cost_over_9.55",
+        "enter_fight_check",
+        "initial_skill [  Fuuka ] check",
+        "initial_skill [  Mika  ] check",
+        "initial_skill [ Kayoko ] check",
+        "skill [ Eimi ] appear",
+        "skill [ Fuuka ] appear",
+        "skill [ Himari ] appear",
+        "skill [ Kayoko ] appear",
+        "skill [ Koharu ] appear",
+        "skill [ Mika ] appear",
+        "skill_Himari_appear"
+      ],
+      "path": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+      "snapshots": [
+        {
+          "and_indices": [
+            16
+          ],
+          "desc": "",
+          "name": "Mika",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 3,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [
+            34
+          ],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 4.0
+        },
+        {
+          "and_indices": [
+            35
+          ],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 3.05
+        },
+        {
+          "and_indices": [
+            16
+          ],
+          "desc": "",
+          "name": "Mika",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 3,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [
+            22
+          ],
+          "desc": "",
+          "name": "Koharu",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 4,
+          "timeout": 5000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [
+            25,
+            32
+          ],
+          "desc": "",
+          "name": "Mika",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 3,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "C_below",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "boss_health",
+          "value": 1.0
+        },
+        {
+          "and_indices": [
+            34,
+            20
+          ],
+          "desc": "",
+          "op": "C_below",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "boss_health",
+          "value": 10657721.0
+        },
+        {
+          "and_indices": [
+            32,
+            21
+          ],
+          "desc": "",
+          "op": "C_below",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "boss_health",
+          "value": 2800000.0
+        },
+        {
+          "and_indices": [
+            34,
+            19
+          ],
+          "desc": "",
+          "op": "C_below",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "boss_health",
+          "value": 5000000.0
+        },
+        {
+          "and_indices": [
+            33,
+            20
+          ],
+          "desc": "",
+          "op": "C_below",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "boss_health",
+          "value": 8600000.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "below",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 2.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "decrease",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 5.5
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "in_range",
+          "or_indices": [],
+          "range": [
+            5.0,
+            6.0
+          ],
+          "timeout": 20000,
+          "type": "cost"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 2.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 2.05
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 3.05
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 4.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 4.6
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 10000,
+          "type": "cost",
+          "value": 5.05
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 6.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 6.8
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 7.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 9.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 9.05
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 20000,
+          "type": "cost",
+          "value": 9.55
+        },
+        {
+          "and_indices": [
+            29,
+            28,
+            27
+          ],
+          "desc": "",
+          "op": "M_equal",
+          "or_indices": [],
+          "timeout": 1000,
+          "type": "boss_health",
+          "value": 12500000.0
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Fuuka (New Year)",
+          "op": "at",
+          "or_indices": [],
+          "p": 2,
+          "skill_index": 2,
+          "timeout": 1000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Mika",
+          "op": "at",
+          "or_indices": [],
+          "p": 1,
+          "skill_index": 3,
+          "timeout": 1000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Kayoko",
+          "op": "at",
+          "or_indices": [],
+          "p": 0,
+          "skill_index": 1,
+          "timeout": 1000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Eimi",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 5,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Fuuka (New Year)",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 2,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Himari",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 0,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Kayoko",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 1,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Koharu",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 4,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Mika",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 3,
+          "timeout": 2000,
+          "type": "skill_name"
+        },
+        {
+          "and_indices": [],
+          "desc": "",
+          "name": "Himari",
+          "op": "appear",
+          "or_indices": [],
+          "skill_index": 0,
+          "timeout": 2000,
+          "type": "skill_name"
+        }
+      ]
+    },
+    {
+      "accepted": true,
+      "conditions": 7,
+      "named_order": [
+        "cost_below_10",
+        "cost_below_3",
+        "cost_decrease_2.5",
+        "cost_in_range_5.0_10.0",
+        "cost_in_range_5.0_10.0_2",
+        "cost_increase_6",
+        "cost_over_5"
+      ],
+      "path": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json",
+      "snapshots": [
+        {
+          "and_indices": [],
+          "desc": "trigger when cost below 10.0",
+          "op": "below",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 10.0
+        },
+        {
+          "and_indices": [],
+          "desc": "trigger when cost below 3.0",
+          "op": "below",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 3.0
+        },
+        {
+          "and_indices": [],
+          "desc": "trigger when cost decrease at least 2.5",
+          "op": "decrease",
+          "or_indices": [],
+          "timeout": 5000,
+          "type": "cost",
+          "value": 2.5
+        },
+        {
+          "and_indices": [],
+          "desc": "trigger when cost in range [5.0, 10.0]",
+          "op": "in_range",
+          "or_indices": [],
+          "range": [
+            5.0,
+            10.0
+          ],
+          "timeout": 3000,
+          "type": "cost"
+        },
+        {
+          "and_indices": [
+            6
+          ],
+          "desc": "This condition has same effect with cost_in_range_5.0_10.0",
+          "op": "below",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 10.0
+        },
+        {
+          "and_indices": [],
+          "desc": "trigger when cost increase at least 6.0",
+          "op": "increase",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 6.0
+        },
+        {
+          "and_indices": [],
+          "desc": "trigger when cost over 5.0",
+          "op": "over",
+          "or_indices": [],
+          "timeout": 3000,
+          "type": "cost",
+          "value": 5.0
+        }
+      ]
+    },
+    {
+      "accepted": true,
+      "conditions": 1,
+      "named_order": [
+        "battle_time_below_02:55.500"
+      ],
+      "path": "apps/BAAS/resource/auto_fight_workflow/test.json",
+      "snapshots": [
+        {
+          "and_indices": [],
+          "desc": "",
+          "op": "below",
+          "or_indices": [],
+          "timeout": 20000000,
+          "type": "battle_time",
+          "value": 175500
+        }
+      ]
+    }
+  ],
+  "base_commit": "167c4e59b21d65cd480fa205d4f9fd124ca8d36c",
+  "compiler": 194334810,
+  "nlohmann": {
+    "major": 3,
+    "minor": 11,
+    "patch": 3
+  },
+  "parse_cases": [
+    {
+      "accepted": true,
+      "id": "and_snapshot",
+      "input": {
+        "desc": "and",
+        "timeout": -9,
+        "type": "and_combined"
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "and",
+        "or_indices": [],
+        "timeout": -9,
+        "type": "and_combined"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "or_snapshot",
+      "input": {
+        "and": [
+          "dep",
+          "dep"
+        ],
+        "type": "or_combined"
+      },
+      "siblings": {
+        "dep": {
+          "type": "and_combined"
+        }
+      },
+      "snapshot": {
+        "and_indices": [
+          1,
+          1
+        ],
+        "desc": "",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "or_combined"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "cost_over",
+      "input": {
+        "op": "over",
+        "type": "cost",
+        "value": 5.5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "cost",
+        "value": 5.5
+      }
+    },
+    {
+      "accepted": true,
+      "id": "cost_below",
+      "input": {
+        "op": "below",
+        "type": "cost",
+        "value": 4.5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "cost",
+        "value": 4.5
+      }
+    },
+    {
+      "accepted": true,
+      "id": "cost_in_range",
+      "input": {
+        "op": "in_range",
+        "range": [
+          1.25,
+          2.5
+        ],
+        "type": "cost"
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "in_range",
+        "or_indices": [],
+        "range": [
+          1.25,
+          2.5
+        ],
+        "timeout": 5000,
+        "type": "cost"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "cost_increase",
+      "input": {
+        "op": "increase",
+        "type": "cost",
+        "value": 2.25
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "increase",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "cost",
+        "value": 2.25
+      }
+    },
+    {
+      "accepted": true,
+      "id": "cost_decrease",
+      "input": {
+        "op": "decrease",
+        "type": "cost",
+        "value": 1.75
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "decrease",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "cost",
+        "value": 1.75
+      }
+    },
+    {
+      "accepted": true,
+      "id": "skill_appear",
+      "input": {
+        "name": "Mika",
+        "op": "appear",
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "name": "Mika",
+        "op": "appear",
+        "or_indices": [],
+        "skill_index": 0,
+        "timeout": 5000,
+        "type": "skill_name"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "skill_at",
+      "input": {
+        "name": "Mika",
+        "op": "at",
+        "p": 1,
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "name": "Mika",
+        "op": "at",
+        "or_indices": [],
+        "p": 1,
+        "skill_index": 0,
+        "timeout": 5000,
+        "type": "skill_name"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "skill_appear_ready",
+      "input": {
+        "name": "Mika",
+        "op": "appear_ready",
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "name": "Mika",
+        "op": "appear_ready",
+        "or_indices": [],
+        "skill_index": 0,
+        "timeout": 5000,
+        "type": "skill_name"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "skill_at_ready",
+      "input": {
+        "name": "Mika",
+        "op": "at_ready",
+        "p": 2,
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "name": "Mika",
+        "op": "at_ready",
+        "or_indices": [],
+        "p": 2,
+        "skill_index": 0,
+        "timeout": 5000,
+        "type": "skill_name"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_C_over",
+      "input": {
+        "op": "C_over",
+        "type": "boss_health",
+        "value": 90.5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "C_over",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "boss_health",
+        "value": 90.5
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_C_below",
+      "input": {
+        "op": "C_below",
+        "type": "boss_health",
+        "value": 80.5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "C_below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "boss_health",
+        "value": 80.5
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_C_in_range",
+      "input": {
+        "op": "C_in_range",
+        "range": [
+          25.0,
+          75.0
+        ],
+        "type": "boss_health"
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "C_in_range",
+        "or_indices": [],
+        "range": [
+          25.0,
+          75.0
+        ],
+        "timeout": 5000,
+        "type": "boss_health"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_C_increase",
+      "input": {
+        "op": "C_increase",
+        "type": "boss_health",
+        "value": 10.25
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "C_increase",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "boss_health",
+        "value": 10.25
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_C_decrease",
+      "input": {
+        "op": "C_decrease",
+        "type": "boss_health",
+        "value": 12.5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "C_decrease",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "boss_health",
+        "value": 12.5
+      }
+    },
+    {
+      "accepted": true,
+      "id": "boss_M_equal",
+      "input": {
+        "op": "M_equal",
+        "type": "boss_health",
+        "value": 12500000.0
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "M_equal",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "boss_health",
+        "value": 12500000.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_over",
+      "input": {
+        "op": "over",
+        "type": "battle_time",
+        "value": 175500
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 175500
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_below",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": 175500
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 175500
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_in_range",
+      "input": {
+        "op": "in_range",
+        "range": [
+          1000,
+          2000
+        ],
+        "type": "battle_time"
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "in_range",
+        "or_indices": [],
+        "range": [
+          1000,
+          2000
+        ],
+        "timeout": 5000,
+        "type": "battle_time"
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_increase",
+      "input": {
+        "op": "increase",
+        "type": "battle_time",
+        "value": 500
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "increase",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 500
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_decrease",
+      "input": {
+        "op": "decrease",
+        "type": "battle_time",
+        "value": 250
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "decrease",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 250
+      }
+    },
+    {
+      "accepted": true,
+      "id": "common_wrong_kind_fallback",
+      "input": {
+        "and": 7,
+        "desc": 9,
+        "op": "over",
+        "or": [
+          "x",
+          9
+        ],
+        "timeout": "later",
+        "type": "cost",
+        "value": 5
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "cost",
+        "value": 5.0
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_REQUIRED",
+        "field": "op",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ CostCondition ] config must contain [ op ].",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "missing_op",
+      "input": {
+        "type": "cost",
+        "value": 1
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "op",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "[ CostCondition ] [ op ] must be a string.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "wrong_op_kind",
+      "input": {
+        "op": 9,
+        "type": "cost",
+        "value": 1
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_VALUE",
+        "field": "op",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Invalid [ CostCondition ] [ op ] : unknown",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "unknown_op",
+      "input": {
+        "op": "unknown",
+        "type": "cost",
+        "value": 1
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_REQUIRED",
+        "field": "value",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ CostCondition ] [ op ] : \"over\" requires [ value ].",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "missing_value",
+      "input": {
+        "op": "over",
+        "type": "cost"
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "value",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "[ CostCondition ] [ value ] must be a number.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "wrong_value_kind",
+      "input": {
+        "op": "over",
+        "type": "cost",
+        "value": "5"
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_VALUE",
+        "field": "range",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ CostCondition ] [ range ] array size must be 2.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "bad_range_size",
+      "input": {
+        "op": "in_range",
+        "range": [
+          1
+        ],
+        "type": "cost"
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "range",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "[ BattleTimeCondition ] [ range ] element must be number.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "bad_range_element",
+      "input": {
+        "op": "in_range",
+        "range": [
+          1,
+          "2"
+        ],
+        "type": "battle_time"
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "p",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "[ SkillNameCondition ] [ p ] must be an unsigned integer.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "skill_p_first_failure",
+      "input": {
+        "name": 9,
+        "op": "at",
+        "p": "bad",
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ]
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_VALUE",
+        "field": "p",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ SkillNameCondition ] [ p ] : 3 out of range  [0, 2]",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "skill_p_range",
+      "input": {
+        "name": "Mika",
+        "op": "at",
+        "p": 3,
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ]
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "RESOURCE_NOT_FOUND",
+        "field": "name",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ SkillNameCondition ] [ name ] : \"Unknown\" not found in all possible skills.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "skill_missing_resource",
+      "input": {
+        "name": "Unknown",
+        "op": "appear",
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ]
+    },
+    {
+      "accepted": true,
+      "id": "skill_zero_slots_unsigned_underflow",
+      "input": {
+        "name": "Mika",
+        "op": "at",
+        "p": 18446744073709551615,
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "slot_count": 0,
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "name": "Mika",
+        "op": "at",
+        "or_indices": [],
+        "p": 18446744073709551615,
+        "skill_index": 0,
+        "timeout": 5000,
+        "type": "skill_name"
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "RESOURCE_NOT_FOUND",
+        "field": "name",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ SkillNameCondition ] [ name ] : \"Unknown\" not found in all possible skills.",
+          "Error condition name : [ case ]"
+        ]
+      },
+      "id": "skill_zero_slots_resource_first_failure",
+      "input": {
+        "name": "Unknown",
+        "op": "at_ready",
+        "p": 18446744073709551615,
+        "type": "skill_name"
+      },
+      "skills": [
+        "Mika"
+      ],
+      "slot_count": 0
+    },
+    {
+      "accepted": true,
+      "id": "battle_uint64_narrow",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": 4294967297
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 1
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_uint64_narrow",
+      "input": {
+        "op": "over",
+        "timeout": 9223372036854775808,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": -9223372036854775808,
+        "type": "cost",
+        "value": 1.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_float_int32_max",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": 2147483647.0
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": 2147483647
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_float_int32_min",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": -2147483648.0
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": -2147483648
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_float_int32_positive_oob",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": 2147483648.0
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": -2147483648
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_float_int32_negative_oob",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": -2147483649.0
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": -2147483648
+      }
+    },
+    {
+      "accepted": true,
+      "id": "battle_float_int32_large_oob",
+      "input": {
+        "op": "below",
+        "type": "battle_time",
+        "value": 1e+100
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "below",
+        "or_indices": [],
+        "timeout": 5000,
+        "type": "battle_time",
+        "value": -2147483648
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_float_int64_inside",
+      "input": {
+        "op": "over",
+        "timeout": 9.223372036854775e+18,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": 9223372036854774784,
+        "type": "cost",
+        "value": 1.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_float_int64_min",
+      "input": {
+        "op": "over",
+        "timeout": -9.223372036854776e+18,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": -9223372036854775808,
+        "type": "cost",
+        "value": 1.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_float_int64_positive_oob",
+      "input": {
+        "op": "over",
+        "timeout": 9.223372036854776e+18,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": -9223372036854775808,
+        "type": "cost",
+        "value": 1.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_float_int64_negative_oob",
+      "input": {
+        "op": "over",
+        "timeout": -9.223372036854778e+18,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": -9223372036854775808,
+        "type": "cost",
+        "value": 1.0
+      }
+    },
+    {
+      "accepted": true,
+      "id": "timeout_float_int64_large_oob",
+      "input": {
+        "op": "over",
+        "timeout": 1e+100,
+        "type": "cost",
+        "value": 1
+      },
+      "snapshot": {
+        "and_indices": [],
+        "desc": "",
+        "op": "over",
+        "or_indices": [],
+        "timeout": -9223372036854775808,
+        "type": "cost",
+        "value": 1.0
+      }
+    }
+  ],
+  "platform": "windows-msvc-x64",
+  "precheck_cases": [
+    {
+      "accepted": false,
+      "first_failure": {
+        "code": "FIELD_KIND",
+        "field": "condition",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "Workflow [ single condition ] config must be an object.",
+          "Error condition key : [ later_bad_shape ]"
+        ]
+      },
+      "id": "all_object_shape_before_definition",
+      "input": {
+        "earlier_bad_definition": {
+          "op": "unknown",
+          "type": "cost"
+        },
+        "later_bad_shape": []
+      }
+    },
+    {
+      "accepted": true,
+      "id": "named_order",
+      "input": {
+        "a": {
+          "type": "or_combined"
+        },
+        "z": {
+          "type": "and_combined"
+        }
+      },
+      "members": [
+        {
+          "name": "z",
+          "value": {
+            "type": "and_combined"
+          }
+        },
+        {
+          "name": "a",
+          "value": {
+            "type": "or_combined"
+          }
+        }
+      ],
+      "named_order": [
+        [
+          "a",
+          0
+        ],
+        [
+          "z",
+          1
+        ]
+      ]
+    }
+  ],
+  "runtime_cases": [
+    {
+      "checked": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        false
+      ],
+      "first": false,
+      "id": "recursive_and_short_circuit",
+      "second": false
+    },
+    {
+      "active": true,
+      "id": "skill_try_match_and_update",
+      "inactive": null,
+      "mask": 4,
+      "stop": true,
+      "templates": [
+        0
+      ]
+    },
+    {
+      "health_flag": 1,
+      "id": "boss_try_match_reset_update",
+      "mask": 6,
+      "match": true
+    },
+    {
+      "first": null,
+      "id": "battle_time_first_frame_and_update",
+      "mask": 134,
+      "second": true
+    }
+  ],
+  "unsupported_registry_names": [
+    "skill_cost",
+    "acc_phase",
+    "auto_state"
+  ]
+}

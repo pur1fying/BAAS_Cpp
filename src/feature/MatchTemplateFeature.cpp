@@ -1,179 +1,174 @@
-//
-// Created by pc on 2024/8/6.
-//
-
-
 #include "feature/MatchTemplateFeature.h"
 
+#include <algorithm>
+#include <cassert>
+
+#include "BAASLogger.h"
 #include "utils/BAASImageUtil.h"
-
-using namespace std;
-using namespace cv;
-using namespace nlohmann;
-
-/* example parameter
- * "server" and "language" should be insert dynamically according to the connection
- * "main_page_draw_card_checked_appear":{
- *      "feature_type": 0,
- *
- *      "server": "JP",
- *      "language": "ja-jp",
- *      "group": "main_page",
- *      "name": "draw-card-checked",
- *
- *      "check_mean_rgb": true,
- *      "mean_rgb_diff": [10, 10, 10],
- *      "threshold": 0.8
- * }
- */
 
 BAAS_NAMESPACE_BEGIN
 
-MatchTemplateFeature::MatchTemplateFeature(BAASConfig *config) : BaseFeature(config)
+MatchTemplateFeature::MatchTemplateFeature(std::unique_ptr<BAASConfig> feature_config)
+    : BaseFeature(std::move(feature_config))
 {
     template_group = config->getString("group");
     assert(!template_group.empty());
     template_name = config->getString("name");
     assert(!template_name.empty());
     check_mean_rgb = config->getBool("check_mean_rgb", true);
-    if(config->contains("mean_rgb_diff")) {
-        if(config->value_type("mean_rgb_diff") != json::value_t::array) {
-            throw MatchTemplateError("parma mean_rgb_diff should be array");
+
+    if (config->contains("mean_rgb_diff")) {
+        if (config->value_type("mean_rgb_diff") != nlohmann::json::value_t::array) {
+            throw MatchTemplateError("param mean_rgb_diff should be array");
         }
-        unsigned char size = config->get_array_size("mean_rgb_diff");
+        unsigned int size = config->get_array_size("mean_rgb_diff");
         if (size != 3) {
-            throw MatchTemplateError("length of mean_rgb_diff should be 3 , get " + to_string(size));
+            throw MatchTemplateError("length of mean_rgb_diff should be 3 , get " + std::to_string(size));
         }
-        for (int i = 0; i < 3; i++) {
-            if(config->value_type("/mean_rgb_diff/" + to_string(i)) != json::value_t::number_unsigned) {
+        for (int i = 0; i < 3; ++i) {
+            if (config->value_type("/mean_rgb_diff/" + std::to_string(i)) !=
+                nlohmann::json::value_t::number_unsigned) {
                 throw MatchTemplateError("mean_rgb_diff value should be unsigned int");
             }
-            mean_rgb_diff[i] = config->getUInt8("/mean_rgb_diff/" + to_string(i));
+            mean_rgb_diff[i] = config->getUInt8("/mean_rgb_diff/" + std::to_string(i));
         }
+    } else {
+        mean_rgb_diff = {10, 10, 10};
     }
-    else {
-        mean_rgb_diff[0] = 10;
-        mean_rgb_diff[1] = 10;
-        mean_rgb_diff[2] = 10;
-    }
-    if(config->contains("threshold")) {
-        if(config->value_type("threshold") != json::value_t::number_float) {
-            throw MatchTemplateError("parma threshold should be float");
+
+    if (config->contains("threshold")) {
+        if (config->value_type("threshold") != nlohmann::json::value_t::number_float) {
+            throw MatchTemplateError("param threshold should be float");
         }
         threshold = config->getDouble("threshold");
-    }
-    else {
+    } else {
         threshold = 0.8;
     }
     group_name = template_group + "." + template_name;
-
 }
 
 bool MatchTemplateFeature::appear(
-        const BAAS *baas,
-        BAASConfig &output
-)
+        const FeatureContext& context,
+        FeatureMatchResult& output
+) const
 {
-    vector<string> log;
+    output.clear();
+
     BAASImage template_image;
-
-    get_template_image(baas, template_image);
+    get_template_image(context, template_image);
     if (template_image.image.empty()) {
-        log.emplace_back("Template Image is empty, Quit.");
-        output.insert("log", log);
+        if (context.show_log) {
+            output.log.emplace_back("Template Image is empty, Quit.");
+        }
         return false;
     }
 
-    cv::Mat image = baas->latest_screenshot;
+    const cv::Mat& image = context.screenshot;
+    if (image.empty()) {
+        if (context.show_log) {
+            output.log.emplace_back("Screenshot is empty, Quit.");
+        }
+        return false;
+    }
 
-    int dir = 1;
-    if (image.cols > image.rows) dir = 0;
-
+    const int dir = (image.cols > image.rows) ? 0 : 1;
     if (template_image.direction != dir) {
-        log.emplace_back("Template image and screenshot direction not match, Quit.");
-        output.insert("log", log);
+        if (context.show_log) {
+            output.log.emplace_back("Template image and screenshot direction not match, Quit.");
+        }
         return false;
     }
 
-    Mat temp = image;
-
-    int longer_edge = max(template_image.image.cols, template_image.image.rows);
+    cv::Mat temp = image;
+    const int longer_edge = std::max(image.cols, image.rows);
     if (longer_edge != 1280) {
         temp = image.clone();
-        if (dir == 0) BAASImageUtil::resize(temp, temp, 1280, 720);
-        else BAASImageUtil::resize(temp, temp, 720, 1280);
+        if (dir == 0) {
+            BAASImageUtil::resize(temp, temp, 1280, 720);
+        } else {
+            BAASImageUtil::resize(temp, temp, 720, 1280);
+        }
     }
 
     if (check_mean_rgb) {
-        Vec3b cropped_diff = BAASImageUtil::get_region_mean_rgb(temp, template_image.region);
-        log.push_back(
-                "Screenshot Mean RGB  : [\t" + to_string(cropped_diff[0]) + " ,\t" + to_string(cropped_diff[1]) +
-                " ,\t" + to_string(cropped_diff[2]) + " ]"
-        );
-        log.push_back(
-                "Template   Mean RGB  : [\t" + to_string(template_image.mean_rgb[0]) + ""
-                                      " ,\t" + to_string(template_image.mean_rgb[1]) +
-                                      " ,\t" + to_string(template_image.mean_rgb[2]) + " ]"
-        );
-        Vec3b diff = BAASImageUtil::calc_abs_diff(cropped_diff, template_image.mean_rgb);
+        const cv::Vec3b cropped_diff = BAASImageUtil::get_region_mean_rgb(temp, template_image.region);
+        if (context.show_log) {
+            output.log.push_back(
+                    "Screenshot Mean RGB  : [\t" + std::to_string(cropped_diff[0]) + " ,\t" +
+                    std::to_string(cropped_diff[1]) + " ,\t" + std::to_string(cropped_diff[2]) + " ]"
+            );
+            output.log.push_back(
+                    "Template   Mean RGB  : [\t" + std::to_string(template_image.mean_rgb[0]) + " ,\t" +
+                    std::to_string(template_image.mean_rgb[1]) + " ,\t" +
+                    std::to_string(template_image.mean_rgb[2]) + " ]"
+            );
+        }
+        const cv::Vec3b diff = BAASImageUtil::calc_abs_diff(cropped_diff, template_image.mean_rgb);
         if (diff[0] > mean_rgb_diff[0] || diff[1] > mean_rgb_diff[1] || diff[2] > mean_rgb_diff[2]) {
-            log.emplace_back("RGB diff too large, Quit.");
-            output.insert("log", log);
+            if (context.show_log) {
+                output.log.emplace_back("RGB diff too large, Quit.");
+            }
             return false;
         }
     }
 
-    Mat cropped = BAASImageUtil::crop(temp, template_image.region);
-    Mat result;
+    cv::Mat cropped = BAASImageUtil::crop(temp, template_image.region);
+    cv::Mat result;
+    cv::matchTemplate(cropped, template_image.image, result, cv::TM_CCOEFF_NORMED);
 
-    matchTemplate(cropped, template_image.image, result, TM_CCOEFF_NORMED);
+    double min_val = 0.0;
+    double max_val = 0.0;
+    cv::Point min_loc;
+    cv::Point max_loc;
+    cv::minMaxLoc(result, &min_val, &max_val, &min_loc, &max_loc);
 
-    double minVal, maxVal;
-    Point minLoc, maxLoc;
-    minMaxLoc(result, &minVal, &maxVal, &minLoc, &maxLoc);
+    if (context.show_log) {
+        output.log.emplace_back("Match Template Result : ");
+        output.log.push_back("Max Similarity : " + std::to_string(max_val));
+    }
 
-    log.emplace_back("Match Template Result : ");
-    log.push_back("Max Similarity : " + to_string(maxVal));
-
-
-    if (maxVal < threshold) {
-        log.emplace_back("maxVal < threshold " + to_string(threshold) + " , Quit.");
-        output.insert("log", log);
+    if (max_val < threshold) {
+        if (context.show_log) {
+            output.log.emplace_back("maxVal < threshold " + std::to_string(threshold) + " , Quit.");
+        }
         return false;
     }
 
-    json j = json::array();
-    output.insert("log", log);
-    output.insert("max_similarity", maxVal);
-    j.push_back(template_image.region.ul.x + cropped.cols / 2);
-    j.push_back(template_image.region.ul.y + cropped.rows / 2);
-    output.insert("center", j);
+    output.matched = true;
+    output.max_similarity = max_val;
+    output.center = BAASPoint{
+        template_image.region.ul.x + cropped.cols / 2,
+        template_image.region.ul.y + cropped.rows / 2
+    };
     return true;
 }
 
-
-double MatchTemplateFeature::self_average_cost(const BAAS *baas)
+double MatchTemplateFeature::self_average_cost(const FeatureContext& context) const
 {
-    string image_key = baas->get_image_resource_prefix() + group_name;
-    if(!resource->is_loaded(image_key)) return 0;
+    const std::string image_key = context.image_resource_prefix + group_name;
+    if (resource == nullptr || !resource->is_loaded(image_key)) {
+        return 0.0;
+    }
 
     BAASImage template_image;
     resource->get(image_key, template_image);
-    double average_cost = 1.0 * template_image.image.rows * template_image.image.cols;
-    return average_cost;
+    return static_cast<double>(template_image.image.rows) * static_cast<double>(template_image.image.cols);
 }
 
-void MatchTemplateFeature::show()
+void MatchTemplateFeature::show() const
 {
+    if (BAASGlobalLogger == nullptr) {
+        return;
+    }
     BAASGlobalLogger->sub_title("MatchTemplateFeature");
     _display_basic_info();
     BAASGlobalLogger->BAASInfo("Group_name          : [ " + group_name + " ]");
-    BAASGlobalLogger->BAASInfo("Check mean_rgb      : [ " + to_string(check_mean_rgb) + " ]");
-    BAASGlobalLogger->BAASInfo("RGB_diff            : [ " + to_string(mean_rgb_diff[0]) + " , " +
-                               to_string(mean_rgb_diff[1]) + " , " + to_string(mean_rgb_diff[2]) + " ]");
-    BAASGlobalLogger->BAASInfo("Threshold           : [ " + to_string(threshold) + " ]");
+    BAASGlobalLogger->BAASInfo("Check mean_rgb      : [ " + std::to_string(check_mean_rgb) + " ]");
+    BAASGlobalLogger->BAASInfo(
+            "RGB_diff            : [ " + std::to_string(mean_rgb_diff[0]) + " , " +
+            std::to_string(mean_rgb_diff[1]) + " , " + std::to_string(mean_rgb_diff[2]) + " ]"
+    );
+    BAASGlobalLogger->BAASInfo("Threshold           : [ " + std::to_string(threshold) + " ]");
 }
 
-
 BAAS_NAMESPACE_END
-

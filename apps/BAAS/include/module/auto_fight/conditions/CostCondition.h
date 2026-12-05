@@ -1,73 +1,45 @@
-//
-// Created by Administrator on 2025/5/6.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_COSTCONDITION_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_COSTCONDITION_H_
 
-#include "BaseCondition.h"
+#include <optional>
+
+#include "module/auto_fight/conditions/BaseCondition.h"
+#include "module/auto_fight/workflow/ConditionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class CostCondition : public BaseCondition {
 public:
-    enum Op {
-        OVER,
-        BELOW,
-        IN_RANGE,
-        INCREASE,
-        DECREASE
-    };
+    using Op = NumericConditionOp;
+    static constexpr auto OVER = Op::OVER;
+    static constexpr auto BELOW = Op::BELOW;
+    static constexpr auto IN_RANGE = Op::IN_RANGE;
+    static constexpr auto INCREASE = Op::INCREASE;
+    static constexpr auto DECREASE = Op::DECREASE;
 
     CostCondition(
-            BAAS* baas,
-            auto_fight_d* data,
-            const BAASConfig& config
+            const ConditionConfig& config,
+            const ConditionIndex& indices = {}
     );
-
-    CostCondition(
-            BAAS* baas,
-            auto_fight_d* data,
-            Op op,
-            double value,
-            uint64_t timeout = BAAS_AUTO_FIGHT_CONDITION_DEFAULT_TIMEOUT
-    );
-
-
 
     void reset_state() override;
 
-    void display() const noexcept override;
+    void display(const ConditionLogCallback& log) const noexcept override;
 
-    void set_d_update_flag() override;
+    void set_d_update_flag(UpdaterScheduleFlags& flags) const override;
 
-    const static std::map<std::string, Op> op_map;
-
-    const static std::vector<std::string> op_st_list;
-
-    std::optional<bool> try_match() override;
+    std::optional<bool> try_match(const BattleSnapshot& snapshot) override;
 
 private:
-
-    void _parse_config_value();
-
-    void _parse_config_range();
-
-    void _parse_op();
-
     Op _op;
-
-    bool _reset_cost;
-
-    double _value, _range_min, _range_max;
-
+    double _value = 0.0;
+    double _range_min = 0.0;
+    double _range_max = 0.0;
     std::optional<double> _last_recorded_cost;
-
-    double _cost_increment;
-
-    bool is_first_frame;
+    double _cost_increment = 0.0;
+    bool is_first_frame = true;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_COSTCONDITION_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_CONDITIONS_COSTCONDITION_H_

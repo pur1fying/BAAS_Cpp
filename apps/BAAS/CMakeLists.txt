@@ -18,6 +18,7 @@ if (MSVC)
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/MP>")
+    add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/MP>")
     add_compile_options(/W0)
 endif()
 
@@ -43,33 +44,114 @@ baas_copy_local_runtime_resources(
 option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
 message(STATUS "BAAS_APP Use CUDA : ${BAAS_APP_USE_CUDA}")
 
-file(
-        GLOB_RECURSE
-        BAAS_MODULE_RESOURCE
-        ${CMAKE_CURRENT_LIST_DIR}/src/*.cpp
+set(
+        BAAS_APP_MODULE_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/auto_fight.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/ActionFactory.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/acc_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/auto_fight_act.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/auto_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/base_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/restart_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/skill_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/skip_ani_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/AndCombinedCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/BaseCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/BattleTimeCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/BossHealthCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/ConditionFactory.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/CostCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/OrCombinedCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/SkillNameCondition.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/conditions/condition_runtime_evaluator.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/AccelerationPhaseUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/AutoStateUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/BaseDataUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/BattleTimeUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/BossHealthUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/CostUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/ObjectPositionUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/SkillCostUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/SkillNameUpdater.cpp"
 )
 
-add_executable(
-        BAAS_APP
-        main.cpp
-        ${BAAS_CORE_SOURCES}
-        ${BAAS_MODULE_RESOURCE}
-)
+if(BUILD_BAAS_DEV_TOOLS)
+    list(APPEND BAAS_APP_MODULE_SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/BAASDevelopUtils.cpp")
+endif()
 
+add_library(
+        BAAS_auto_fight_runtime
+        STATIC
+        ${BAAS_APP_MODULE_SOURCES}
+)
 
 target_include_directories(
-        BAAS_APP
-        PRIVATE
+        BAAS_auto_fight_runtime
+        PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}/include
         ${BAAS_PROJECT_PATH}/include
         ${CMAKE_BINARY_DIR}
 )
 
-target_compile_definitions(
+target_link_libraries(
+        BAAS_auto_fight_runtime
+        PUBLIC
+        BAAS::Runtime
+        BAAS::YoloEngine
+        BAAS::AutoFightWorkflowNative
+)
+
+if(BUILD_BAAS_DEV_TOOLS)
+    target_compile_definitions(
+            BAAS_auto_fight_runtime
+            PUBLIC
+            BAAS_ENABLE_DEV_TOOLS
+    )
+endif()
+
+add_executable(
+        BAAS_APP
+        main.cpp
+)
+
+target_link_libraries(
         BAAS_APP
         PRIVATE
-        BAAS_BUILD_DLL
-        BENCHMARK_STATIC_DEFINE
+        BAAS_auto_fight_runtime
+        BAAS::Ipc
 )
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
+
+if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
+    set(_baas_autofight_test_dir "${CMAKE_BINARY_DIR}/tests/bin")
+    add_executable(
+            AutoFightExecutionTest
+            "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/AutoFightExecutionTest.cpp"
+    )
+    set_target_properties(
+            AutoFightExecutionTest
+            PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${_baas_autofight_test_dir}"
+    )
+    baas_link_runtime_target(
+            AutoFightExecutionTest
+            SCOPE PRIVATE
+            DESTINATION "${_baas_autofight_test_dir}"
+            LIBRARIES
+            BAAS_auto_fight_runtime
+            PACKAGES
+            baas-opencv
+            baas-onnxruntime
+            baas-ffmpeg
+            baas-lz4
+            baas-spdlog
+            baas-simdutf
+    )
+    add_test(
+            NAME BAAS_auto_fight_execution_test
+            COMMAND AutoFightExecutionTest
+    )
+endif()

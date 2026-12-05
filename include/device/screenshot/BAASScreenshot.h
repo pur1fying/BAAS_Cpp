@@ -1,10 +1,7 @@
-//
-// Created by pc on 2024/8/9.
-//
+#ifndef BAAS_CPP_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
+#define BAAS_CPP_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
 
-#ifndef BAAS_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
-#define BAAS_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
-
+#include <memory>
 #include <set>
 #include <string>
 
@@ -13,14 +10,23 @@
 BAAS_NAMESPACE_BEGIN
 
 class BAASScreenshot {
-
 public:
-
     BAASScreenshot(
             const std::string& method,
             BAASConnection* connection,
-            const double interval = 0.3
+            double interval = 0.3
     );
+
+    BAASScreenshot(
+            std::unique_ptr<BaseScreenshot> custom_backend,
+            BAASLogger* explicit_logger = nullptr,
+            double interval = 0.3
+    );
+
+    ~BAASScreenshot();
+
+    BAASScreenshot(const BAASScreenshot&) = delete;
+    BAASScreenshot& operator=(const BAASScreenshot&) = delete;
 
     void init();
 
@@ -38,32 +44,33 @@ public:
 
     void set_screenshot_method(
             const std::string& method,
-            bool exit = true
+            bool exit_previous = true
+    );
+
+    void set_backend(
+            std::unique_ptr<BaseScreenshot> custom_backend,
+            bool exit_previous = true
     );
 
     double get_screen_ratio();
 
-    [[nodiscard]] inline int get_interval() const
+    [[nodiscard]] inline int get_interval() const noexcept
     {
         return interval;
     }
 
 private:
-
-    BaseScreenshot* screenshot_instance;
-
+    std::unique_ptr<BaseScreenshot> screenshot_instance;
     std::string screenshot_method;
-
-    BAASConnection* connection;
-
-    BAASLogger* logger;
-
-    int interval;
-
+    BAASConnection* connection = nullptr;
+    BAASLogger* logger = nullptr;
+    int interval = 300;
     long long last_screenshot_time = 0;
+    bool exited_ = true;
 
-    const static std::set<std::string> available_methods;
+    static const std::set<std::string> available_methods;
 };
 
 BAAS_NAMESPACE_END
-#endif //BAAS_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
+
+#endif // BAAS_CPP_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_

@@ -1,19 +1,17 @@
-//
-// Created by pc on 2024/7/27.
-//
+#ifndef BAAS_CPP_DEVICE_CONTROL_BASECONTROL_H_
+#define BAAS_CPP_DEVICE_CONTROL_BASECONTROL_H_
 
-#ifndef BAAS_DEVICE_CONTROL_BASECONTROL_H_
-#define BAAS_DEVICE_CONTROL_BASECONTROL_H_
+#include <mutex>
 
 #include "device/BAASConnection.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BaseControl {
-
 public:
-
     explicit BaseControl(BAASConnection* connection);
+
+    virtual ~BaseControl() = default;
 
     virtual void init();
 
@@ -39,14 +37,11 @@ public:
     virtual void exit();
 
 protected:
-    BAASConnection* connection;
-
+    BAASConnection* connection = nullptr;
     std::mutex control_mtx;
-
-    BAASLogger* logger;
+    BAASLogger* logger = nullptr;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_CONTROL_BASECONTROL_H_
-
+#endif // BAAS_CPP_DEVICE_CONTROL_BASECONTROL_H_

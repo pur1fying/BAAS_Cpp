@@ -1,0 +1,1632 @@
+{
+  "axis_cases": [
+    {
+      "accepted": true,
+      "action_snapshot": {
+        "accepted": true,
+        "named_actions": 16,
+        "path": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+        "steps": 33
+      },
+      "condition_snapshot": {
+        "accepted": true,
+        "conditions": 37,
+        "named_order": [
+          "[10]",
+          "[12]",
+          "[13]",
+          "[5]",
+          "[7]",
+          "[8]",
+          "boss_health_below_1",
+          "boss_health_below_10_657_721",
+          "boss_health_below_2_500_000",
+          "boss_health_below_4_800_000",
+          "boss_health_below_8_600_000",
+          "cost_below_2",
+          "cost_decrease_5.5",
+          "cost_in_range_5_6",
+          "cost_over_2",
+          "cost_over_2.05",
+          "cost_over_3.05",
+          "cost_over_4",
+          "cost_over_4.6",
+          "cost_over_5.05",
+          "cost_over_6",
+          "cost_over_6.8",
+          "cost_over_7",
+          "cost_over_9",
+          "cost_over_9.05",
+          "cost_over_9.55",
+          "enter_fight_check",
+          "initial_skill [  Fuuka ] check",
+          "initial_skill [  Mika  ] check",
+          "initial_skill [ Kayoko ] check",
+          "skill [ Eimi ] appear",
+          "skill [ Fuuka ] appear",
+          "skill [ Himari ] appear",
+          "skill [ Kayoko ] appear",
+          "skill [ Koharu ] appear",
+          "skill [ Mika ] appear",
+          "skill_Himari_appear"
+        ],
+        "path": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+        "snapshots": [
+          {
+            "and_indices": [
+              16
+            ],
+            "desc": "",
+            "name": "Mika",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 3,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [
+              34
+            ],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 4.0
+          },
+          {
+            "and_indices": [
+              35
+            ],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 3.05
+          },
+          {
+            "and_indices": [
+              16
+            ],
+            "desc": "",
+            "name": "Mika",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 3,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [
+              22
+            ],
+            "desc": "",
+            "name": "Koharu",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 4,
+            "timeout": 5000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [
+              25,
+              32
+            ],
+            "desc": "",
+            "name": "Mika",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 3,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "C_below",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "boss_health",
+            "value": 1.0
+          },
+          {
+            "and_indices": [
+              34,
+              20
+            ],
+            "desc": "",
+            "op": "C_below",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "boss_health",
+            "value": 10657721.0
+          },
+          {
+            "and_indices": [
+              32,
+              21
+            ],
+            "desc": "",
+            "op": "C_below",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "boss_health",
+            "value": 2800000.0
+          },
+          {
+            "and_indices": [
+              34,
+              19
+            ],
+            "desc": "",
+            "op": "C_below",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "boss_health",
+            "value": 5000000.0
+          },
+          {
+            "and_indices": [
+              33,
+              20
+            ],
+            "desc": "",
+            "op": "C_below",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "boss_health",
+            "value": 8600000.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "below",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 2.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "decrease",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 5.5
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "in_range",
+            "or_indices": [],
+            "range": [
+              5.0,
+              6.0
+            ],
+            "timeout": 20000,
+            "type": "cost"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 2.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 2.05
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 3.05
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 4.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 4.6
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 10000,
+            "type": "cost",
+            "value": 5.05
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 6.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 6.8
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 7.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 9.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 9.05
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 20000,
+            "type": "cost",
+            "value": 9.55
+          },
+          {
+            "and_indices": [
+              29,
+              28,
+              27
+            ],
+            "desc": "",
+            "op": "M_equal",
+            "or_indices": [],
+            "timeout": 1000,
+            "type": "boss_health",
+            "value": 12500000.0
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Fuuka (New Year)",
+            "op": "at",
+            "or_indices": [],
+            "p": 2,
+            "skill_index": 2,
+            "timeout": 1000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Mika",
+            "op": "at",
+            "or_indices": [],
+            "p": 1,
+            "skill_index": 3,
+            "timeout": 1000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Kayoko",
+            "op": "at",
+            "or_indices": [],
+            "p": 0,
+            "skill_index": 1,
+            "timeout": 1000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Eimi",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 5,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Fuuka (New Year)",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 2,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Himari",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 0,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Kayoko",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 1,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Koharu",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 4,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Mika",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 3,
+            "timeout": 2000,
+            "type": "skill_name"
+          },
+          {
+            "and_indices": [],
+            "desc": "",
+            "name": "Himari",
+            "op": "appear",
+            "or_indices": [],
+            "skill_index": 0,
+            "timeout": 2000,
+            "type": "skill_name"
+          }
+        ]
+      },
+      "id": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+      "path": "apps/BAAS/resource/auto_fight_workflow/2025_5_15_ins_k_k_m_e_h_f_p1.json",
+      "start_index": 23,
+      "state_order": [
+        [
+          "[ CheckPoint ] boss_health_below_10_657_721",
+          0
+        ],
+        [
+          "[ CheckPoint ] boss_health_below_2_500_000",
+          1
+        ],
+        [
+          "[ CheckPoint ] boss_health_below_4_800_000",
+          2
+        ],
+        [
+          "[ CheckPoint ] boss_health_below_8_600_000",
+          3
+        ],
+        [
+          "[ Himari ] appear wait cost 9.05",
+          4
+        ],
+        [
+          "[ Himari ] disappear wait cost 9.05",
+          5
+        ],
+        [
+          "[10] [ Mika ] skill to [ BOSS ]",
+          6
+        ],
+        [
+          "[11] [ Himari ] skill to [ Mika ]",
+          7
+        ],
+        [
+          "[12] [ Koharu ] skill to [ Mika Eimi ]",
+          8
+        ],
+        [
+          "[13] [ Mika ] skill to [ BOSS ]",
+          9
+        ],
+        [
+          "[1] auto release [ Kayoko ]",
+          10
+        ],
+        [
+          "[2] [ Fuuka Skill ] to [ Mika ]",
+          11
+        ],
+        [
+          "[3] [ Himari appear ] [ Mika ] [ Himari ] skill rel",
+          12
+        ],
+        [
+          "[3] [ Himari disappear ] [ Mika ] [ Himari ] skill rel",
+          13
+        ],
+        [
+          "[4] [ Koharu ] [ Fuuka ] skill rel",
+          14
+        ],
+        [
+          "[5] [ Mika ] skill to boss",
+          15
+        ],
+        [
+          "[6] [ Kayoko ] skill rel",
+          16
+        ],
+        [
+          "[7] [ Koharu ] skill to [ Mika Eimi ]",
+          17
+        ],
+        [
+          "[8] [ Mika ] skill to [ BOSS ]",
+          18
+        ],
+        [
+          "[9] [ Koharu ] skill to [ Mika Eimi ]",
+          19
+        ],
+        [
+          "auto_release_kayoko_wait_cost_to_5",
+          20
+        ],
+        [
+          "end",
+          21
+        ],
+        [
+          "restart",
+          22
+        ],
+        [
+          "start",
+          23
+        ]
+      ],
+      "states": [
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[ CheckPoint ] boss_health_below_10_657_721",
+          "transitions": [
+            [
+              7,
+              14
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[ CheckPoint ] boss_health_below_2_500_000",
+          "transitions": [
+            [
+              8,
+              7
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[ CheckPoint ] boss_health_below_4_800_000",
+          "transitions": [
+            [
+              9,
+              19
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[ CheckPoint ] boss_health_below_8_600_000",
+          "transitions": [
+            [
+              10,
+              16
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[ Himari ] appear wait cost 9.05",
+          "transitions": [
+            [
+              24,
+              12
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "[ Himari ] disappear wait cost 9.05",
+          "transitions": [
+            [
+              24,
+              13
+            ]
+          ]
+        },
+        {
+          "action": 8,
+          "action_fail": null,
+          "default": 1,
+          "desc": "",
+          "name": "[10] [ Mika ] skill to [ BOSS ]",
+          "transitions": []
+        },
+        {
+          "action": 0,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[11] [ Himari ] skill to [ Mika ]",
+          "transitions": [
+            [
+              1,
+              8
+            ]
+          ]
+        },
+        {
+          "action": 12,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[12] [ Koharu ] skill to [ Mika Eimi ]",
+          "transitions": [
+            [
+              2,
+              9
+            ]
+          ]
+        },
+        {
+          "action": 8,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[13] [ Mika ] skill to [ BOSS ]",
+          "transitions": [
+            [
+              6,
+              21
+            ]
+          ]
+        },
+        {
+          "action": 3,
+          "action_fail": null,
+          "default": 21,
+          "desc": "",
+          "name": "[1] auto release [ Kayoko ]",
+          "transitions": [
+            [
+              15,
+              11
+            ]
+          ]
+        },
+        {
+          "action": 4,
+          "action_fail": null,
+          "default": 5,
+          "desc": "",
+          "name": "[2] [ Fuuka Skill ] to [ Mika ]",
+          "transitions": [
+            [
+              32,
+              4
+            ]
+          ]
+        },
+        {
+          "action": 5,
+          "action_fail": null,
+          "default": 0,
+          "desc": "",
+          "name": "[3] [ Himari appear ] [ Mika ] [ Himari ] skill rel",
+          "transitions": []
+        },
+        {
+          "action": 6,
+          "action_fail": null,
+          "default": 0,
+          "desc": "",
+          "name": "[3] [ Himari disappear ] [ Mika ] [ Himari ] skill rel",
+          "transitions": []
+        },
+        {
+          "action": 7,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[4] [ Koharu ] [ Fuuka ] skill rel",
+          "transitions": [
+            [
+              3,
+              15
+            ]
+          ]
+        },
+        {
+          "action": 8,
+          "action_fail": null,
+          "default": 3,
+          "desc": "",
+          "name": "[5] [ Mika ] skill to boss",
+          "transitions": []
+        },
+        {
+          "action": 9,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[6] [ Kayoko ] skill rel",
+          "transitions": [
+            [
+              4,
+              17
+            ]
+          ]
+        },
+        {
+          "action": 10,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[7] [ Koharu ] skill to [ Mika Eimi ]",
+          "transitions": [
+            [
+              5,
+              18
+            ]
+          ]
+        },
+        {
+          "action": 11,
+          "action_fail": null,
+          "default": 2,
+          "desc": "",
+          "name": "[8] [ Mika ] skill to [ BOSS ]",
+          "transitions": []
+        },
+        {
+          "action": 12,
+          "action_fail": null,
+          "default": 22,
+          "desc": "",
+          "name": "[9] [ Koharu ] skill to [ Mika Eimi ]",
+          "transitions": [
+            [
+              0,
+              6
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": 21,
+          "desc": "",
+          "name": "auto_release_kayoko_wait_cost_to_5",
+          "transitions": [
+            [
+              13,
+              10
+            ]
+          ]
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "end",
+          "transitions": []
+        },
+        {
+          "action": 13,
+          "action_fail": null,
+          "default": 23,
+          "desc": "",
+          "name": "restart",
+          "transitions": []
+        },
+        {
+          "action": 14,
+          "action_fail": null,
+          "default": 21,
+          "desc": "",
+          "name": "start",
+          "transitions": [
+            [
+              26,
+              20
+            ]
+          ]
+        }
+      ],
+      "top_level_snapshot": {
+        "all_appeared_skills": [
+          "Himari",
+          "Kayoko",
+          "Fuuka (New Year)",
+          "Mika",
+          "Koharu",
+          "Eimi"
+        ],
+        "battle_type_provided": true,
+        "battle_type_wire": "normal",
+        "extensions": {
+          "BossHealth": {
+            "current_ocr_region": [
+              549,
+              45,
+              656,
+              60
+            ],
+            "max_ocr_region": [
+              666,
+              45,
+              775,
+              60
+            ],
+            "ocr_model_name": "en-us",
+            "ocr_region": [
+              549,
+              45,
+              775,
+              60
+            ]
+          },
+          "name": "气垫船_小春_未花_加代子_艾米_春锅_轮椅P1",
+          "video_link": "https://www.bilibili.com/video/BV1CxLCzEE8e?spm_id_from=333.788.videopod.episodes&p=29",
+          "yolo_setting": {
+            "model": "best.onnx",
+            "update_interval": 100
+          }
+        },
+        "formation_extensions": {
+          "back": [
+            "Himari",
+            "Fuuka (New Year)"
+          ],
+          "front": [
+            "Kayoko",
+            "Koharu",
+            "Mika",
+            "Eimi"
+          ]
+        },
+        "slot_count_provided": true,
+        "slot_count_wire": 3
+      }
+    },
+    {
+      "accepted": false,
+      "action_snapshot": {
+        "accepted": false,
+        "first_failure": {
+          "code": "FIELD_REQUIRED",
+          "field": "actions",
+          "legacy_exception": "ValueError",
+          "legacy_logs": [
+            "Workflow json must contain [ actions ]."
+          ]
+        },
+        "path": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json"
+      },
+      "condition_snapshot": {
+        "accepted": true,
+        "conditions": 7,
+        "named_order": [
+          "cost_below_10",
+          "cost_below_3",
+          "cost_decrease_2.5",
+          "cost_in_range_5.0_10.0",
+          "cost_in_range_5.0_10.0_2",
+          "cost_increase_6",
+          "cost_over_5"
+        ],
+        "path": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json",
+        "snapshots": [
+          {
+            "and_indices": [],
+            "desc": "trigger when cost below 10.0",
+            "op": "below",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 10.0
+          },
+          {
+            "and_indices": [],
+            "desc": "trigger when cost below 3.0",
+            "op": "below",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 3.0
+          },
+          {
+            "and_indices": [],
+            "desc": "trigger when cost decrease at least 2.5",
+            "op": "decrease",
+            "or_indices": [],
+            "timeout": 5000,
+            "type": "cost",
+            "value": 2.5
+          },
+          {
+            "and_indices": [],
+            "desc": "trigger when cost in range [5.0, 10.0]",
+            "op": "in_range",
+            "or_indices": [],
+            "range": [
+              5.0,
+              10.0
+            ],
+            "timeout": 3000,
+            "type": "cost"
+          },
+          {
+            "and_indices": [
+              6
+            ],
+            "desc": "This condition has same effect with cost_in_range_5.0_10.0",
+            "op": "below",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 10.0
+          },
+          {
+            "and_indices": [],
+            "desc": "trigger when cost increase at least 6.0",
+            "op": "increase",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 6.0
+          },
+          {
+            "and_indices": [],
+            "desc": "trigger when cost over 5.0",
+            "op": "over",
+            "or_indices": [],
+            "timeout": 3000,
+            "type": "cost",
+            "value": 5.0
+          }
+        ]
+      },
+      "first_failure": {
+        "category": "ValueError",
+        "code": "FIELD_REQUIRED",
+        "element_id": null,
+        "field": "actions",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Workflow json must contain [ actions ]."
+        ],
+        "location": "actions",
+        "owner": "Workflow"
+      },
+      "id": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json",
+      "path": "apps/BAAS/resource/auto_fight_workflow/Special-Task-L_Aris_Maid.json",
+      "top_level_snapshot": {
+        "all_appeared_skills": [
+          "Aris (Maid)",
+          "Wakamo",
+          "Kayoko (New Year)",
+          "Ui",
+          "Ako",
+          "Himari"
+        ],
+        "battle_type_provided": false,
+        "battle_type_wire": null,
+        "extensions": {
+          "name": "Special-Task-L Aris Maid Workflow",
+          "yolo_setting": {
+            "model": "best.onnx"
+          }
+        },
+        "formation_extensions": {
+          "back": [
+            "Ako",
+            "Himari"
+          ],
+          "front": [
+            "Aris (Maid)",
+            "Wakamo",
+            "Kayoko (New Year)",
+            "Ui"
+          ]
+        },
+        "slot_count_provided": false,
+        "slot_count_wire": null
+      }
+    },
+    {
+      "accepted": true,
+      "action_snapshot": {
+        "accepted": true,
+        "named_actions": 2,
+        "path": "apps/BAAS/resource/auto_fight_workflow/test.json",
+        "steps": 3
+      },
+      "condition_snapshot": {
+        "accepted": true,
+        "conditions": 1,
+        "named_order": [
+          "battle_time_below_02:55.500"
+        ],
+        "path": "apps/BAAS/resource/auto_fight_workflow/test.json",
+        "snapshots": [
+          {
+            "and_indices": [],
+            "desc": "",
+            "op": "below",
+            "or_indices": [],
+            "timeout": 20000000,
+            "type": "battle_time",
+            "value": 175500
+          }
+        ]
+      },
+      "id": "apps/BAAS/resource/auto_fight_workflow/test.json",
+      "path": "apps/BAAS/resource/auto_fight_workflow/test.json",
+      "start_index": 2,
+      "state_order": [
+        [
+          "end",
+          0
+        ],
+        [
+          "restart",
+          1
+        ],
+        [
+          "start",
+          2
+        ]
+      ],
+      "states": [
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "end",
+          "transitions": []
+        },
+        {
+          "action": 0,
+          "action_fail": null,
+          "default": 2,
+          "desc": "",
+          "name": "restart",
+          "transitions": []
+        },
+        {
+          "action": 1,
+          "action_fail": null,
+          "default": 0,
+          "desc": "",
+          "name": "start",
+          "transitions": [
+            [
+              0,
+              1
+            ]
+          ]
+        }
+      ],
+      "top_level_snapshot": {
+        "all_appeared_skills": [
+          "Aris (Maid)",
+          "Wakamo",
+          "Kayoko (New Year)",
+          "Ui",
+          "Ako",
+          "Himari"
+        ],
+        "battle_type_provided": true,
+        "battle_type_wire": "normal",
+        "extensions": {
+          "yolo_setting": {
+            "model": "best.onnx",
+            "update_interval": 0
+          }
+        },
+        "formation_extensions": {
+          "back": [
+            "Ako",
+            "Himari"
+          ],
+          "front": [
+            "Aris (Maid)",
+            "Wakamo",
+            "Kayoko (New Year)",
+            "Ui"
+          ]
+        },
+        "slot_count_provided": false,
+        "slot_count_wire": null
+      }
+    }
+  ],
+  "base_commit": "14070d5a79b82fb6fd8ec6a6539fef371e9b6aed",
+  "compiler": 194334810,
+  "platform": "windows-msvc-x64",
+  "state_cases": [
+    {
+      "accepted": true,
+      "id": "minimal_terminal",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": {}
+        }
+      },
+      "start_index": 0,
+      "state_order": [
+        [
+          "start",
+          0
+        ]
+      ],
+      "states": [
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "start",
+          "transitions": []
+        }
+      ]
+    },
+    {
+      "accepted": true,
+      "id": "ordered_all_ports",
+      "input": {
+        "actions": {
+          "act": []
+        },
+        "battle_type": "normal",
+        "conditions": {
+          "c1": {
+            "type": "and_combined"
+          },
+          "c2": {
+            "type": "or_combined"
+          }
+        },
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "end": {},
+          "start": {
+            "action": "act",
+            "action_fail_transition": "end",
+            "default_transition": "end",
+            "desc": "x",
+            "transitions": [
+              {
+                "condition": "c2",
+                "next": "end"
+              },
+              {
+                "condition": "c1",
+                "next": "start"
+              }
+            ]
+          }
+        }
+      },
+      "start_index": 1,
+      "state_order": [
+        [
+          "end",
+          0
+        ],
+        [
+          "start",
+          1
+        ]
+      ],
+      "states": [
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "end",
+          "transitions": []
+        },
+        {
+          "action": 0,
+          "action_fail": null,
+          "default": 0,
+          "desc": "x",
+          "name": "start",
+          "transitions": [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "std::exception",
+        "code": "FIELD_REQUIRED",
+        "element_id": null,
+        "field": "states",
+        "legacy_exception": "std::exception",
+        "legacy_logs": [
+          "Workflow json must contain [ states ]."
+        ],
+        "location": "states",
+        "owner": "Workflow"
+      },
+      "id": "missing_states",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "std::exception",
+        "code": "FIELD_KIND",
+        "element_id": null,
+        "field": "states",
+        "legacy_exception": "std::exception",
+        "legacy_logs": [
+          "Workflow [ states ] config must be a object."
+        ],
+        "location": "states",
+        "owner": "Workflow"
+      },
+      "id": "states_wrong_kind",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": []
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "std::exception",
+        "code": "FIELD_KIND",
+        "element_id": "state:0",
+        "field": "state",
+        "legacy_exception": "std::exception",
+        "legacy_logs": [
+          "Workflow [ single state ] config must be an object.",
+          "Error state key : [ start ]"
+        ],
+        "location": "state",
+        "owner": "State"
+      },
+      "id": "state_wrong_kind",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": 1
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "ValueError",
+        "code": "FIELD_REQUIRED",
+        "element_id": null,
+        "field": "start_state",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Workflow json must contain [ start_state ]."
+        ],
+        "location": "start_state",
+        "owner": "Workflow"
+      },
+      "id": "missing_start_precedes_bad_state",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "states": {
+          "start": {
+            "transitions": 1
+          }
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "ValueError",
+        "code": "REFERENCE_NOT_FOUND",
+        "element_id": null,
+        "field": "start_state",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Undefined state found in [ start_state ]",
+          "Undefined state name : [ missing ]"
+        ],
+        "location": "start_state",
+        "owner": "Workflow"
+      },
+      "id": "undefined_start_precedes_bad_state",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "missing",
+        "states": {
+          "start": {
+            "transitions": 1
+          }
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "id": "action_fail_validated_but_unassigned",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "recovery": {},
+          "start": {
+            "action_fail_transition": "recovery"
+          }
+        }
+      },
+      "start_index": 1,
+      "state_order": [
+        [
+          "recovery",
+          0
+        ],
+        [
+          "start",
+          1
+        ]
+      ],
+      "states": [
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "recovery",
+          "transitions": []
+        },
+        {
+          "action": null,
+          "action_fail": null,
+          "default": null,
+          "desc": "",
+          "name": "start",
+          "transitions": []
+        }
+      ]
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "ValueError",
+        "code": "REFERENCE_NOT_FOUND",
+        "element_id": "state:0",
+        "field": "action_fail_transition",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Undefined state found in [ single state ] [ action_fail_transition ]",
+          "Undefined state name : [ missing ]",
+          "Error state name : [ start ]"
+        ],
+        "location": "action_fail_transition",
+        "owner": "State"
+      },
+      "id": "undefined_action_fail",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": {
+            "action_fail_transition": "missing"
+          }
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "ValueError",
+        "code": "REFERENCE_NOT_FOUND",
+        "element_id": "transition:state:0:0",
+        "field": "condition",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "Undefined condition found in [ single transition ] [ condition ]",
+          "Undefined condition name : [ missing ]",
+          "Error state name : [ start ]"
+        ],
+        "location": "transitions[0].condition",
+        "owner": "Transition"
+      },
+      "id": "transition_condition_first_error",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": {
+            "transitions": [
+              {
+                "condition": "missing"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "ValueError",
+        "code": "FIELD_REQUIRED",
+        "element_id": "transition:state:0:0",
+        "field": "next",
+        "legacy_exception": "ValueError",
+        "legacy_logs": [
+          "[ single transition ] config must contain [ next ].",
+          "Error state name : [ start ]"
+        ],
+        "location": "transitions[0].next",
+        "owner": "Transition"
+      },
+      "id": "transition_next_after_condition",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {
+          "ok": {
+            "type": "and_combined"
+          }
+        },
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": {
+            "transitions": [
+              {
+                "condition": "ok"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "first_failure": {
+        "category": "TypeError",
+        "code": "FIELD_KIND",
+        "element_id": "state:0",
+        "field": "transitions",
+        "legacy_exception": "TypeError",
+        "legacy_logs": [
+          "[ single state ] [ transitions ] must be an array.",
+          "Error state name : [ start ]"
+        ],
+        "location": "transitions",
+        "owner": "State"
+      },
+      "id": "default_after_transitions",
+      "input": {
+        "actions": {},
+        "battle_type": "normal",
+        "conditions": {},
+        "formation": {
+          "all_appeared_skills": [],
+          "slot_count": 0
+        },
+        "start_state": "start",
+        "states": {
+          "start": {
+            "default_transition": 2,
+            "transitions": 1
+          }
+        }
+      }
+    }
+  ],
+  "transition_cases": [
+    {
+      "all_dissatisfied": true,
+      "condition_results": [
+        "satisfied",
+        "satisfied"
+      ],
+      "default_transition": 12,
+      "id": "first_satisfied_transition_wins",
+      "selected": 10,
+      "transitions": [
+        [
+          0,
+          10
+        ],
+        [
+          1,
+          11
+        ]
+      ]
+    },
+    {
+      "all_dissatisfied": true,
+      "condition_results": [
+        "dissatisfied",
+        "dissatisfied"
+      ],
+      "condition_selected": null,
+      "default_taken": true,
+      "default_transition": 12,
+      "id": "all_dissatisfied_then_default",
+      "selected": 12,
+      "transitions": [
+        [
+          0,
+          10
+        ],
+        [
+          1,
+          11
+        ]
+      ]
+    }
+  ],
+  "upstream_oracles": {
+    "action_output_sha256": "59ceaa593c8f59bed590b7d54eb1a62dc415298ac6c309ae01b6e56eecfd6321",
+    "condition_output_sha256": "5dd842bbed22227b60f970c6503d1db51b5d60e332f86d1e4161dc79f7170dce"
+  }
+}

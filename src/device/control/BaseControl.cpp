@@ -1,20 +1,19 @@
-//
-// Created by pc on 2024/7/27.
-//
-
 #include "device/control/BaseControl.h"
+
+#include "BAASExceptions.h"
+#include "BAASGlobals.h"
 
 BAAS_NAMESPACE_BEGIN
 
-BaseControl::BaseControl(BAASConnection* connection)
+BaseControl::BaseControl(BAASConnection* conn)
+    : connection(conn),
+      logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger)
 {
-    this->connection = connection;
-    logger = connection->get_logger();
 }
 
 void BaseControl::init()
 {
-    throw std::runtime_error("Base control class init function should not be called.");
+    throw RuntimeError("Base control class init function should not be called.");
 }
 
 void BaseControl::click(
@@ -22,7 +21,9 @@ void BaseControl::click(
         int y
 )
 {
-    throw std::runtime_error("Base control class click function should not be called.");
+    (void)x;
+    (void)y;
+    throw RuntimeError("Base control class click function should not be called.");
 }
 
 void BaseControl::long_click(
@@ -31,7 +32,10 @@ void BaseControl::long_click(
         double duration
 )
 {
-    throw std::runtime_error("Base control class long_click function should not be called.");
+    (void)x;
+    (void)y;
+    (void)duration;
+    throw RuntimeError("Base control class long_click function should not be called.");
 }
 
 void BaseControl::swipe(
@@ -42,13 +46,17 @@ void BaseControl::swipe(
         double duration
 )
 {
-    throw std::runtime_error("Base control class swipe function should not be called.");
+    (void)x1;
+    (void)y1;
+    (void)x2;
+    (void)y2;
+    (void)duration;
+    throw RuntimeError("Base control class swipe function should not be called.");
 }
 
 void BaseControl::exit()
 {
-    throw std::runtime_error("Base control class exit function should not be called.");
+    throw RuntimeError("Base control class exit function should not be called.");
 }
-
 
 BAAS_NAMESPACE_END

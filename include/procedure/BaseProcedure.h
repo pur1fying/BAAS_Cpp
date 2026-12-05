@@ -1,11 +1,11 @@
-//
-// Created by pc on 2024/8/10.
-//
+#ifndef BAAS_CPP_PROCEDURE_BASEPROCEDURE_H_
+#define BAAS_CPP_PROCEDURE_BASEPROCEDURE_H_
 
-#ifndef BAAS_PROCEDURE_BASEPROCEDURE_H_
-#define BAAS_PROCEDURE_BASEPROCEDURE_H_
+#include <memory>
+#include <string>
 
-#include "feature/BAASFeature.h"
+#include "config/BAASConfig.h"
+#include "procedure/ProcedureContext.h"
 
 #define BAAS_ACTION_TYPE_DO_NOTHING 0
 #define BAAS_ACTION_TYPE_CLICK 1
@@ -14,39 +14,39 @@
 
 BAAS_NAMESPACE_BEGIN
 
-class BAAS;
-
 class BaseProcedure {
-
 public:
+    explicit BaseProcedure(std::unique_ptr<BAASConfig> possible_feature);
 
-    explicit BaseProcedure(BAAS* baas, const BAASConfig& possible_feature);
+    virtual ~BaseProcedure() = default;
 
     virtual void implement(
-            BAASConfig& output,
+            ProcedureContext& context,
+            ProcedureResult& result,
+            const ProcedurePatch* patch = nullptr,
             bool skip_first_screenshot = false
-    );
+    ) const;
 
-    virtual ~BaseProcedure();
-
-    virtual void clear_resource();
-
-    inline const BAASConfig& get_config()
+    [[nodiscard]] inline const BAASConfig& get_config() const
     {
-        return possible_feature;
+        return *possible_feature;
+    }
+
+    inline void set_name(const std::string& procedure_name)
+    {
+        name = procedure_name;
+    }
+
+    [[nodiscard]] inline const std::string& get_name() const noexcept
+    {
+        return name;
     }
 
 protected:
-
-    BAASConfig possible_feature;
-
-    BAAS* baas;
-
-    BAASLogger* logger;
-
-    bool show_log;
+    std::unique_ptr<BAASConfig> possible_feature;
+    std::string name;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_PROCEDURE_BASEPROCEDURE_H_
+#endif // BAAS_CPP_PROCEDURE_BASEPROCEDURE_H_

@@ -44,7 +44,7 @@ class BAASDepsConan(ConanFile):
     default_options = {
         "onnxruntime_use_cuda": False,
         "use_ffmpeg": True,
-        "use_benchmark": True,
+        "use_benchmark": False,
         "use_opencv_dnn": False,
         "baas-onnxruntime/*:provider": "cpu",
         "baas-opencv/*:with_dnn": False,

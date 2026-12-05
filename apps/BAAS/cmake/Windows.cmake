@@ -10,7 +10,8 @@ endif()
 
 set(
         LIB_RAW
-        BAAS_ipc
+        BAAS::ConfigAndResource
+        BAAS::Ipc
         BAAS::OpenCV
         BAAS::ONNXRuntime
         BAAS::FFmpeg
@@ -30,8 +31,6 @@ if(BAAS_APP_USE_CUDA)
     )
 endif()
 
-baas_append_benchmark_libraries(LIB_RAW)
-
 baas_link_runtime_target(
         BAAS_APP
         SCOPE PRIVATE
@@ -43,7 +42,6 @@ baas_link_runtime_target(
         baas-lz4
         baas-spdlog
         baas-simdutf
-        baas-benchmark
 )
 
 set(ICON_RESOURCE "${BAAS_APP_BAAS_CPP_DIR}/src/rc/logo.ico")

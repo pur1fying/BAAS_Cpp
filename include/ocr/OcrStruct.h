@@ -1,6 +1,7 @@
-#ifndef BAAS_OCR_STRUCT_H_
-#define BAAS_OCR_STRUCT_H_
+#ifndef BAAS_CPP_OCR_OCRSTRUCT_H_
+#define BAAS_CPP_OCR_OCRSTRUCT_H_
 
+#include <string>
 #include <vector>
 
 #include <opencv2/core/types.hpp>
@@ -10,54 +11,49 @@
 BAAS_NAMESPACE_BEGIN
 
 struct ScaleParam {
-    int srcWidth;
-    int srcHeight;
-    int dstWidth;
-    int dstHeight;
-    float ratioWidth;
-    float ratioHeight;
+    int srcWidth = 0;
+    int srcHeight = 0;
+    int dstWidth = 0;
+    int dstHeight = 0;
+    float ratioWidth = 1.0f;
+    float ratioHeight = 1.0f;
 };
 
 struct TextBox {
     std::vector<cv::Point> boxPoint;
-    float score;
+    float score = 0.0f;
 };
 
 struct Angle {
-    int index;
-    float score;
-    double time;
+    int index = -1;
+    float score = 0.0f;
+    double time = 0.0;
 };
 
 struct TextLine {
     std::string text;
     std::vector<float> charScores;
-    double time;
+    double time = 0.0;
 };
 
 struct TextBlock {
     std::vector<cv::Point> boxPoint;
-    float boxScore;
-    int angleIndex;
-    float angleScore;
-    double angleTime;
+    float boxScore = 0.0f;
+    int angleIndex = -1;
+    float angleScore = 0.0f;
+    double angleTime = 0.0;
     std::string text;
     std::vector<float> charScores;
-    double crnnTime;
+    double crnnTime = 0.0;
 };
 
 struct OcrResult {
-    /*
-     * strRes : pure text result, every single block separated by '\n'
-     */
-    double dbNetTime;
+    double dbNetTime = 0.0;
     std::vector<TextBlock> textBlocks;
-    double detectTime;
+    double detectTime = 0.0;
     std::string strRes;
 };
 
-
-
 BAAS_NAMESPACE_END
 
-#endif //BAAS_OCR_STRUCT_H_
+#endif // BAAS_CPP_OCR_OCRSTRUCT_H_

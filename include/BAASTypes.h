@@ -2,10 +2,12 @@
 // Created by pc on 2025/6/8.
 //
 
-#ifndef BAAS_BAASTYPES_H_
-#define BAAS_BAASTYPES_H_
+#ifndef BAAS_CPP_BAASTYPES_H_
+#define BAAS_CPP_BAASTYPES_H_
 
 #include <format>
+#include <iostream>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
@@ -373,4 +375,4 @@ inline std::istream &operator>>(
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_BAASTYPES_H_
+#endif // BAAS_CPP_BAASTYPES_H_

@@ -1,19 +1,20 @@
-//
-// Created by pc on 2024/8/3.
-//
+#ifndef BAAS_CPP_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_
+#define BAAS_CPP_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_
 
-#ifndef BAAS_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_
-#define BAAS_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_
+#ifdef _WIN32
+
+#include <memory>
 
 #include "device/BAASNemu.h"
 #include "device/screenshot/BaseScreenshot.h"
 
 BAAS_NAMESPACE_BEGIN
+
 class NemuScreenshot : public BaseScreenshot {
-
 public:
+    explicit NemuScreenshot(BAASConnection* connection);
 
-    NemuScreenshot(BAASConnection* connection);
+    ~NemuScreenshot() override = default;
 
     void init() override;
 
@@ -24,11 +25,11 @@ public:
     bool is_lossy() override;
 
 private:
-
     std::shared_ptr<BAASNemu> nemu_connection;
-
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_
+#endif // _WIN32
+
+#endif // BAAS_CPP_DEVICE_SCREENSHOT_NEMUSCREENSHOT_H_

@@ -1,126 +1,92 @@
-//
-// Created by pc on 2024/8/7.
-//
+#ifndef BAAS_CPP_FEATURE_BASEFEATURE_H_
+#define BAAS_CPP_FEATURE_BASEFEATURE_H_
 
-#ifndef BAAS_FEATURE_BASEFEATURE_H_
-#define BAAS_FEATURE_BASEFEATURE_H_
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <opencv2/opencv.hpp>
 
 #include "config/BAASConfig.h"
-
-// used to create different feature and combine them
+#include "feature/FeatureContext.h"
 
 BAAS_NAMESPACE_BEGIN
 
-class BAAS;
-
 class BaseFeature {
-
 public:
+    explicit BaseFeature(std::unique_ptr<BAASConfig> config);
 
-    inline std::vector<std::string> get_and_features() {
-        return this->config->get<std::vector<std::string>>("and_features", {});
-    }
+    virtual ~BaseFeature() = default;
 
-    inline std::vector<std::string> get_or_features() {
-        return this->config->get<std::vector<std::string>>("or_features", {});
-    }
+    [[nodiscard]] const std::vector<std::string>& get_and_features() const;
 
-    explicit BaseFeature() = default;
+    [[nodiscard]] const std::vector<std::string>& get_or_features() const;
 
-    explicit BaseFeature(BAASConfig* config);
+    [[nodiscard]] bool is_primitive() const;
 
-    virtual ~BaseFeature();
+    [[nodiscard]] bool has_and_feature() const;
 
-    [[nodiscard]] inline bool is_primitive() const
-    {
-        return _is_primitive;
-    }
+    [[nodiscard]] bool has_or_feature() const;
 
-    std::vector<BaseFeature*> get_and_feature_ptr();
+    virtual void show() const;
 
-    std::vector<BaseFeature*> get_or_feature_ptr();
-
-    inline bool has_and_feature() {
-        return !and_feature_ptr.empty();
-    }
-
-    inline bool has_or_feature() {
-        return !or_feature_ptr.empty();
-    }
-
-    virtual void show();
-
-    // compare func
     virtual bool appear(
-            const BAAS* baas,
-            BAASConfig& output
-    );
+            const FeatureContext& context,
+            FeatureMatchResult& output
+    ) const;
 
-    // used to judge the compare order of feature
+    virtual double self_average_cost(const FeatureContext& context) const;
 
-    virtual double self_average_cost(
-            const BAAS* baas
-    );
+    [[nodiscard]] double all_average_cost(const FeatureContext& context) const;
 
-    [[nodiscard]] double all_average_cost(
-            const BAAS* baas
-    );
-
-    [[nodiscard]] inline BAASConfig* get_config()
+    [[nodiscard]] inline const BAASConfig& get_config() const
     {
-        return config;
+        return *config;
     }
 
-    inline void set_path(const std::string& _path)
+    inline void set_path(const std::string& feature_path)
     {
-        this->path = _path;
+        this->path = feature_path;
     }
 
-    inline void set_name(const std::string& _name)
+    inline void set_name(const std::string& feature_name)
     {
-        this->name = _name;
+        this->name = feature_name;
     }
 
-    inline const std::string& get_name()
+    [[nodiscard]] inline const std::string& get_name() const
     {
         return name;
     }
 
-    inline const std::string& get_path()
+    [[nodiscard]] inline const std::string& get_path() const
     {
         return path;
     }
 
-    inline int get_feature_type() const
+    [[nodiscard]] inline int get_feature_type() const
     {
         return feature_type;
     }
 
 protected:
+    void _display_basic_info() const;
 
-    inline void _display_basic_info() {
-        BAASGlobalLogger->BAASInfo("is_primitive        : [ " + std::to_string(_is_primitive) + " ]");
-        BAASGlobalLogger->BAASInfo("and_feature_count   : [ " + std::to_string(and_feature_ptr.size()) + " ]");
-        BAASGlobalLogger->BAASInfo("or_feature_count    : [ " + std::to_string(or_feature_ptr.size()) + " ]");
-    }
+    std::vector<std::string> and_features;
 
-    bool _is_primitive;
+    std::vector<std::string> or_features;
 
-    std::vector<BaseFeature*> and_feature_ptr;
+    std::unique_ptr<BAASConfig> config;
 
-    std::vector<BaseFeature*> or_feature_ptr;
+    std::string path;
 
-    BAASConfig* config;
-
-    std::optional<bool> this_round_result;
-
-    std::string path, name;
+    std::string name;
 
     friend class BAASFeature;
 
-    int feature_type;
+    int feature_type = -1;
 };
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_FEATURE_BASEFEATURE_H_
+#endif // BAAS_CPP_FEATURE_BASEFEATURE_H_

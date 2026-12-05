@@ -4,7 +4,8 @@ endif()
 
 set(
         LIB_RAW
-        BAAS_ipc
+        BAAS::ConfigAndResource
+        BAAS::Ipc
         BAAS::OpenCV
         BAAS::ONNXRuntime
         BAAS::nlohmann_json

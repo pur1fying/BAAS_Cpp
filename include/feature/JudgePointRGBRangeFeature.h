@@ -1,41 +1,49 @@
-//
-// Created by pc on 2024/8/13.
-//
+#ifndef BAAS_CPP_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_
+#define BAAS_CPP_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_
 
-#ifndef BAAS_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_
-#define BAAS_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_
+#include <format>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
 
-#include "feature/BaseFeature.h"
+#include <opencv2/opencv.hpp>
+
+#include "BAASExceptions.h"
 #include "BAASImageResource.h"
+#include "feature/BaseFeature.h"
 
 #define BAAS_JUDGE_POINT_RGB_RANGE_FEATURE 2
 
 BAAS_NAMESPACE_BEGIN
 
 class JudgePointRGBRangeFeature : public BaseFeature {
-
 private:
-
-    struct RGBInfo{
+    struct RGBInfo {
         BAASPoint p;
-        cv::Vec3b _min, _max;
+        cv::Vec3b _min;
+        cv::Vec3b _max;
 
         static constexpr auto _p_format = "({:>4},{:>4})";
         static constexpr auto _rgb_format = "({:>3},{:>3},{:>3},{:>3},{:>3},{:>3})";
 
-        [[nodiscard]] std::string get_position() const {
+        [[nodiscard]] std::string get_position() const
+        {
             return std::format(_p_format, p.x, p.y);
         }
-        [[nodiscard]] std::string get_rgb_range() const {
+
+        [[nodiscard]] std::string get_rgb_range() const
+        {
             return std::format(_rgb_format, _min[0], _max[0], _min[1], _max[1], _min[2], _max[2]);
         }
-
     };
 
-    static void _decode_single_rgb_info(const nlohmann::json& j, std::vector<RGBInfo>& out);
+    static void _decode_single_rgb_info(
+            const nlohmann::json& j,
+            std::vector<RGBInfo>& out
+    );
 
 public:
-
     enum Op {
         ALL,
         ANY,
@@ -45,47 +53,33 @@ public:
 
     static const std::map<int, Op> op_map;
 
-    explicit JudgePointRGBRangeFeature(BAASConfig* config);
+    explicit JudgePointRGBRangeFeature(std::unique_ptr<BAASConfig> feature_config);
 
-    void show() override;
+    void show() const override;
 
     bool appear(
-            const BAAS* baas,
-            BAASConfig& output
-    ) override;
+            const FeatureContext& context,
+            FeatureMatchResult& output
+    ) const override;
 
-    [[nodiscard]] double self_average_cost(
-            const BAAS* baas
-    ) override;
+    [[nodiscard]] double self_average_cost(const FeatureContext& context) const override;
 
 private:
-
-    Op _op;
-
-    bool check_around;
-
-    int around_range;
-
-    int feature_direction;
-
+    Op _op = Op::ALL;
+    bool check_around = false;
+    int around_range = 0;
+    int feature_direction = 0;
     std::map<std::string, std::vector<RGBInfo>> rgb_info;
 };
 
-class JudgePointRGBRangeFeatureError : public std::exception {
-
+class JudgePointRGBRangeFeatureError : public BAASException {
 public:
-
-    explicit JudgePointRGBRangeFeatureError(const std::string& message) : message(message) {}
-
-    [[nodiscard]] const char* what() const noexcept override
+    explicit JudgePointRGBRangeFeatureError(const std::string& message)
+        : BAASException(message)
     {
-        return message.c_str();
     }
-
-private:
-
-    std::string message;
 };
 
 BAAS_NAMESPACE_END
-#endif //BAAS_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_
+
+#endif // BAAS_CPP_FEATURE_JUDGEPOINTRGBRANGEFEATURE_H_

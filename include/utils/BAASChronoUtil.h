@@ -2,9 +2,10 @@
 // Created by pc on 2025/6/8.
 //
 
-#ifndef BAAS_UTILS_BAASCHRONOUTIL_H_
-#define BAAS_UTILS_BAASCHRONOUTIL_H_
+#ifndef BAAS_CPP_UTILS_BAASCHRONOUTIL_H_
+#define BAAS_CPP_UTILS_BAASCHRONOUTIL_H_
 
+#include <chrono>
 #include <thread>
 
 #include "core_defines.h"
@@ -34,4 +35,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_UTILS_BAASCHRONOUTIL_H_
+#endif // BAAS_CPP_UTILS_BAASCHRONOUTIL_H_

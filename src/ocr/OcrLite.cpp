@@ -1,358 +1,404 @@
-#include <string>
-
 #include "ocr/OcrLite.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <utility>
+#include <vector>
+
 #include "ocr/OcrUtils.h"
-#include "ocr/BAASOCR.h"
-using namespace cv;
-using namespace std;
 
 BAAS_NAMESPACE_BEGIN
 
-OcrLite::OcrLite() {}
-
-OcrLite::~OcrLite()
-{
-
-}
-
+namespace {
 
 cv::Mat makePadding(
-        cv::Mat &src,
-        const int padding
+        const cv::Mat& src,
+        int padding
 )
 {
-    if (padding <= 0) return src;
-    cv::Scalar paddingScalar = {255, 255, 255};
+    if (padding <= 0) {
+        return src.clone();
+    }
+    const cv::Scalar paddingScalar = {255, 255, 255};
     cv::Mat paddingSrc;
-    cv::copyMakeBorder(src, paddingSrc, padding, padding, padding, padding, cv::BORDER_ISOLATED, paddingScalar);
+    cv::copyMakeBorder(
+            src,
+            paddingSrc,
+            padding,
+            padding,
+            padding,
+            padding,
+            cv::BORDER_ISOLATED,
+            paddingScalar
+    );
     return paddingSrc;
 }
 
-OcrResult OcrLite::detectImageBytes(
-        const uint8_t *data,
-        const long dataLength,
-        const int grey,
-        const int padding,
-        const int maxSideLen,
-        float boxScoreThresh,
-        float boxThresh,
-        float unClipRatio,
-        bool doAngle,
-        bool mostAngle
+std::vector<TextBox> run_db_net(
+        const DbNet* db_net,
+        cv::Mat src,
+        ScaleParam scale,
+        float box_score_thresh,
+        float box_thresh,
+        float un_clip_ratio
 )
 {
-    std::vector<uint8_t> vecData(data, data + dataLength);
-    cv::Mat originSrc = cv::imdecode(vecData, grey == 1 ? cv::IMREAD_GRAYSCALE : cv::IMREAD_COLOR);//default : BGR
-    OcrResult result;
-    result = detect(
-            originSrc, padding, maxSideLen,
-            boxScoreThresh, boxThresh, unClipRatio, doAngle, mostAngle
-    );
-    return result;
+    return db_net->getTextBoxes(src, scale, box_score_thresh, box_thresh, un_clip_ratio);
+}
 
+std::vector<Angle> run_angle_net(
+        const AngleNet* angle_net,
+        std::vector<cv::Mat> part_images,
+        bool do_angle,
+        bool most_angle
+)
+{
+    return angle_net->getAngles(part_images, do_angle, most_angle);
+}
+
+std::vector<TextLine> run_crnn_lines_with_candidates(
+        const CrnnNet* crnn_net,
+        std::vector<cv::Mat> part_images,
+        std::vector<std::string> candidates
+)
+{
+    return crnn_net->getTextLines(part_images, candidates);
+}
+
+std::vector<TextLine> run_crnn_lines(
+        const CrnnNet* crnn_net,
+        std::vector<cv::Mat> part_images
+)
+{
+    return crnn_net->getTextLines(part_images);
+}
+
+TextLine run_crnn_single_with_indexes(
+        const CrnnNet* crnn_net,
+        cv::Mat src,
+        std::vector<std::size_t> enabled_indexes
+)
+{
+    return crnn_net->getTextLine(src, enabled_indexes);
+}
+
+TextLine run_crnn_single(
+        const CrnnNet* crnn_net,
+        cv::Mat src
+)
+{
+    return crnn_net->getTextLine(src);
+}
+
+} // namespace
+
+void OcrLite::set_nets(
+        std::shared_ptr<DbNet> db_net,
+        std::shared_ptr<AngleNet> angle_net,
+        std::shared_ptr<CrnnNet> crnn_net
+)
+{
+    dbNet = std::move(db_net);
+    angleNet = std::move(angle_net);
+    crnnNet = std::move(crnn_net);
+}
+
+void OcrLite::release_nets() noexcept
+{
+    dbNet.reset();
+    angleNet.reset();
+    crnnNet.reset();
+}
+
+std::string OcrLite::db_model_key() const
+{
+    return dbNet ? dbNet->getModelPath().string() : std::string();
+}
+
+std::string OcrLite::angle_model_key() const
+{
+    return angleNet ? angleNet->getModelPath().string() : std::string();
+}
+
+std::string OcrLite::crnn_model_key() const
+{
+    return crnnNet ? crnnNet->get_joined_path() : std::string();
+}
+
+OcrResult OcrLite::detectImageBytes(
+        const std::uint8_t* data,
+        long dataLength,
+        int grey,
+        int padding_val,
+        int max_side_len,
+        float box_score_thresh,
+        float box_thresh,
+        float un_clip_ratio,
+        bool do_angle,
+        bool most_angle
+) const
+{
+    std::vector<std::uint8_t> vecData(data, data + dataLength);
+    cv::Mat originSrc = cv::imdecode(vecData, grey == 1 ? cv::IMREAD_GRAYSCALE : cv::IMREAD_COLOR);
+    return detect(
+            originSrc,
+            padding_val,
+            max_side_len,
+            box_score_thresh,
+            box_thresh,
+            un_clip_ratio,
+            do_angle,
+            most_angle
+    );
 }
 
 OcrResult OcrLite::detectBitmap(
-        uint8_t *bitmapData,
+        std::uint8_t* bitmapData,
         int width,
         int height,
         int channels,
-        int padding,
-        int maxSideLen,
-        float boxScoreThresh,
-        float boxThresh,
-        float unClipRatio,
-        bool doAngle,
-        bool mostAngle
-)
+        int padding_val,
+        int max_side_len,
+        float box_score_thresh,
+        float box_thresh,
+        float un_clip_ratio,
+        bool do_angle,
+        bool most_angle
+) const
 {
-
-    auto *originSrc = new cv::Mat(height, width, CV_8UC(channels), bitmapData);
+    cv::Mat rawBitmap(height, width, CV_8UC(channels), bitmapData);
+    cv::Mat originSrc;
     if (channels > 3) {
-        cv::cvtColor(*originSrc, *originSrc, cv::COLOR_RGBA2BGR);
+        cv::cvtColor(rawBitmap, originSrc, cv::COLOR_RGBA2BGR);
     } else if (channels == 3) {
-        cv::cvtColor(*originSrc, *originSrc, cv::COLOR_RGB2BGR);
+        cv::cvtColor(rawBitmap, originSrc, cv::COLOR_RGB2BGR);
+    } else {
+        originSrc = rawBitmap.clone();
     }
-    OcrResult result;
-    result = detect(
-            *originSrc, padding, maxSideLen,
-            boxScoreThresh, boxThresh, unClipRatio, doAngle, mostAngle
+    return detect(
+            originSrc,
+            padding_val,
+            max_side_len,
+            box_score_thresh,
+            box_thresh,
+            un_clip_ratio,
+            do_angle,
+            most_angle
     );
-    return result;
 }
 
 void OcrLite::get_text_boxes(
-        const cv::Mat &img,
-        std::vector<TextBox> &result
-)
+        const cv::Mat& img,
+        std::vector<TextBox>& result
+) const
 {
     cv::Mat originSrc = img;
-    int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
-    int resize;
-    if (maxSideLen <= 0 || maxSideLen > originMaxSide) {
-        resize = originMaxSide;
-    } else {
-        resize = maxSideLen;
-    }
+    const int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
+    int resize = (maxSideLen <= 0 || maxSideLen > originMaxSide) ? originMaxSide : maxSideLen;
     resize += 2 * padding;
-    cv::Rect paddingRect(padding, padding, originSrc.cols, originSrc.rows);
     cv::Mat paddingSrc = makePadding(originSrc, padding);
     ScaleParam scale = getScaleParam(paddingSrc, resize);
     result = dbNet->getTextBoxes(paddingSrc, scale, boxScoreThresh, boxThresh, unClipRatio);
-    for (auto &textBox: result) {
-        for (auto &point: textBox.boxPoint) {
-            point.x = (std::min)((std::max)(int(point.x - padding), 0), originSrc.cols - 1);
-            point.y = (std::min)((std::max)(int(point.y - padding), 0), originSrc.rows - 1);
+    for (auto& textBox : result) {
+        for (auto& point : textBox.boxPoint) {
+            point.x = (std::min)((std::max)(point.x - padding, 0), originSrc.cols - 1);
+            point.y = (std::min)((std::max)(point.y - padding, 0), originSrc.rows - 1);
         }
     }
 }
 
-
 OcrResult OcrLite::detect(
-        const cv::Mat &mat,
-        int padding,
-        int maxSideLen,
-        float boxScoreThresh,
-        float boxThresh,
-        float unClipRatio,
-        bool doAngle,
-        bool mostAngle,
-        const std::vector<std::string> &candidates
-)
+        const cv::Mat& mat,
+        int padding_val,
+        int max_side_len,
+        float box_score_thresh,
+        float box_thresh,
+        float un_clip_ratio,
+        bool do_angle,
+        bool most_angle,
+        const std::vector<std::string>& candidates,
+        ThreadPool* pool
+) const
 {
     cv::Mat originSrc = mat;
-    int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
-    int resize;
-    if (maxSideLen <= 0 || maxSideLen > originMaxSide) {
-        resize = originMaxSide;
-    } else {
-        resize = maxSideLen;
-    }
-    resize += 2 * padding;
-    cv::Rect paddingRect(padding, padding, originSrc.cols, originSrc.rows);
-    cv::Mat paddingSrc = makePadding(originSrc, padding);
+    const int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
+    int resize = (max_side_len <= 0 || max_side_len > originMaxSide) ? originMaxSide : max_side_len;
+    resize += 2 * padding_val;
+    cv::Rect paddingRect(padding_val, padding_val, originSrc.cols, originSrc.rows);
+    cv::Mat paddingSrc = makePadding(originSrc, padding_val);
     ScaleParam scale = getScaleParam(paddingSrc, resize);
-    OcrResult result;
-    result = detect(
+    return detect_padded(
             paddingSrc,
             paddingRect,
             scale,
-            boxScoreThresh,
-            boxThresh,
-            unClipRatio,
-            doAngle,
-            mostAngle,
-            candidates
+            box_score_thresh,
+            box_thresh,
+            un_clip_ratio,
+            do_angle,
+            most_angle,
+            candidates,
+            pool
     );
-    return result;
 }
 
 void OcrLite::ocr_for_single_line(
-        const cv::Mat &img,
-        TextLine &text,
-        const vector<string> &candidates
-)
+        const cv::Mat& img,
+        TextLine& text,
+        const std::vector<std::string>& candidates,
+        ThreadPool* pool
+) const
 {
-    double startCrnnTime = getCurrentTime();
+    const double startCrnnTime = getCurrentTime();
     if (candidates.empty()) {
-        if (BAASOCR::thread_pool_enabled) {
-            text = BAASOCR::pool->submit(
-                    submit_getTextLine,
-                    crnnNet.get(),
-                    img
-            ).get();
-        }
-        else {
+        if (pool != nullptr) {
+            text = pool->submit(run_crnn_single, crnnNet.get(), img).get();
+        } else {
             text = crnnNet->getTextLine(img);
         }
-    }
-    else {
-        std::vector<size_t> enabledIndexes;
+    } else {
+        std::vector<std::size_t> enabledIndexes;
         crnnNet->getTextIndexes(candidates, enabledIndexes);
-        if (BAASOCR::thread_pool_enabled) {
-            text = BAASOCR::pool->submit(
-                    submit_getTextLine_withEnabledIndexes,
-                    crnnNet.get(),
-                    img,
-                    enabledIndexes
-            ).get();
-        }
-        else {
+        if (pool != nullptr) {
+            text = pool->submit(run_crnn_single_with_indexes, crnnNet.get(), img, enabledIndexes).get();
+        } else {
             text = crnnNet->getTextLine(img, enabledIndexes);
         }
     }
     text.time = getCurrentTime() - startCrnnTime;
-
 }
 
 std::vector<cv::Mat> OcrLite::getPartImages(
-        cv::Mat &src,
-        std::vector<TextBox> &textBoxes
-)
+        const cv::Mat& src,
+        const std::vector<TextBox>& textBoxes
+) const
 {
     std::vector<cv::Mat> partImages;
-    for (size_t i = 0; i < textBoxes.size(); ++i) {
-        cv::Mat partImg = getRotateCropImage(src, textBoxes[i].boxPoint);
-        partImages.emplace_back(partImg);
+    partImages.reserve(textBoxes.size());
+    for (const auto& box : textBoxes) {
+        partImages.emplace_back(getRotateCropImage(src, box.boxPoint));
     }
     return partImages;
 }
 
-OcrResult OcrLite::detect(
-        cv::Mat &src,
-        cv::Rect &originRect,
-        ScaleParam &scale,
-        float boxScoreThresh,
-        float boxThresh,
-        float unClipRatio,
-        bool doAngle,
-        bool mostAngle,
-        const std::vector<std::string> &candidates
-)
+OcrResult OcrLite::detect_padded(
+        cv::Mat& src,
+        const cv::Rect& originRect,
+        const ScaleParam& scale,
+        float box_score_thresh,
+        float box_thresh,
+        float un_clip_ratio,
+        bool do_angle,
+        bool most_angle,
+        const std::vector<std::string>& candidates,
+        ThreadPool* pool
+) const
 {
-    //   dbNet getTextBoxes
-    double startTime = getCurrentTime();
+    const double startTime = getCurrentTime();
     std::vector<TextBox> textBoxes;
-    if (BAASOCR::thread_pool_enabled) {
-        textBoxes = BAASOCR::pool->submit(
-                submit_getTextBoxes,
+    if (pool != nullptr) {
+        textBoxes = pool->submit(
+                run_db_net,
                 dbNet.get(),
                 src,
                 scale,
-                boxScoreThresh,
-                boxThresh,
-                unClipRatio
+                box_score_thresh,
+                box_thresh,
+                un_clip_ratio
         ).get();
+    } else {
+        textBoxes = dbNet->getTextBoxes(src, scale, box_score_thresh, box_thresh, un_clip_ratio);
     }
-    else {
-        textBoxes = dbNet->getTextBoxes(src, scale, boxScoreThresh, boxThresh, unClipRatio);
-    }
 
-
-    double endDbNetTime = getCurrentTime();
-    double dbNetTime = endDbNetTime - startTime;
-
-    //---------- getPartImages ----------
+    const double dbNetTime = getCurrentTime() - startTime;
     std::vector<cv::Mat> partImages = getPartImages(src, textBoxes);
 
-    // AngleNet get angles
     std::vector<Angle> angles;
-    if (BAASOCR::thread_pool_enabled) {
-        angles = BAASOCR::pool->submit(
-                submit_getAngles,
+    if (pool != nullptr) {
+        angles = pool->submit(
+                run_angle_net,
                 angleNet.get(),
                 partImages,
-                doAngle,
-                mostAngle
+                do_angle,
+                most_angle
         ).get();
-    }
-    else {
-        angles = angleNet->getAngles(partImages, doAngle, mostAngle);
+    } else {
+        angles = angleNet->getAngles(partImages, do_angle, most_angle);
     }
 
-    //Rotate partImgs
-    for (size_t i = 0; i < partImages.size(); ++i) {
+    for (std::size_t i = 0; i < partImages.size(); ++i) {
         if (angles[i].index == 1) {
             partImages.at(i) = matRotateClockWise180(partImages[i]);
         }
     }
 
-    // CrnnNet get textlines
     std::vector<TextLine> textLines;
-
     if (!candidates.empty()) {
-        if (BAASOCR::thread_pool_enabled) {
-            textLines = BAASOCR::pool->submit(
-                    submit_getTextLines_withCandidates,
+        if (pool != nullptr) {
+            textLines = pool->submit(
+                    run_crnn_lines_with_candidates,
                     crnnNet.get(),
                     partImages,
                     candidates
             ).get();
-        }
-        else {
+        } else {
             textLines = crnnNet->getTextLines(partImages, candidates);
         }
-    }
-    else {
-        if (BAASOCR::thread_pool_enabled) {
-            textLines = BAASOCR::pool->submit(
-                    submit_getTextLines,
+    } else {
+        if (pool != nullptr) {
+            textLines = pool->submit(
+                    run_crnn_lines,
                     crnnNet.get(),
                     partImages
             ).get();
-        }
-        else {
+        } else {
             textLines = crnnNet->getTextLines(partImages);
         }
     }
 
     std::vector<TextBlock> textBlocks;
-    for (size_t i = 0; i < textLines.size(); ++i) {
-        std::vector<cv::Point> boxPoint = std::vector<cv::Point>(4);
-        int padding = originRect.x;//padding conversion
+    textBlocks.reserve(textLines.size());
+    const int pad = originRect.x;
+    for (std::size_t i = 0; i < textLines.size(); ++i) {
+        std::vector<cv::Point> boxPoint(4);
         boxPoint[0] = cv::Point(
-                std::max(textBoxes[i].boxPoint[0].x - padding, 0),
-                std::max(textBoxes[i].boxPoint[0].y - padding, 0)
-                );
+                (std::max)(textBoxes[i].boxPoint[0].x - pad, 0),
+                (std::max)(textBoxes[i].boxPoint[0].y - pad, 0)
+        );
         boxPoint[1] = cv::Point(
-                std::min(textBoxes[i].boxPoint[1].x - padding, src.cols - 1),
-                std::max(textBoxes[i].boxPoint[1].y - padding, 0)
-                );
+                (std::min)(textBoxes[i].boxPoint[1].x - pad, src.cols - 1),
+                (std::max)(textBoxes[i].boxPoint[1].y - pad, 0)
+        );
         boxPoint[2] = cv::Point(
-                std::min(textBoxes[i].boxPoint[2].x - padding, src.cols - 1),
-                std::min(textBoxes[i].boxPoint[2].y - padding, src.rows - 1)
-                );
+                (std::min)(textBoxes[i].boxPoint[2].x - pad, src.cols - 1),
+                (std::min)(textBoxes[i].boxPoint[2].y - pad, src.rows - 1)
+        );
         boxPoint[3] = cv::Point(
-                std::max(textBoxes[i].boxPoint[3].x - padding, 0),
-                std::min(textBoxes[i].boxPoint[3].y - padding, src.rows - 1)
-                );
-        TextBlock textBlock{
-            boxPoint,
-            textBoxes[i].score,
-            angles[i].index,
-            angles[i].score,
-            angles[i].time,
-            textLines[i].text,
-            textLines[i].charScores,
-            textLines[i].time
-        };
-        textBlocks.emplace_back(textBlock);
+                (std::max)(textBoxes[i].boxPoint[3].x - pad, 0),
+                (std::min)(textBoxes[i].boxPoint[3].y - pad, src.rows - 1)
+        );
+        textBlocks.push_back(TextBlock{
+                std::move(boxPoint),
+                textBoxes[i].score,
+                angles[i].index,
+                angles[i].score,
+                angles[i].time,
+                textLines[i].text,
+                textLines[i].charScores,
+                textLines[i].time
+        });
     }
 
-    double endTime = getCurrentTime();
-    cv::Mat textBoxImg;
+    const double endTime = getCurrentTime();
     std::string strRes;
-    for (auto &textBlock: textBlocks) {
-        if (textBlock.text.empty())
+    for (const auto& textBlock : textBlocks) {
+        if (textBlock.text.empty()) {
             continue;
+        }
         strRes.append(textBlock.text);
         strRes.append("\n");
     }
 
-    double fullTime = endTime - startTime;
-    return OcrResult{dbNetTime, textBlocks, fullTime, strRes};
-}
-
-void OcrLite::get_net(
-        const std::filesystem::path &detPath,
-        const std::filesystem::path &clsPath,
-        const std::filesystem::path &recPath,
-        const std::filesystem::path &keysPath,
-        int gpu_id,
-        int num_thread,
-        bool enable_cpu_memory_arena
-)
-{
-    dbNet    = DbNet::get_net(detPath, gpu_id, num_thread, enable_cpu_memory_arena);
-    angleNet = AngleNet::get_net(clsPath, gpu_id, num_thread, enable_cpu_memory_arena);
-    crnnNet  = CrnnNet::get_net(recPath, keysPath, gpu_id, num_thread, enable_cpu_memory_arena);
-
-    BAASGlobalLogger->BAASInfo("DBNet    : " + detPath.string());   
-    BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(dbNet.use_count()));
-    BAASGlobalLogger->BAASInfo("AngleNet : " + clsPath.string());
-    BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(angleNet.use_count()));
-    BAASGlobalLogger->BAASInfo("CrnnNet  : " + recPath.string());
-    BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(crnnNet.use_count()));
+    return OcrResult{dbNetTime, std::move(textBlocks), endTime - startTime, std::move(strRes)};
 }
 
 BAAS_NAMESPACE_END

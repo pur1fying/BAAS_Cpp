@@ -1,145 +1,422 @@
-//
-// Created by pc on 2024/10/27.
-//
-
 #include "ocr/BAASOCR.h"
 
-#include <set>
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <utility>
 
-#include "ocr/OcrUtils.h"
 #include "BAASGlobals.h"
-#include "config/BAASStaticConfig.h"
 #include "config/BAASGlobalSetting.h"
+#include "config/BAASStaticConfig.h"
+#include "ocr/OcrUtils.h"
+#include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
+namespace {
 
-BAASOCR *BAASOCR::instance = nullptr;
-
-std::vector<std::string> BAASOCR::valid_languages;
-
-std::unique_ptr<ThreadPool> BAASOCR::pool;
-
-std::vector<DbNet*> BAASOCR::uninited_dbnet;
-
-std::vector<AngleNet*> BAASOCR::uninited_anglenet;
-
-std::vector<CrnnNet*> BAASOCR::uninited_crnnnet;
-
-bool BAASOCR::thread_pool_enabled = false;
-
-std::string BAASOCR::REGEX_UTF8PATTERN = R"(([\x00-\x7F]|[\xC0-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF7][\x80-\xBF]{3}))";
-
-BAASOCR *baas_ocr = nullptr;
-
-BAASOCR *BAASOCR::get_instance()
+std::size_t utf8_sequence_length(unsigned char lead) noexcept
 {
-    if (instance == nullptr) {
-        instance = new BAASOCR();
+    if (lead <= 0x7FU) {
+        return 1;
     }
+    if (lead >= 0xC0U && lead <= 0xDFU) {
+        return 2;
+    }
+    if (lead >= 0xE0U && lead <= 0xEFU) {
+        return 3;
+    }
+    if (lead >= 0xF0U && lead <= 0xF7U) {
+        return 4;
+    }
+    return 0;
+}
+
+bool is_utf8_continuation(unsigned char byte) noexcept
+{
+    return (byte & 0xC0U) == 0x80U;
+}
+
+} // namespace
+
+BAASOCR& BAASOCR::shared()
+{
+    static BAASOCR instance;
     return instance;
+}
+
+BAASOCR::~BAASOCR()
+{
+    shutdown();
 }
 
 void BAASOCR::shutdown()
 {
-    if (instance != nullptr) {
-        delete instance;
-        instance = nullptr;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    release_all_locked();
+    disable_thread_pool_locked();
+}
+
+void BAASOCR::enable_thread_pool(unsigned int thread_count)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (pool_ != nullptr) {
+        pool_->shutdown();
+        pool_.reset();
+    }
+    const int worker_count = thread_count > 0 ? static_cast<int>(thread_count) : 1;
+    pool_ = std::make_unique<ThreadPool>(worker_count);
+    pool_->init();
+    thread_pool_enabled_ = true;
+}
+
+void BAASOCR::disable_thread_pool()
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    disable_thread_pool_locked();
+}
+
+void BAASOCR::disable_thread_pool_locked()
+{
+    thread_pool_enabled_ = false;
+    if (pool_ != nullptr) {
+        pool_->shutdown();
+        pool_.reset();
     }
 }
 
-int BAASOCR::init(
-        const std::string &language,
+bool BAASOCR::is_thread_pool_enabled() const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return thread_pool_enabled_ && pool_ != nullptr;
+}
+
+void BAASOCR::update_valid_languages()
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    valid_languages_.clear();
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("OCR Valid Languages");
+    }
+    if (static_config == nullptr) {
+        return;
+    }
+    const auto j = static_config->get<nlohmann::json>("/ocr_model_name", nlohmann::json::object());
+    for (const auto& item : j.items()) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASInfo(item.key());
+        }
+        valid_languages_.push_back(item.key());
+    }
+}
+
+bool BAASOCR::is_valid_language(const std::string& language) const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return std::find(valid_languages_.begin(), valid_languages_.end(), language) != valid_languages_.end();
+}
+
+bool BAASOCR::language_inited(const std::string& language) const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return ocr_map_.find(language) != ocr_map_.end();
+}
+
+int BAASOCR::init_single_locked(
+        const std::string& language,
         int gpu_id,
         int num_thread,
-        bool enable_cpu_memory_arena
-        )
-/*
- * 0 : invalid language
- * 1 : success
- * 2 : already inited
- */
+        bool enable_cpu_memory_arena,
+        PendingModelBatch& pending
+)
 {
-    auto it = ocr_map.find(language);
-    if (it != ocr_map.end()) {
-        BAASGlobalLogger->BAASInfo("Ocr [ " + language + " ] already inited");
+    if (ocr_map_.find(language) != ocr_map_.end()) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASInfo("Ocr [ " + language + " ] already inited");
+        }
         return 2;
     }
 
-    if (std::find(valid_languages.begin(), valid_languages.end(), language) == valid_languages.end()) {
-        BAASGlobalLogger->BAASError("Invalid language : " + language);
+    if (std::find(valid_languages_.begin(), valid_languages_.end(), language) == valid_languages_.end()) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("Invalid language : " + language);
+        }
         return 0;
     }
 
-    std::string key = "/ocr_model_name/" + language + "/";
-    std::string det = static_config->getString(key + "det", "");
-    std::string cls = static_config->getString(key + "cls", "");
-    std::string rec = static_config->getString(key + "rec", "");
-    std::string keys = static_config->getString(key + "dict", "");
+    const std::string key = "/ocr_model_name/" + language + "/";
+    const std::string det = static_config->getString(key + "det", "");
+    const std::string cls = static_config->getString(key + "cls", "");
+    const std::string rec = static_config->getString(key + "rec", "");
+    const std::string dict = static_config->getString(key + "dict", "");
 
-    auto ocr = new OcrLite();
-    BAASGlobalLogger->sub_title("OCR Init");
-    BAASGlobalLogger->BAASInfo("language: " + language);
-    BAASGlobalLogger->BAASInfo("Det     : " + det);
-    BAASGlobalLogger->BAASInfo("Cls     : " + cls);
-    BAASGlobalLogger->BAASInfo("Rec     : " + rec);
-    BAASGlobalLogger->BAASInfo("Key     : " + keys);
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("OCR Init");
+        BAASGlobalLogger->BAASInfo("language: " + language);
+        BAASGlobalLogger->BAASInfo("Det     : " + det);
+        BAASGlobalLogger->BAASInfo("Cls     : " + cls);
+        BAASGlobalLogger->BAASInfo("Rec     : " + rec);
+        BAASGlobalLogger->BAASInfo("Key     : " + dict);
+        BAASGlobalLogger->BAASInfo("GPU ID      : " + std::to_string(gpu_id));
+        BAASGlobalLogger->BAASInfo("Num Thread  : " + std::to_string(num_thread));
+        BAASGlobalLogger->BAASInfo("Memory Pool : " + std::to_string(enable_cpu_memory_arena));
+    }
 
+    const std::filesystem::path det_full = BAAS_OCR_MODEL_DIR / det;
+    const std::filesystem::path cls_full = BAAS_OCR_MODEL_DIR / cls;
+    const std::filesystem::path rec_full = BAAS_OCR_MODEL_DIR / rec;
+    const std::filesystem::path dict_full = BAAS_OCR_MODEL_DIR / dict;
+    const std::string rec_joined = CrnnNet::model_key_joined_path(rec_full, dict_full);
 
-    BAASGlobalLogger->BAASInfo("GPU ID      : " + std::to_string(gpu_id));
-    BAASGlobalLogger->BAASInfo("Num Thread  : " + std::to_string(num_thread));
-    BAASGlobalLogger->BAASInfo("Memory Pool : " + std::to_string(enable_cpu_memory_arena));
+    auto [db_net, db_created] = db_cache_.get_or_create(det_full.string(), [&]() {
+        auto net = std::make_shared<DbNet>();
+        net->configure(det_full, gpu_id, num_thread, enable_cpu_memory_arena);
+        return net;
+    });
+    if (db_created) {
+        pending.db_nets.push_back(db_net);
+    } else if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo("Det Already Inited");
+    }
 
-    ocr->get_net(
-            det,
-            cls,
-            rec,
-            keys,
-            gpu_id,
-            num_thread,
-            enable_cpu_memory_arena
-        );
+    auto [angle_net, angle_created] = angle_cache_.get_or_create(cls_full.string(), [&]() {
+        auto net = std::make_shared<AngleNet>();
+        net->configure(cls_full, gpu_id, num_thread, enable_cpu_memory_arena);
+        return net;
+    });
+    if (angle_created) {
+        pending.angle_nets.push_back(angle_net);
+    } else if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo("Cls Already Inited");
+    }
 
-    ocr_map[language] = ocr;
+    auto [crnn_net, crnn_created] = crnn_cache_.get_or_create(rec_joined, [&]() {
+        auto net = std::make_shared<CrnnNet>();
+        net->configure(rec_full, dict_full, gpu_id, num_thread, enable_cpu_memory_arena);
+        return net;
+    });
+    if (crnn_created) {
+        pending.crnn_nets.push_back(crnn_net);
+    } else if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo("Rec Already Inited");
+    }
+
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->BAASInfo("DBNet    : " + det);
+        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(db_net.use_count()));
+        BAASGlobalLogger->BAASInfo("AngleNet : " + cls);
+        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(angle_net.use_count()));
+        BAASGlobalLogger->BAASInfo("CrnnNet  : " + rec);
+        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(crnn_net.use_count()));
+    }
+
+    auto ocr_lite = std::make_unique<OcrLite>();
+    ocr_lite->set_nets(std::move(db_net), std::move(angle_net), std::move(crnn_net));
+    ocr_map_[language] = std::move(ocr_lite);
     return 1;
 }
 
-void BAASOCR::get_text_boxes(
-        const std::string &language,
-        const cv::Mat &img,
-        std::vector<TextBox> &result
+std::vector<int> BAASOCR::init(
+        const std::vector<std::string>& languages,
+        std::optional<int> gpu_id,
+        std::optional<int> num_thread,
+        std::optional<bool> enable_cpu_memory_arena
 )
 {
-    auto res = ocr_map.find(language);
-    if (res == ocr_map.end()) {
-        BAASGlobalLogger->BAASError("OCR for " + language + " not init");
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!gpu_id.has_value()) {
+        gpu_id = global_setting != nullptr ? global_setting->ocr_gpu_id() : -1;
+    }
+    if (!num_thread.has_value()) {
+        num_thread = global_setting != nullptr ? global_setting->ocr_num_thread() : 4;
+    }
+    if (!enable_cpu_memory_arena.has_value()) {
+        enable_cpu_memory_arena =
+                global_setting != nullptr ? global_setting->ocr_enable_cpu_memory_arena() : false;
+    }
+
+    PendingModelBatch pending;
+    std::vector<std::string> newly_added_languages;
+    std::vector<int> res;
+    res.reserve(languages.size());
+
+    for (const auto& lang : languages) {
+        const int code = init_single_locked(
+                lang,
+                *gpu_id,
+                *num_thread,
+                *enable_cpu_memory_arena,
+                pending
+        );
+        if (code == 1) {
+            newly_added_languages.push_back(lang);
+        }
+        res.push_back(code);
+    }
+
+    try {
+        if (thread_pool_enabled_ && pool_ != nullptr) {
+            std::vector<std::future<void>> tasks;
+            tasks.reserve(
+                    pending.db_nets.size() + pending.angle_nets.size() + pending.crnn_nets.size()
+            );
+            for (const auto& net : pending.db_nets) {
+                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+            }
+            for (const auto& net : pending.angle_nets) {
+                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+            }
+            for (const auto& net : pending.crnn_nets) {
+                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+            }
+            for (auto& task : tasks) {
+                task.get();
+            }
+        } else {
+            for (const auto& net : pending.db_nets) {
+                net->initModel();
+            }
+            for (const auto& net : pending.angle_nets) {
+                net->initModel();
+            }
+            for (const auto& net : pending.crnn_nets) {
+                net->initModel();
+            }
+        }
+    } catch (...) {
+        for (const auto& lang : newly_added_languages) {
+            ocr_map_.erase(lang);
+        }
+        pending.db_nets.clear();
+        pending.angle_nets.clear();
+        pending.crnn_nets.clear();
+        db_cache_.try_release_all();
+        angle_cache_.try_release_all();
+        crnn_cache_.try_release_all();
+        throw;
+    }
+
+    return res;
+}
+
+bool BAASOCR::release_single_locked(const std::string& language)
+{
+    auto it = ocr_map_.find(language);
+    if (it == ocr_map_.end()) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("Language " + language + " not exist.");
+        }
+        return false;
+    }
+
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("OCR Release : " + language);
+    }
+
+    const std::string db_key = it->second->db_model_key();
+    const std::string angle_key = it->second->angle_model_key();
+    const std::string crnn_key = it->second->crnn_model_key();
+
+    it->second->release_nets();
+    ocr_map_.erase(it);
+
+    if (!db_key.empty()) {
+        db_cache_.try_release(db_key);
+    }
+    if (!angle_key.empty()) {
+        angle_cache_.try_release(angle_key);
+    }
+    if (!crnn_key.empty()) {
+        crnn_cache_.try_release(crnn_key);
+    }
+    return true;
+}
+
+bool BAASOCR::release(const std::string& language)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    return release_single_locked(language);
+}
+
+std::vector<bool> BAASOCR::release(const std::vector<std::string>& languages)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    std::vector<bool> res;
+    res.reserve(languages.size());
+    for (const auto& lang : languages) {
+        res.push_back(release_single_locked(lang));
+    }
+    return res;
+}
+
+void BAASOCR::release_all_locked()
+{
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->sub_title("OCR Lite Release All");
+    }
+    for (auto& [lang, ocr_lite] : ocr_map_) {
+        if (ocr_lite != nullptr) {
+            ocr_lite->release_nets();
+        }
+    }
+    ocr_map_.clear();
+    db_cache_.try_release_all();
+    angle_cache_.try_release_all();
+    crnn_cache_.try_release_all();
+}
+
+void BAASOCR::release_all()
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    release_all_locked();
+}
+
+void BAASOCR::get_text_boxes(
+        const std::string& language,
+        const cv::Mat& img,
+        std::vector<TextBox>& result
+) const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto res = ocr_map_.find(language);
+    if (res == ocr_map_.end()) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("OCR for " + language + " not init");
+        }
         return;
     }
     res->second->get_text_boxes(img, result);
 }
 
-
 void BAASOCR::ocr(
-        const std::string &language,
-        const cv::Mat &img,
-        OcrResult &result,
-        BAASLogger *logger,
-        const std::string &candidates
-)
+        const std::string& language,
+        const cv::Mat& img,
+        OcrResult& result,
+        BAASLogger* logger,
+        const std::string& candidates
+) const
 {
-    auto res = ocr_map.find(language);
-    if (res == ocr_map.end()) {
-        if (logger != nullptr) logger->BAASError("OCR for " + language + " not init");
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto res = ocr_map_.find(language);
+    if (res == ocr_map_.end()) {
+        if (logger != nullptr) {
+            logger->BAASError("OCR for " + language + " not init");
+        }
         return;
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
 
-    if (logger != nullptr and !candidates.empty()) {
+    if (logger != nullptr && !candidates.empty()) {
         std::string temp;
         BAASStringUtil::stringJoin(unique_candidates, "", temp);
         logger->BAASInfo("Ocr Candidates [ " + temp + " ]");
     }
+
+    ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
     result = res->second->detect(
             img,
             res->second->padding,
@@ -149,112 +426,83 @@ void BAASOCR::ocr(
             res->second->unClipRatio,
             res->second->doAngle,
             res->second->mostAngle,
-            unique_candidates
-        );
-
+            unique_candidates,
+            active_pool
+    );
 }
 
 void BAASOCR::ocr_for_single_line(
-        const std::string &language,
-        const cv::Mat &img,
-        TextLine &result,
-        const std::string &log_content,
-        BAASLogger *logger,
-        const std::string &candidates
-)
+        const std::string& language,
+        const cv::Mat& img,
+        TextLine& result,
+        const std::string& log_content,
+        BAASLogger* logger,
+        const std::string& candidates
+) const
 {
-    auto res = ocr_map.find(language);
-    if (res == ocr_map.end()) {
-        if (logger != nullptr) logger->BAASError("OCR language [ " + language + " ] not init.");
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto res = ocr_map_.find(language);
+    if (res == ocr_map_.end()) {
+        if (logger != nullptr) {
+            logger->BAASError("OCR language [ " + language + " ] not init.");
+        }
         return;
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
-    if (logger != nullptr and !candidates.empty()) {
+    if (logger != nullptr && !candidates.empty()) {
         std::string temp;
         BAASStringUtil::stringJoin(unique_candidates, "", temp);
         logger->BAASInfo("Ocr Candidates [ " + temp + " ]");
     }
 
-    res->second->ocr_for_single_line(img, result, unique_candidates);
+    ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
+    res->second->ocr_for_single_line(img, result, unique_candidates, active_pool);
     if (logger != nullptr) {
         std::string log = "Ocr ";
-        if (!log_content.empty()) log += "[ " + log_content + " ] ";
+        if (!log_content.empty()) {
+            log += "[ " + log_content + " ] ";
+        }
         log += " : " + result.text;
         logger->BAASInfo(log);
-        logger->BAASInfo("Time : " + std::to_string(int(result.time)) + "ms");
+        logger->BAASInfo("Time : " + std::to_string(static_cast<int>(result.time)) + "ms");
     }
-}
-
-std::vector<int> BAASOCR::init(
-        const std::vector<std::string> &languages,
-        std::optional<int> gpu_id,
-        std::optional<int> num_thread,
-        std::optional<bool> enable_cpu_memory_arena
-)
-{
-    // use config in global setting
-    if (!gpu_id.has_value())
-        gpu_id = global_setting->ocr_gpu_id();
-    if (!num_thread.has_value())
-        num_thread = global_setting->ocr_num_thread();
-    if (!enable_cpu_memory_arena.has_value())
-        enable_cpu_memory_arena = global_setting->ocr_enable_cpu_memory_arena();
-
-    std::vector<int> res;
-    for (auto &i: languages)
-        res.push_back(
-                init(
-                        i,
-                        gpu_id.value(),
-                        num_thread.value(),
-                        enable_cpu_memory_arena.value()
-                    ));
-
-    std::vector<std::future<void>> threads;
-    if (thread_pool_enabled) {
-        for (auto &i: uninited_dbnet) threads.push_back(pool->submit(OcrLite::submit_dbNet_initModel, i));
-        for (auto &i: uninited_anglenet) threads.push_back(pool->submit(OcrLite::submit_angleNet_initModel, i));
-        for (auto &i: uninited_crnnnet) threads.push_back(pool->submit(OcrLite::submit_crnnNet_initModel, i));
-
-        for (auto &i: threads) i.get();
-        uninited_dbnet.clear();
-        uninited_anglenet.clear();
-        uninited_crnnnet.clear();
-    }
-    else {
-        for (auto &i: uninited_dbnet) i->initModel();
-        for (auto &i: uninited_anglenet) i->initModel();
-        for (auto &i: uninited_crnnnet) i->initModel();
-        uninited_dbnet.clear();
-        uninited_anglenet.clear();
-        uninited_crnnnet.clear();
-    }
-    return res;
 }
 
 void BAASOCR::test_ocr()
 {
-    BAASGlobalLogger->hr("Test OCR");
-    std::filesystem::path path = BAAS_IMAGE_RESOURCE_DIR / "test_images";
-    std::filesystem::path temp;
+    std::vector<std::string> languages;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        languages.reserve(ocr_map_.size());
+        for (const auto& [lang, _] : ocr_map_) {
+            languages.push_back(lang);
+        }
+    }
+
+    if (BAASGlobalLogger != nullptr) {
+        BAASGlobalLogger->hr("Test OCR");
+    }
+    const std::filesystem::path base_path = BAAS_IMAGE_RESOURCE_DIR / "test_images";
     TextLine result;
-    for (auto &i: ocr_map) {
-        temp = path / (i.first + ".png");
+    for (const auto& lang : languages) {
+        const std::filesystem::path temp = base_path / (lang + ".png");
         if (!std::filesystem::exists(temp)) {
-            BAASGlobalLogger->BAASError("File not found : ");
-            BAASGlobalLogger->Path(temp, 3);
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->BAASError("File not found : ");
+                BAASGlobalLogger->Path(temp, 3);
+            }
             continue;
         }
         cv::Mat img = cv::imread(temp.string());
-        ocr_for_single_line(i.first, img, result, i.first, (BAASLogger *) (BAASGlobalLogger));
+        ocr_for_single_line(lang, img, result, lang, BAASGlobalLogger);
     }
 }
 
 void BAASOCR::ocrResult2json(
-        OcrResult &result,
-        nlohmann::json &output,
-        uint8_t options
+        const OcrResult& result,
+        nlohmann::json& output,
+        std::uint8_t options
 )
 {
     output.clear();
@@ -262,22 +510,21 @@ void BAASOCR::ocrResult2json(
     output["full_detection_time"] = result.detectTime;
     output["str_res"] = result.strRes;
     output["text_list"] = nlohmann::json::array();
-    nlohmann::json text;
-    for (auto &textBlock: result.textBlocks) {
-        if (textBlock.text.empty())
+
+    for (const auto& textBlock : result.textBlocks) {
+        if (textBlock.text.empty()) {
             continue;
+        }
+        nlohmann::json text;
         text["text"] = textBlock.text;
-        // angle net info
         if (options & 0b001) {
             text["angle_net"]["index"] = textBlock.angleIndex;
             text["angle_net"]["score"] = textBlock.angleScore;
             text["angle_net"]["time"] = std::round(textBlock.angleTime);
         }
-        // character score
         if (options & 0b010) {
             text["char_scores"] = textBlock.charScores;
         }
-        // position
         if (options & 0b100) {
             text["position"] = nlohmann::json::array();
             text["position"].push_back({textBlock.boxPoint[0].x, textBlock.boxPoint[0].y});
@@ -286,130 +533,47 @@ void BAASOCR::ocrResult2json(
             text["position"].push_back({textBlock.boxPoint[3].x, textBlock.boxPoint[3].y});
         }
         text["crnn_time"] = std::round(textBlock.crnnTime);
-        output["text_list"].push_back(text);
+        output["text_list"].push_back(std::move(text));
     }
 }
 
 void BAASOCR::string_unique_utf8_characters(
-        const std::string &text,
-        std::vector<std::string> &output
+        const std::string& text,
+        std::vector<std::string>& output
 )
 {
-    if (text.empty()) return;
     output.clear();
-    std::vector<std::string> matches;
-    BAASStringUtil::re_find_all(text, REGEX_UTF8PATTERN, matches);
-    for (auto &i: matches) output.push_back(i);
-    sort(output.begin(), output.end());
-    std::set<std::string> unique(output.begin(), output.end());
-    output.assign(unique.begin(), unique.end());
-}
-
-BAASOCR::BAASOCR()
-{
-}
-
-BAASOCR::~BAASOCR()
-{
-    /*
-       1. release all models 
-       2. shut down thread pool 
-       note : if we do not shut down thread pool, operating system will call terminate , process can't exit with code 0 (-6 instead) 
-    */ 
-    release_all();
-    disable_thread_pool();
-}
-
-void BAASOCR::update_valid_languages()
-{
-    BAASGlobalLogger->sub_title("OCR Valid Languages");
-    std::string language;
-    auto j = static_config->get<nlohmann::json>("/ocr_model_name", nlohmann::json());
-    for (auto &i: j.items()) {
-        language = i.key();
-        BAASGlobalLogger->BAASInfo(language);
-        valid_languages.push_back(i.key());
+    if (text.empty()) {
+        return;
     }
-}
 
-bool BAASOCR::is_valid_language(const std::string &language)
-{
-    for (auto& _lang : valid_languages) if(language == _lang) return true;
-    return false;
-}
-
-void BAASOCR::release_all()
-{
-    BAASGlobalLogger->sub_title("OCR Lite Release All");
-    for (auto &i: ocr_map) {
-        i.second->dbNet.reset();
-        i.second->angleNet.reset();
-        i.second->crnnNet.reset();
-        delete i.second;
+    const std::size_t n = text.size();
+    output.reserve(n);
+    std::size_t i = 0;
+    while (i < n) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const std::size_t seq_len = utf8_sequence_length(lead);
+        if (seq_len == 0 || i + seq_len > n) {
+            ++i;
+            continue;
+        }
+        bool valid = true;
+        for (std::size_t k = 1; k < seq_len; ++k) {
+            if (!is_utf8_continuation(static_cast<unsigned char>(text[i + k]))) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            ++i;
+            continue;
+        }
+        output.emplace_back(text.substr(i, seq_len));
+        i += seq_len;
     }
-    DbNet::try_release_all();
-    AngleNet::try_release_all();
-    CrnnNet::try_release_all();
-    ocr_map.clear();
+
+    std::sort(output.begin(), output.end());
+    output.erase(std::unique(output.begin(), output.end()), output.end());
 }
-
-bool BAASOCR::release(const std::string &language)
-{
-    auto it = ocr_map.find(language);
-    if (it == ocr_map.end()) {
-        BAASGlobalLogger->BAASError("Language " + language + " not exist.");
-        return false;
-    }
-    BAASGlobalLogger->sub_title("OCR Release : " + language);
-    std::string key = it->second->dbNet->getModelPath().string();
-    it->second->dbNet.reset();
-    DbNet::try_release_net(key);
-
-    key = it->second->angleNet->getModelPath().string();
-    it->second->angleNet.reset();
-    AngleNet::try_release_net(key);
-
-    key = it->second->crnnNet->get_joined_path().string();
-    it->second->crnnNet.reset();
-    CrnnNet::try_release_net(key);
-
-    ocr_map.erase(it);
-    return true;
-}
-
-std::vector<bool> BAASOCR::release(const std::vector<std::string> &languages)
-{
-    std::vector<bool> res;
-    for (auto &i: languages) res.push_back(release(i));
-    return res;
-}
-
-bool BAASOCR::language_inited(const std::string &language)
-{
-    return ocr_map.find(language) != ocr_map.end();
-}
-
-void BAASOCR::enable_thread_pool(unsigned int thread_count)
-{
-    if (pool != nullptr) {
-        pool->shutdown();
-        pool.reset();
-    }
-    pool = std::make_unique<ThreadPool>(int(thread_count));
-    pool->init();
-    thread_pool_enabled = true;
-}
-
-void BAASOCR::disable_thread_pool()
-{
-    thread_pool_enabled = false;
-    if (pool != nullptr) {
-        pool->shutdown();
-        pool.reset();
-    }
-}
-
-
-
 
 BAAS_NAMESPACE_END

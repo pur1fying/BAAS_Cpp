@@ -2,14 +2,14 @@
 // Created by pc on 2025/6/8.
 //
 
-#ifndef BAAS_UTILS_BAASSYSTEMUTILS_H_
-#define BAAS_UTILS_BAASSYSTEMUTILS_H_
-
-#include "core_defines.h"
+#ifndef BAAS_CPP_UTILS_BAASSYSTEMUTIL_H_
+#define BAAS_CPP_UTILS_BAASSYSTEMUTIL_H_
 
 #include <cstdio>
 #include <string>
 #include <vector>
+
+#include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -45,4 +45,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_UTILS_BAASSYSTEMUTILS_H_
+#endif // BAAS_CPP_UTILS_BAASSYSTEMUTIL_H_

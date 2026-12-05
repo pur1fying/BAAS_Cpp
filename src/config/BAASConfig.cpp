@@ -1,259 +1,249 @@
-//
-// Created by pc on 2024/4/12.
-//
-
-
 #include "config/BAASConfig.h"
 
 #include <fstream>
+#include <iostream>
+#include <vector>
 
 #include "BAASGlobals.h"
-
-using namespace std;
-using json = nlohmann::json;
 
 BAAS_NAMESPACE_BEGIN
 
 BAASConfig::BAASConfig(
-        const json& j,
-        BAASLogger* logger
+        const nlohmann::json& j,
+        BAASLogger* in_logger
 )
+    : logger(in_logger != nullptr ? in_logger : BAASGlobalLogger),
+      config(j)
 {
-    assert(logger != nullptr);
-    this->logger = logger;
-    config = j;
 }
 
 BAASConfig::BAASConfig(
-        const filesystem::path& path,
-        BAASLogger* logger,
+        const std::filesystem::path& file_path,
+        BAASLogger* in_logger,
         bool create
 )
+    : logger(in_logger != nullptr ? in_logger : BAASGlobalLogger),
+      path(file_path)
 {
-    assert(logger != nullptr);
-    this->logger = logger;
-    this->path = path;
-    if (filesystem::exists(path)) {
+    if (std::filesystem::exists(path)) {
         try {
             std::ifstream file(path);
-            config = json::parse(file);
-            BAASGlobalLogger->sub_title("Config Load");
-            BAASGlobalLogger->Path(path);
-        }
-        catch (json::parse_error &e) {
-            logger->BAASError("Config");
-            logger->Path(path, 3);
-            logger->BAASError("parse error : " + string(e.what()));
+            config = nlohmann::json::parse(file);
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->sub_title("Config Load");
+                BAASGlobalLogger->Path(path);
+            }
+        } catch (const nlohmann::json::parse_error& e) {
+            if (logger != nullptr) {
+                logger->BAASError("Config");
+                logger->Path(path, 3);
+                logger->BAASError("parse error : " + std::string(e.what()));
+            }
+            throw ValueError(
+                    "Config parse error in [ " + path.string() + " ] : " + std::string(e.what())
+            );
         }
     } else {
-        logger->sub_title("Config Not Exist");
-        logger->Path(path);
-        if(create) {
-            logger->BAASInfo("Creating new config file.");
+        if (logger != nullptr) {
+            logger->sub_title("Config Not Exist");
+            logger->Path(path);
+        }
+        if (create) {
+            if (logger != nullptr) {
+                logger->BAASInfo("Creating new config file.");
+            }
+            if (path.has_parent_path()) {
+                std::filesystem::create_directories(path.parent_path());
+            }
+            config = nlohmann::json::object();
             std::ofstream ofs(path);
             ofs << "{}";
-            ofs.close();
             return;
         }
-        throw PathError("Config file not exist.");
+        throw PathError("Config file not exist : [ " + path.string() + " ]");
     }
 }
 
-BAASConfig::BAASConfig(const int config_type)
+BAASConfig::BAASConfig(int type_id)
+    : logger(BAASGlobalLogger)
 {
     path = BAAS_PROJECT_DIR / "resource";
-    switch (config_type) {
+    switch (type_id) {
         case CONFIG_TYPE_STATIC_CONFIG:
-            path = path / "static.json";
+            path /= "static.json";
             break;
         case CONFIG_TYPE_DEFAULT_CONFIG:
-            path = path / "default_config.json";
+            path /= "default_config.json";
             break;
         case CONFIG_TYPE_CONFIG_NAME_CHANGE:
-            path = path / "config_name_change.json";
+            path /= "config_name_change.json";
             break;
         case CONFIG_TYPE_DEFAULT_GLOBAL_SETTING:
-            path = path / "global_setting.json";
+            path /= "global_setting.json";
             break;
         default:
-            throw ValueError("Invalid config type : [ " + to_string(config_type) + " ].");
+            throw ValueError("Invalid config type : [ " + std::to_string(type_id) + " ].");
     }
-    if (filesystem::exists(path)) {
+    if (std::filesystem::exists(path)) {
         try {
             std::ifstream file(path);
-            config = json::parse(file);
-            logger = (BAASLogger *) (BAASGlobalLogger);
-            BAASGlobalLogger->sub_title("Config Load");
-            BAASGlobalLogger->Path(path);
-        }
-        catch (json::parse_error& e) {
-            BAASGlobalLogger->BAASError("Config");
-            BAASGlobalLogger->Path(path, 4);
-            BAASGlobalLogger->BAASError("parse error : " + string(e.what()));
-            throw ValueError("Config parse error");
+            config = nlohmann::json::parse(file);
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->sub_title("Config Load");
+                BAASGlobalLogger->Path(path);
+            }
+        } catch (const nlohmann::json::parse_error& e) {
+            if (BAASGlobalLogger != nullptr) {
+                BAASGlobalLogger->BAASError("Config");
+                BAASGlobalLogger->Path(path, 4);
+                BAASGlobalLogger->BAASError("parse error : " + std::string(e.what()));
+            }
+            throw ValueError(
+                    "Config parse error in [ " + path.string() + " ] : " + std::string(e.what())
+            );
         }
     } else {
-        BAASGlobalLogger->sub_title("Config Not Exist");
-        BAASGlobalLogger->Path(path);
-        throw PathError("Config file not exist.");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->sub_title("Config Not Exist");
+            BAASGlobalLogger->Path(path);
+        }
+        throw PathError("Config file not exist : [ " + path.string() + " ]");
     }
 }
 
-BAASConfig::BAASConfig(const filesystem::path& path)
+BAASConfig::BAASConfig(const std::filesystem::path& rel_path)
 {
-    _check_p(path);
+    _check_p(rel_path);
     _init_config();
-    _init_modify_history();
-
-    _preprocess_value();
-    save();
 }
 
-BAASConfig::BAASConfig(const string& path)
+BAASConfig::BAASConfig(const std::string& rel_path)
+    : BAASConfig(std::filesystem::path(rel_path))
 {
-    std::filesystem::path config_path = path;
-    _check_p(config_path);
-    _init_config();
-    _init_modify_history();
-
-    _preprocess_value();
-    save();
 }
 
 void BAASConfig::save()
 {
-    std::ofstream file(path);
-    file << config.dump(4);
-    file.close();
-    save_modify_history();
-}
-
-void BAASConfig::_preprocess(
-        string& jp,
-        nlohmann::json& value
-)
-{
-    switch (value.type()) {
-        case json::value_t::object:
-            for (auto it = value.begin(); it != value.end(); it++) {
-                int jp_len = int(jp.size());
-                jp += '/' + it.key();
-                _preprocess(jp, *it);
-                jp.resize(jp_len);
-            }
-            break;
-        case json::value_t::array:
-            for (auto it = value.begin(); it != value.end(); it++) {
-                int jp_len = int(jp.size());
-                jp += '/' + to_string(it - value.begin());
-                _preprocess(jp, *it);
-                jp.resize(jp_len);
-            }
-            break;
-        case json::value_t::string: {
-            string str = value.template get<string>();
-            if (str.empty()) return;
-            if (str == "true") {
-                value = true;
-                modified.push_back(
-                        {{"op",    "replace"},
-                         {"path",  jp},
-                         {"value", value}}
-                );
-            } else if (str == "false") {
-                value = false;
-                modified.push_back(
-                        {{"op",    "replace"},
-                         {"path",  jp},
-                         {"value", value}}
-                );
-            } else if (str == "None" or str == "null") {
-                value = nullptr;
-                modified.push_back(
-                        {{"op",    "replace"},
-                         {"path",  jp},
-                         {"value", value}}
-                );
-            } else {
-                // try to convert to number
-                if (BAASStringUtil::allNumberChar(str)) {
-                    if (str.find('.') == string::npos) {
-                        try {
-                            value = stoi(str);
-                            modified.push_back(
-                                    {{"op",    "replace"},
-                                     {"path",  jp},
-                                     {"value", value}}
-                            );
-                        } catch (invalid_argument &e) {}
-                    } else {
-                        try {
-                            value = stod(str);
-                            modified.push_back(
-                                    {{"op",    "replace"},
-                                     {"path",  jp},
-                                     {"value", value}}
-                            );
-                        }
-                        catch (invalid_argument &e) {}
-                    }
-                }
-            }
-            break;
-        }
-        case json::value_t::null:
-        case json::value_t::boolean:
-        case json::value_t::number_integer:
-        case json::value_t::number_unsigned:
-        case json::value_t::number_float:
-        case json::value_t::binary:
-        case json::value_t::discarded:
-        default: {
-            return;
-        }
+    if (path.empty()) {
+        throw PathError("Cannot save config with an empty path.");
     }
+    if (path.has_parent_path() && !std::filesystem::exists(path.parent_path())) {
+        std::filesystem::create_directories(path.parent_path());
+    }
+    std::ofstream file(path, std::ios::out | std::ios::trunc);
+    if (!file.is_open()) {
+        throw PathError("Failed to open config file for writing : [ " + path.string() + " ]");
+    }
+    file << config.dump(4);
 }
 
-
-void BAASConfig::remove(const string& key)
+void BAASConfig::remove(const std::string& key)
 {
     assert(!key.empty());
-    if (!count(key.begin(), key.end(), '/')) {
+    if (key.empty()) {
+        throw_key_error("Key cannot be empty.");
+    }
+    if (key.find('/') == std::string::npos) {
         auto it = findByKey(key);
         config.erase(it);
-    } else {
-        vector<string> keys;
-        BAASStringUtil::stringSplit(key, '/', keys);
-        json &tar = config;
-        int siz = int(keys.size()) - 1;
-        for (int i = 0; i <= siz - 1; ++i) {
-            if (tar.is_object()) {
-                auto it = tar.find(keys[i]);
-                if (it != tar.end())tar = *it;
-                else throw_key_error("Key : [ " + key + " ] not fount.");
-            } else if (tar.is_array()) {
-                try {
-                    int idx = stoi(keys[i]);
-                    tar = tar.at(idx);
-                } catch (exception &e) { throw_key_error(e.what()); }
-            } else throw_key_error("key : [ " + key + " ] not found.");
-
-        }
-
-        if (tar.is_object()) {
-            if (tar.contains(keys[siz])) tar.erase(keys[siz]);
-            else throw_key_error("key : [ " + key + " ] not found.");
-        } else if (tar.is_array()) {
-            try {
-                int idx = stoi(keys[siz]);
-                tar.erase(idx);
-            } catch (exception &e) { throw_key_error(e.what()); }
-        } else throw_key_error("key : [ " + key + " ] not found.");
+        return;
     }
-    modified.push_back(
-            {{"op",   "remove"},
-             {"path", key}}
-    );
+
+    std::vector<std::string> keys;
+    BAASStringUtil::stringSplit(key, '/', keys);
+    if (keys.empty()) {
+        throw_key_error("Key [ " + key + " ] not found.");
+    }
+
+    nlohmann::json* tar = &config;
+    const int last_idx = static_cast<int>(keys.size()) - 1;
+    for (int i = 0; i < last_idx; ++i) {
+        if (tar->is_object()) {
+            auto it = tar->find(keys[i]);
+            if (it == tar->end()) {
+                throw_key_error("Key [ " + key + " ] not found.");
+            }
+            tar = &(*it);
+        } else if (tar->is_array()) {
+            std::size_t idx = 0;
+            std::size_t parsed_chars = 0;
+            try {
+                int parsed = std::stoi(keys[i], &parsed_chars);
+                if (parsed_chars != keys[i].size() || parsed < 0) {
+                    throw_key_error("Invalid array index in key [ " + key + " ].");
+                }
+                idx = static_cast<std::size_t>(parsed);
+            } catch (const BAASException&) {
+                throw;
+            } catch (const std::exception& e) {
+                throw_key_error(e.what());
+            }
+            if (idx >= tar->size()) {
+                throw_key_error("Array index out of range in key [ " + key + " ].");
+            }
+            tar = &((*tar)[idx]);
+        } else {
+            throw_key_error("Key [ " + key + " ] not found.");
+        }
+    }
+
+    const std::string& leaf = keys[last_idx];
+    if (tar->is_object()) {
+        auto it = tar->find(leaf);
+        if (it == tar->end()) {
+            throw_key_error("Key [ " + key + " ] not found.");
+        }
+        tar->erase(it);
+    } else if (tar->is_array()) {
+        std::size_t idx = 0;
+        std::size_t parsed_chars = 0;
+        try {
+            int parsed = std::stoi(leaf, &parsed_chars);
+            if (parsed_chars != leaf.size() || parsed < 0) {
+                throw_key_error("Invalid array index in key [ " + key + " ].");
+            }
+            idx = static_cast<std::size_t>(parsed);
+        } catch (const BAASException&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw_key_error(e.what());
+        }
+        if (idx >= tar->size()) {
+            throw_key_error("Array index out of range in key [ " + key + " ].");
+        }
+        tar->erase(idx);
+    } else {
+        throw_key_error("Key [ " + key + " ] not found.");
+    }
+}
+
+nlohmann::json BAASConfig::flatten_json(const nlohmann::json& value)
+{
+    if (!value.is_object() || value.empty()) {
+        return nlohmann::json::object();
+    }
+    return value.flatten();
+}
+
+nlohmann::json BAASConfig::unflatten_json(const nlohmann::json& flat)
+{
+    if (!flat.is_object() || flat.empty()) {
+        return nlohmann::json::object();
+    }
+    if (flat.size() == 1 && flat.contains("") && flat.at("").is_null()) {
+        return nlohmann::json::object();
+    }
+    return flat.unflatten();
+}
+
+void BAASConfig::my_flatten()
+{
+    config = flatten_json(config);
+}
+
+void BAASConfig::my_unflatten()
+{
+    config = unflatten_json(config);
 }
 
 void BAASConfig::show(
@@ -261,20 +251,15 @@ void BAASConfig::show(
         bool ensure_ascii
 ) const
 {
-    cout << config.dump(indent, ' ', ensure_ascii) << endl;
-}
-
-void BAASConfig::show_modify_history()
-{
-    cout << modified.dump(4) << endl;
+    std::cout << config.dump(indent, ' ', ensure_ascii) << std::endl;
 }
 
 void BAASConfig::diff(
-        json &j,
-        nlohmann::json &result
-)
+        const nlohmann::json& j,
+        nlohmann::json& result
+) const
 {
-    result = json::diff(j, config);
+    result = nlohmann::json::diff(j, config);
 }
 
 void BAASConfig::clear() noexcept
@@ -282,70 +267,9 @@ void BAASConfig::clear() noexcept
     config.clear();
 }
 
-void BAASConfig::replace_all(json& new_config)
+void BAASConfig::replace_all(const nlohmann::json& new_config)
 {
     config = new_config;
-}
-
-void BAASConfig::my_flatten()
-{
-    json res = json::object({});
-    string jp;
-    modified.push_back({{"op", "flatten"}});
-    flatten(jp, config, res);
-    config = res;
-}
-
-void BAASConfig::flatten(
-        string& jp,
-        json& tar,
-        json& result
-)
-{
-    switch (tar.type()) {
-        case json::value_t::object:
-            if (tar.empty()) {
-                result[jp] = nullptr;
-                break;
-            } else {
-                for (auto it = tar.begin(); it != tar.end(); it++) {
-                    int jp_len = int(jp.size());
-                    jp += '/' + it.key();
-                    flatten(jp, *it, result);
-                    jp.resize(jp_len);
-                }
-            }
-            break;
-        case json::value_t::array:
-        case json::value_t::null:
-        case json::value_t::string:
-        case json::value_t::boolean:
-        case json::value_t::number_integer:
-        case json::value_t::number_unsigned:
-        case json::value_t::number_float:
-        case json::value_t::binary:
-        case json::value_t::discarded:
-        default:
-            result[jp] = tar;
-    }
-}
-
-void BAASConfig::my_unflatten()
-{
-    modified.push_back({{"op", "unflatten"}});
-    unflatten(config);
-}
-
-void BAASConfig::unflatten(json& value)
-{
-    json result = json::object({});
-    for (auto it = value.begin(); it != value.end(); it++) {
-        assert(it.key()
-                 .front() == '/');
-        assert(!it->is_object());
-        result[json::json_pointer(it.key())] = it.value();
-    }
-    value = result;
 }
 
 void BAASConfig::_get_logger()
@@ -353,75 +277,47 @@ void BAASConfig::_get_logger()
     logger = BAASLogger::get(config_name);
 }
 
-// path : "name/config.json"
-void BAASConfig::_check_p(const std::filesystem::path& _p)
+void BAASConfig::_check_p(const std::filesystem::path& rel_path)
 {
-    config_name = _p.parent_path().string();
+    config_name = rel_path.parent_path().string();
     _get_logger();
-    config_type = _p.filename().string();
+    config_type = rel_path.filename().string();
 
-    if (_p.filename().extension() != ".json")
-        throw ValueError("Config file must be a json file : [ " + _p.string() + " ]");
-    this->path = BAAS_CONFIG_DIR / _p;
+    if (rel_path.filename().extension() != ".json") {
+        throw ValueError("Config file must be a json file : [ " + rel_path.string() + " ]");
+    }
+    this->path = BAAS_CONFIG_DIR.empty() ? rel_path : (BAAS_CONFIG_DIR / rel_path);
     if (!std::filesystem::exists(this->path)) {
-        BAASGlobalLogger->sub_title("Config Not Exist");
-        BAASGlobalLogger->Path(this->path);
-        throw PathError("Config file not exist.");
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->sub_title("Config Not Exist");
+            BAASGlobalLogger->Path(this->path);
+        }
+        throw PathError("Config file not exist : [ " + this->path.string() + " ]");
     }
-}
-
-void BAASConfig::_init_modify_history()
-{
-    // save in "output/{date}/config_modify_history/name/config.json" date is generated by global logger
-    modify_history_path = GlobalLogger::get_folder_path() / "config_modify_history";
-    modified = json::array({});
-    if (!std::filesystem::exists(modify_history_path)) {
-        logger->sub_title("Config Modify History Dir");
-        logger->Path(modify_history_path);
-        std::filesystem::create_directory(modify_history_path);
-    }
-    modify_history_path.append(config_name);
-    std::filesystem::create_directory(modify_history_path);
-    modify_history_path.append(config_type);
-    std::ofstream modify_record_file(modify_history_path);
-    modify_record_file << json::object({}).dump(4);
-    modify_record_file.close();
 }
 
 void BAASConfig::_init_config()
 {
     try {
         std::ifstream file(this->path);
-        config = json::parse(file);
-        BAASGlobalLogger->sub_title("Config Load");
-        BAASGlobalLogger->Path(this->path);
-    }
-    catch (json::parse_error& e) {
-        BAASGlobalLogger->BAASError("Config");
-        BAASGlobalLogger->Path(path, 3);
-        BAASGlobalLogger->BAASError("parse error : " + string(e.what()));
-        throw ValueError("Config Parse Error.");
+        config = nlohmann::json::parse(file);
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->sub_title("Config Load");
+            BAASGlobalLogger->Path(this->path);
+        }
+    } catch (const nlohmann::json::parse_error& e) {
+        if (BAASGlobalLogger != nullptr) {
+            BAASGlobalLogger->BAASError("Config");
+            BAASGlobalLogger->Path(path, 3);
+            BAASGlobalLogger->BAASError("parse error : " + std::string(e.what()));
+        }
+        throw ValueError(
+                "Config Parse Error in [ " + path.string() + " ] : " + std::string(e.what())
+        );
     }
 }
 
-void BAASConfig::save_modify_history()
-{
-    if (modified.empty() || modify_history_path.empty()) return;
-    std::ifstream in(modify_history_path);
-    nlohmann::json j = nlohmann::json::parse(in);
-    in.close();
-    std::string time_str = GlobalLogger::current_time_string();
-    auto it = j.find(time_str);
-    if (it != j.end())it->push_back(modified);
-    else j[time_str] = modified;
-    std::ofstream out(modify_history_path, std::ios::out | std::ios::trunc);
-    out << j.dump(4);
-    out.close();
-    modified.clear();
-}
-
-
-BAASConfig* config_name_change = nullptr;
-BAASConfig* default_global_setting = nullptr;
+const BAASConfig* config_name_change = nullptr;
+const BAASConfig* default_global_setting = nullptr;
 
 BAAS_NAMESPACE_END

@@ -1,47 +1,35 @@
-//
-// Created by pc on 2025/4/24.
-//
-
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
-#include <feature/BAASFeature.h>
 
-#include "BaseDataUpdater.h"
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "feature/BAASFeature.h"
+#include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class AutoStateUpdater : public BaseDataUpdater {
-
 public:
+    AutoStateUpdater(
+            BAASLogger* logger,
+            const FeatureContext& cost_ctx
+    );
 
-    explicit AutoStateUpdater(BAAS *baas, auto_fight_d *data);
+    UpdaterResult update(const UpdaterRoundRequest& req) override;
 
-    void update() override;
+    double estimated_time_cost(const UpdaterScheduleFlags& flags) const override;
 
-    double estimated_time_cost() override;
+    std::string data_name() const override;
 
-    constexpr std::string data_name() override;
-
-    void display_data() override;
-
-    void write_result_into_data() override;
+    void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
-
-    BAASConfig feature_appear_output;
-
-    double _time_cost;
-
-    std::vector<BaseFeature*> auto_feature_ptrs;
-
-    cv::Mat origin_screenshot;
-
-    std::optional<bool> result;
-
+    double _time_cost = 0.0;
+    std::vector<std::reference_wrapper<const BaseFeature>> auto_features;
 };
-
 
 BAAS_NAMESPACE_END
 
-
-#endif //BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
+#endif // BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_

@@ -1,62 +1,68 @@
-//
-// Created by pc on 2025/4/29.
-//
-
 #include "module/auto_fight/screenshot_data/SkillCostUpdater.h"
 
-#include <ocr/BAASOcr.h>
-#include <utils/BAASImageUtil.h>
-#include <config/BAASStaticConfig.h>
+#include <bit>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "ocr/BAASOCR.h"
+#include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 SkillCostUpdater::SkillCostUpdater(
-        BAAS* baas,
-        auto_fight_d* data
-) : BaseDataUpdater(baas, data)
+        BAASLogger* logger,
+        const std::vector<OcrRegion>& regions,
+        const std::string& model
+)
+    : BaseDataUpdater(logger),
+      ocr_model_name(model)
 {
-    skill_cost_ocr_region = static_config->get<std::vector<BAASRectangle>>("/BAAS/auto_fight/Skill/slot/cost_ocr/regions");
-    if (skill_cost_ocr_region.size() != data->slot_count) {
-        logger->BAASInfo("Skill Cost Ocr Region count : [ " + std::to_string(skill_cost_ocr_region.size())
-                          + " ] do not match slot count [ " + std::to_string(data->slot_count) + " ]." );
-        throw ValueError("Skill Cost Ocr Region count mismatch");
+    for (const auto& region : regions) {
+        skill_cost_ocr_region.emplace_back(region[0], region[1], region[2], region[3]);
     }
-    ocr_model_name = static_config->getString("/BAAS/auto_fight/Skill/slot/cost_ocr/model_name");
-    if (!BAASOCR::is_valid_language(ocr_model_name)) {
-        logger->BAASInfo("Skill Cost ocr_model_name [ " + ocr_model_name + " ] Invalid.");
-        throw ValueError("Invalid ocr language");
-    }
-    logger->BAASInfo("Skill Cost Ocr Model Name : [ " + ocr_model_name + " ].");
-    baas_ocr->init({ocr_model_name});
+    BAASOCR::shared().init({ocr_model_name});
 }
 
-void SkillCostUpdater::display_data()
+void SkillCostUpdater::display_data(const BattleSnapshot& snapshot) const
 {
+    if (!logger) {
+        return;
+    }
     logger->sub_title("Slot Skill Cost State");
-    for (const auto& skill : data->skills)
-        if (!skill.cost.has_value())    logger->BAASInfo("[ No Value ]");
-        else                            logger->BAASInfo("Cost : [ " + std::to_string(skill.cost.value()) + " ]");
+    for (const auto& skill : snapshot.skills) {
+        if (!skill.cost.has_value()) {
+            logger->BAASInfo("[ No Value ]");
+        } else {
+            logger->BAASInfo("Cost : [ " + std::to_string(skill.cost.value()) + " ]");
+        }
+    }
 }
 
-constexpr std::string SkillCostUpdater::data_name()
+std::string SkillCostUpdater::data_name() const
 {
     return "SkillCost";
 }
 
-double SkillCostUpdater::estimated_time_cost()
+double SkillCostUpdater::estimated_time_cost(const UpdaterScheduleFlags& flags) const
 {
-    return double(BAASStringUtil::count_bit(data->skill_cost_update_flag)) * 1.0 * 1e8;
+    return static_cast<double>(std::popcount(flags.skill_cost_mask)) * 1e8;
 }
 
-void SkillCostUpdater::update()
+UpdaterResult SkillCostUpdater::update(const UpdaterRoundRequest& req)
 {
-    result.clear();
-    baas->get_latest_screenshot(origin_screenshot);
-    for (int i = 0; i < skill_cost_ocr_region.size(); ++i) {
-        if (!(data->skill_cost_update_flag & (1 << i))) continue;
+    SkillCostUpdateResult out;
+    TextLine ocr_result;
+    std::string filtered_text;
 
-        cropped_image = BAASImageUtil::crop(origin_screenshot, skill_cost_ocr_region[i]);
-        baas_ocr->ocr_for_single_line(
+    for (std::size_t i = 0; i < skill_cost_ocr_region.size(); ++i) {
+        if (!(req.skill_cost_mask & (1U << i))) {
+            continue;
+        }
+
+        cv::Mat cropped_image = BAASImageUtil::crop(req.screenshot, skill_cost_ocr_region[i]);
+        BAASOCR::shared().ocr_for_single_line(
                 ocr_model_name,
                 cropped_image,
                 ocr_result,
@@ -66,27 +72,21 @@ void SkillCostUpdater::update()
         );
         filtered_text.clear();
 
-        // filter low score char
-        for (int j = 0 ; j < ocr_result.text.size(); ++j) {
-            if (ocr_result.charScores[j] < 0.3) continue;
+        for (std::size_t j = 0; j < ocr_result.text.size(); ++j) {
+            if (j < ocr_result.charScores.size() && ocr_result.charScores[j] < 0.3f) {
+                continue;
+            }
             filtered_text.push_back(ocr_result.text[j]);
         }
 
-        if (filtered_text.empty()) result.push_back({i, std::nullopt});
-        else result.push_back({i, std::stoi(filtered_text)});
-    }
-}
-
-void SkillCostUpdater::write_result_into_data()
-{
-    for (const auto& [slot_idx, cost] : result) {
-        if (cost.has_value()) {
-            data->skills[slot_idx].cost = cost.value();
-            data->skill_last_detect[slot_idx].cost = cost.value();
+        if (filtered_text.empty()) {
+            out.slot_costs.emplace_back(static_cast<int>(i), std::nullopt);
+        } else {
+            out.slot_costs.emplace_back(static_cast<int>(i), std::stoi(filtered_text));
         }
-        else data->skills[slot_idx].cost = std::nullopt;
     }
-}
 
+    return out;
+}
 
 BAAS_NAMESPACE_END

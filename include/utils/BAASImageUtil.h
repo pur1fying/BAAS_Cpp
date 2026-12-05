@@ -1,6 +1,6 @@
 
-#ifndef BAAS_UTILS_BAASIMAGEUTIL_H_
-#define BAAS_UTILS_BAASIMAGEUTIL_H_
+#ifndef BAAS_CPP_UTILS_BAASIMAGEUTIL_H_
+#define BAAS_CPP_UTILS_BAASIMAGEUTIL_H_
 
 #include <cstdint>
 #include <string>
@@ -10,6 +10,7 @@
 #include <opencv2/core.hpp>
 
 #include "core_defines.h"
+#include "utils/BAASImageNms.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -142,7 +143,7 @@ public:
             const BAASPoint &p2
     );
 
-    static void nms_boxes(
+    inline static void nms_boxes(
             const std::vector<cv::Rect> &boxes,
             const std::vector<float> &scores,
             float score_threshold,
@@ -150,7 +151,10 @@ public:
             std::vector<int> &indices,
             float eta = 1.0f,
             int top_k = 0
-    );
+    )
+    {
+        baas::nms_boxes(boxes, scores, score_threshold, nms_threshold, indices, eta, top_k);
+    }
 
     static bool judge_rgb_range(
             const cv::Vec3b &target,
@@ -252,4 +256,4 @@ public:
 
 BAAS_NAMESPACE_END
 
-#endif //BAAS_UIILS_BAASIMAGEUTIL_H_
+#endif // BAAS_CPP_UTILS_BAASIMAGEUTIL_H_
