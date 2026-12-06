@@ -258,16 +258,19 @@ jobs:
           BAAS_MSYS2_ROOT: C:\msys64
         run: |
           python deploy/conan/scripts/manage_recipes.py export
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           conan install deploy/conan `
             -of ${{ matrix.conan_baas_out }} `
             -pr:h=deploy/conan/profiles/windows-msvc-release `
             -pr:h=deploy/conan/profiles/dependency-versions-default `
+            -pr:b=deploy/conan/profiles/windows-msvc-release `
             -o "&:onnxruntime_use_cuda=${{ matrix.cuda_opt }}" `
             -o "&:use_ffmpeg=True" `
             -o "&:use_lz4=False" `
             -o "&:use_benchmark=False" `
             --build=missing `
             --no-remote
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build & Test BAAS_APP Preset
         shell: pwsh
@@ -387,6 +390,7 @@ jobs:
             -of build/conan/linux-gcc-release-baas \
             -pr:h=deploy/conan/profiles/linux-gcc-release \
             -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -pr:b=deploy/conan/profiles/linux-gcc-release \
             -o "&:onnxruntime_use_cuda=False" \
             -o "&:use_ffmpeg=True" \
             -o "&:use_lz4=False" \
@@ -458,7 +462,7 @@ jobs:
   desktop-macos-arm64:
     name: Build Desktop macOS arm64
     needs: plan
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout Source
         uses: actions/checkout@v4
@@ -499,6 +503,7 @@ jobs:
             -of build/conan/macos-appleclang-release-baas \
             -pr:h=baas-macos-release \
             -pr:h=deploy/conan/profiles/dependency-versions-default \
+            -pr:b=baas-macos-release \
             -s:h arch=armv8 \
             -s:h build_type=Release \
             -s:h compiler.cppstd=20 \

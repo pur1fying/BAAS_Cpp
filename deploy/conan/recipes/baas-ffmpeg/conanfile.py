@@ -221,6 +221,11 @@ class BAASFfmpegConan(ConanFile):
                         cwd=lib_dir,
                         env=os.environ.copy(),
                     )
+            self._run_checked(
+                ["codesign", "--force", "--sign", "-", str(dylib)],
+                cwd=lib_dir,
+                env=os.environ.copy(),
+            )
 
     def package(self):
         if str(self.options.provider) == "system":
