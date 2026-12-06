@@ -57,15 +57,17 @@ class BAASFfmpegConan(ConanFile):
             return
         root = self._prebuilt_root()
         package = Path(self.package_folder)
-        copy(self, "*", str(root / "include"), str(package / "include"))
-        copy(self, "*.lib", str(root / "lib"), str(package / "lib"))
-        copy(self, "*.dll", str(root / "bin"), str(package / "bin"))
+        for header_dir in ("libavcodec", "libavutil", "libswresample", "libswscale"):
+            copy(self, "*", str(root / "include" / header_dir), str(package / "include" / header_dir))
+        for lib_name in ("avcodec", "avutil", "swresample", "swscale"):
+            copy(self, f"{lib_name}.lib", str(root / "lib"), str(package / "lib"))
+            copy(self, f"{lib_name}-*.dll", str(root / "bin"), str(package / "bin"))
         self._check_minimum_package()
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "baas-ffmpeg")
         self.cpp_info.set_property("cmake_target_name", "BAAS::FFmpeg")
-        self.cpp_info.libs = ["avcodec", "avformat", "avutil", "swresample", "swscale"]
+        self.cpp_info.libs = ["avcodec", "avutil", "swresample", "swscale"]
         self.cpp_info.bindirs = ["bin"]
         if str(self.options.provider) == "system":
             self.cpp_info.includedirs = []
@@ -88,13 +90,12 @@ class BAASFfmpegConan(ConanFile):
         package = Path(self.package_folder)
         required = [
             package / "include" / "libavcodec" / "avcodec.h",
+            package / "include" / "libswscale" / "swscale.h",
             package / "lib" / "avcodec.lib",
-            package / "lib" / "avformat.lib",
             package / "lib" / "avutil.lib",
             package / "lib" / "swresample.lib",
             package / "lib" / "swscale.lib",
             package / "bin" / "avcodec-60.dll",
-            package / "bin" / "avformat-60.dll",
             package / "bin" / "avutil-58.dll",
             package / "bin" / "swresample-4.dll",
             package / "bin" / "swscale-7.dll",

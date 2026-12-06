@@ -10,7 +10,6 @@ CONF_NAMESPACE = "user.baas.dependencies"
 DEPENDENCY_ORDER = [
     "baas-opencv",
     "baas-onnxruntime",
-    "baas-lz4",
     "baas-nlohmann-json",
     "baas-cpp-httplib",
     "baas-spdlog",
@@ -37,6 +36,7 @@ class BAASDepsConan(ConanFile):
     options = {
         "onnxruntime_use_cuda": [True, False],
         "use_ffmpeg": [True, False],
+        "use_lz4": [True, False],
         "use_benchmark": [True, False],
         "use_opencv_dnn": [True, False],
     }
@@ -44,6 +44,7 @@ class BAASDepsConan(ConanFile):
     default_options = {
         "onnxruntime_use_cuda": False,
         "use_ffmpeg": True,
+        "use_lz4": False,
         "use_benchmark": False,
         "use_opencv_dnn": False,
         "baas-onnxruntime/*:provider": "cpu",
@@ -64,6 +65,9 @@ class BAASDepsConan(ConanFile):
 
         if self.options.use_ffmpeg:
             self.requires(f"baas-ffmpeg/{self._selected_dependency_version('baas-ffmpeg')}")
+
+        if self.options.use_lz4:
+            self.requires(f"baas-lz4/{self._selected_dependency_version('baas-lz4')}")
 
         if self.options.use_benchmark:
             self.requires(f"baas-benchmark/{self._selected_dependency_version('baas-benchmark')}")

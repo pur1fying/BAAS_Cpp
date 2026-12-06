@@ -99,7 +99,7 @@ endif()
 
 if(BUILD_APP_BAAS)
     option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
-    baas_request_dependencies(opencv ffmpeg lz4 nlohmann_json cpp_httplib spdlog simdutf)
+    baas_request_dependencies(opencv ffmpeg nlohmann_json cpp_httplib spdlog simdutf)
     if(BAAS_APP_USE_CUDA)
         baas_request_dependencies(
                 onnxruntime PROVIDER cuda

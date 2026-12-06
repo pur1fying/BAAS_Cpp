@@ -7,11 +7,9 @@ endif()
 set(
         LIB_RAW
         BAAS::ConfigAndResource
-        BAAS::Ipc
         BAAS::OpenCV
         BAAS::ONNXRuntime
         BAAS::FFmpeg
-        BAAS::LZ4
         BAAS::nlohmann_json
         BAAS::httplib
         BAAS::spdlog
@@ -36,7 +34,6 @@ baas_link_runtime_target(
         baas-opencv
         baas-onnxruntime
         baas-ffmpeg
-        baas-lz4
         baas-spdlog
         baas-simdutf
 )
