@@ -222,6 +222,7 @@ jobs:
           arch: x64
 
       - name: Setup MSYS2 Build Tools for Minimal H.264 FFmpeg
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -255,7 +256,7 @@ jobs:
       - name: Export Private Conan Recipes & Install Dependencies
         shell: pwsh
         env:
-          BAAS_MSYS2_ROOT: C:\msys64
+          BAAS_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           python deploy/conan/scripts/manage_recipes.py export
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

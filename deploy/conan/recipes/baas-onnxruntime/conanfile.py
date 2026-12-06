@@ -1,4 +1,10 @@
+import hashlib
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import zipfile
 
 from conan import ConanFile
 from conan.errors import ConanException, ConanInvalidConfiguration
@@ -51,13 +57,68 @@ class BAASOnnxRuntimeConan(ConanFile):
             return "x86_64"
         raise ConanInvalidConfiguration(f"Unsupported Android arch for ONNX Runtime: {arch}")
 
+    def _verify_sha512(self, archive: Path, expected_sha512: str) -> None:
+        digest = hashlib.sha512()
+        with archive.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        actual = digest.hexdigest().lower()
+        if actual != expected_sha512.strip().lower():
+            raise ConanException(
+                f"SHA-512 mismatch for {archive.name}: expected {expected_sha512}, got {actual}"
+            )
+
+    def _extract_nupkg(self, archive: Path, rid: str, root: Path) -> None:
+        include_dir = root / "include"
+        lib_dir = root / "lib"
+        include_dir.mkdir(parents=True, exist_ok=True)
+        lib_dir.mkdir(parents=True, exist_ok=True)
+
+        include_prefixes = ("build/native/include/", "buildTransitive/native/include/")
+        native_prefix = f"runtimes/{rid}/native/"
+
+        with zipfile.ZipFile(archive) as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                name = member.filename
+                target: Path | None = None
+                for prefix in include_prefixes:
+                    if name.startswith(prefix):
+                        rel = name[len(prefix):]
+                        if rel:
+                            target = include_dir / rel
+                        break
+                if target is None and name.startswith(native_prefix):
+                    rel = name[len(native_prefix):]
+                    if rel:
+                        # Skip TensorRT provider binaries not used by BAAS_APP.
+                        if "tensorrt" in Path(rel).name.lower():
+                            continue
+                        target = lib_dir / rel
+                if target is None:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
     def _prebuilt_root(self):
         source = self.conan_data["sources"][str(self.version)][self._platform_key()]
         root = Path(self.build_folder) / "prebuilt" / self._platform_key()
-        if source.get("archive_type") == "aar":
+        if root.exists():
+            shutil.rmtree(root)
+        archive_type = source.get("archive_type", "")
+        if archive_type == "aar":
             archive = Path(self.build_folder) / "onnxruntime-android.aar"
             download(self, source["url"], str(archive), sha256=source["sha256"])
             unzip(self, str(archive), destination=str(root))
+            return root
+        if archive_type == "nupkg":
+            archive = Path(self.build_folder) / f"onnxruntime-{self._platform_key()}.nupkg"
+            download(self, source["url"], str(archive), sha256=source.get("sha256"))
+            if source.get("sha512"):
+                self._verify_sha512(archive, source["sha512"])
+            self._extract_nupkg(archive, source["nupkg_rid"], root)
             return root
         get(
             self,
@@ -67,6 +128,62 @@ class BAASOnnxRuntimeConan(ConanFile):
             destination=str(root),
         )
         return root
+
+    def _normalize_linux_soname(self, lib_dir: Path) -> None:
+        lib_so = lib_dir / "libonnxruntime.so"
+        if not lib_so.is_file() or lib_so.is_symlink():
+            return
+        proc = subprocess.run(
+            ["readelf", "-d", str(lib_so)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return
+        match = re.search(r"\(SONAME\).*\[([^\]]+)\]", proc.stdout)
+        if not match:
+            return
+        soname = match.group(1).strip()
+        if soname and soname != lib_so.name:
+            versioned = lib_dir / soname
+            if not versioned.exists():
+                lib_so.rename(versioned)
+                os.symlink(soname, lib_so)
+
+    def _normalize_macos_dylib(self, lib_dir: Path) -> None:
+        lib_dylib = lib_dir / "libonnxruntime.dylib"
+        if not lib_dylib.is_file() or lib_dylib.is_symlink():
+            return
+        proc = subprocess.run(
+            ["otool", "-D", str(lib_dylib)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return
+        install_id = lines[1]
+        id_name = Path(install_id).name
+        target_file = lib_dylib
+        if id_name and id_name != lib_dylib.name:
+            versioned = lib_dir / id_name
+            if not versioned.exists():
+                lib_dylib.rename(versioned)
+                os.symlink(id_name, lib_dylib)
+            target_file = versioned
+        if not install_id.startswith("@rpath/"):
+            subprocess.run(
+                ["install_name_tool", "-id", f"@rpath/{target_file.name}", str(target_file)],
+                check=True,
+            )
+            subprocess.run(
+                ["codesign", "--force", "--sign", "-", str(target_file)],
+                check=True,
+            )
 
     def package(self):
         root = self._prebuilt_root()
@@ -83,6 +200,10 @@ class BAASOnnxRuntimeConan(ConanFile):
             copy(self, "*.dll", str(root / "lib"), str(package / "bin"))
             copy(self, "*.so*", str(root / "lib"), str(package / "lib"))
             copy(self, "*.dylib*", str(root / "lib"), str(package / "lib"))
+            if self.settings.os == "Linux":
+                self._normalize_linux_soname(package / "lib")
+            elif self.settings.os == "Macos":
+                self._normalize_macos_dylib(package / "lib")
         self._check_minimum_package()
 
     def package_info(self):
@@ -104,7 +225,7 @@ class BAASOnnxRuntimeConan(ConanFile):
             runtime = package / "bin" / "onnxruntime.dll"
         elif self.settings.os == "Macos":
             library = package / "lib" / "libonnxruntime.dylib"
-            runtime = package / "lib" / "libonnxruntime.1.22.0.dylib"
+            runtime = library
         else:
             library = package / "lib" / "libonnxruntime.so"
             runtime = library

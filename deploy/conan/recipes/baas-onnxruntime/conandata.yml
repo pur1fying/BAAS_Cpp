@@ -1,25 +1,25 @@
 sources:
   "1.22.0":
     windows-x86_64:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip"
-      sha256: "174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da"
-      archive_type: "zip"
-      strip_prefix: "onnxruntime-win-x64-1.22.0"
+      url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
+      sha512: "cdbddeaa42fa8473c6cd9800aecb931fd556754b38a2829324705717a6597d0b0fbf332875a004bf7bbaf73c2da8abb0509fc33dcf22fae2a8c97333770aab3e"
+      archive_type: "nupkg"
+      nupkg_rid: "win-x64"
     windows-x86_64-cuda:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-gpu-1.22.0.zip"
-      sha256: "5b5241716b2628c1ab5e79ee620be767531021149ee68f30fc46c16263fb94dd"
-      archive_type: "zip"
-      strip_prefix: "onnxruntime-win-x64-gpu-1.22.0"
+      url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.22.0/microsoft.ml.onnxruntime.gpu.windows.1.22.0.nupkg"
+      sha512: "41cb4b1eb2b496d8b0f0466d625d74a64fbfe7c918c0cfad4271aa6b61465246f257b6a9b3099016035bf8281c7b71edfde1b71b49217a1c16f165022eb39046"
+      archive_type: "nupkg"
+      nupkg_rid: "win-x64"
     linux-x86_64:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz"
-      sha256: "8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3"
-      archive_type: "tar.gz"
-      strip_prefix: "onnxruntime-linux-x64-1.22.0"
+      url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
+      sha512: "cdbddeaa42fa8473c6cd9800aecb931fd556754b38a2829324705717a6597d0b0fbf332875a004bf7bbaf73c2da8abb0509fc33dcf22fae2a8c97333770aab3e"
+      archive_type: "nupkg"
+      nupkg_rid: "linux-x64"
     macos-armv8:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-osx-arm64-1.22.0.tgz"
-      sha256: "cab6dcbd77e7ec775390e7b73a8939d45fec3379b017c7cb74f5b204c1a1cc07"
-      archive_type: "tar.gz"
-      strip_prefix: "onnxruntime-osx-arm64-1.22.0"
+      url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
+      sha512: "cdbddeaa42fa8473c6cd9800aecb931fd556754b38a2829324705717a6597d0b0fbf332875a004bf7bbaf73c2da8abb0509fc33dcf22fae2a8c97333770aab3e"
+      archive_type: "nupkg"
+      nupkg_rid: "osx-arm64"
     android:
       url: "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar"
       sha256: "04a4617a9c797cf49225595e45b5546081cb34c86ac817581141577d3b7dbfe2"
