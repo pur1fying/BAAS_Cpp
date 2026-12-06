@@ -4,13 +4,12 @@
 
 ---
 
-## 1. 多仓库职责与权威边界
+## 1. 多仓库职责、统一口径与权威边界
 
-1. **`BAAS_Cpp`（本仓，`.`）**：自动战斗工作流（轴文件 / Axis File）解析器、校验器、WASM/`--mcp` 契约与战斗运行时（`BAAS_APP`）的**唯一语义权威**，并维护跨平台 C++ OCR 服务端（`BAAS_ocr_server` / Android `libBAAS_ocr_server.so`，发布至 `pur1fying/BAAS_Cpp_prebuild`）。
-2. **`blue_archive_auto_script`（`../blue_archive_auto_script`）**：Python 外围编排核心、无头 FastAPI `service/` 与历史轴文档（用户向文档逐步迁入 `../baas-tauri/docs`，均须遵循本仓 C++ 实现）。
-3. **`baas-tauri`（`../baas-tauri`）**：主力桌面 / Android / WebUI 客户端、Rust 更新器（`crates/baas-updater`）及**权威文档站**（`docs/` → `https://baas.wiki`）。
-4. **`GO_BAAS`（`../GO_BAAS`）**：轴仓库/分发与实例编排服务端（产品网络 API 以版本化 OpenAPI 文档为准，但不拥有轴编写 MCP、Schema 或校验器；须无损保留原始轴 JSON 字节并遵循 C++ 语义；现有早期 MySQL 表、邮件与 `/readiness` 草稿非架构约束）。
-5. **`baas-auto-fight-webui`（`../baas-auto-fight-webui`）**：自动战斗可视化与编写前端，消费 `GO_BAAS` 版本化 API 类型与锁定的 `BAAS_Cpp` WASM/`--mcp` 契约，严禁在本地自建服务端字段、权限生命周期或独立语义校验器。
+1. **cpp自动战斗（`BAAS_Cpp`，本仓 `.`）**：自动战斗工作流（轴文件 / Axis File）解析器、校验器、WASM/`--mcp`/`--check` 契约与战斗运行时（`BAAS_APP`）的**唯一语义权威**。桌面预编译包仅分发单一 `BAAS_APP`（不再随本仓 CI 构建 `BAAS_ocr_server`）；历史 `BAAS_ocr_server` 保持独立保留在 Python 端 `core/ocr/baas_ocr_client/bin` 不动。
+2. **BAAS Python 后端（`blue_archive_auto_script`，`../blue_archive_auto_script`）**：Python 外围编排核心、无头 FastAPI `service/`（四通道，修改前须读 `backend-service.mdx`）、本地轴库管理与历史轴文档（用户向文档逐步迁入 `../baas-tauri/docs`，均须遵循本仓 C++ 实现）。
+3. **BAAS Raid 与 tauri 更新器（`baas-tauri`，`../baas-tauri`）**：主力桌面 / Android / WebUI 客户端、自动战斗前端工作区 **BAAS Raid**（`pur1fy_dev` 开发线 `src/features/auto-fight/`，承接 `baas-auto-fight-webui` 后续功能；独立 WebUI 仓保留供迁移参考）、**tauri 更新器（BAAS 安装器）**（`crates/baas-updater`，负责把 `cpp自动战斗` 独立安装更新到 `environment/baas_cpp`）及**权威文档站**（`docs/` → `https://baas.wiki`）。前端消费 `GO_BAAS` 版本化 API 类型与锁定的 `BAAS_Cpp` WASM/`--mcp` 契约，严禁自建服务端字段、权限生命周期或独立语义校验器。
+4. **GO BAAS（`../GO_BAAS`）**：轴仓库/分发与实例编排服务端（产品网络 API 以版本化 OpenAPI 文档为准，不拥有轴编写 MCP、Schema 或校验器；须无损保留原始轴 JSON 字节并遵循 C++ 语义；校验层规划由独立 CLI 升级为 CGO 静态链接本仓无 OpenCV 校验库实现零 IPC 单二进制）。
 
 当文档、后端模型或前端假设与当前 C++ 解析器及可执行运行时不一致时，**以当前可执行 C++ 代码为准**（修文档/后端/前端，不为迁就过期假设改 C++）。修改轴字段、解析器、校验器、Schema 或示例前，须同时核对 C++ 解析点与运行时消费点，从真实执行路径推导可接受类型、必填/可选、默认值、范围、枚举、求值顺序、转移优先级与终态行为，严禁仅凭示例推断更严限制。
 
