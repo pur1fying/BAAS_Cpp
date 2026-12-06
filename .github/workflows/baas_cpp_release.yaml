@@ -180,6 +180,7 @@ jobs:
         with:
           name: baas-workflow-check-linux-x64
           path: dist/workflow-check-linux-x64/*
+          retention-days: 7
           if-no-files-found: error
 
   desktop-windows-x64:
@@ -220,6 +221,17 @@ jobs:
         with:
           arch: x64
 
+      - name: Setup MSYS2 Build Tools for Minimal H.264 FFmpeg
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: >-
+            make
+            diffutils
+            mingw-w64-ucrt-x86_64-nasm
+
       - name: Install Conan & Ninja
         shell: pwsh
         run: |
@@ -242,6 +254,8 @@ jobs:
 
       - name: Export Private Conan Recipes & Install Dependencies
         shell: pwsh
+        env:
+          BAAS_MSYS2_ROOT: C:\msys64
         run: |
           python deploy/conan/scripts/manage_recipes.py export
           conan install deploy/conan `
@@ -284,6 +298,7 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: dist/${{ matrix.artifact_name }}
           include-hidden-files: true
+          retention-days: 7
           if-no-files-found: error
 
       - name: Publish CPU Package to BAAS_Cpp_prebuild
@@ -332,7 +347,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Toolchain & System FFmpeg Libraries
+      - name: Install Toolchain & Assembler
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -341,10 +356,7 @@ jobs:
             gcc-13 \
             ninja-build \
             pkg-config \
-            libavcodec-dev \
-            libavutil-dev \
-            libswresample-dev \
-            libswscale-dev
+            nasm
 
       - name: Setup Python & Conan
         uses: actions/setup-python@v5
@@ -405,6 +417,7 @@ jobs:
           name: baas-app-bin-linux-x64
           path: dist/baas-app-bin-linux-x64
           include-hidden-files: true
+          retention-days: 7
           if-no-files-found: error
 
       - name: Publish Linux Package to BAAS_Cpp_prebuild
@@ -454,8 +467,7 @@ jobs:
 
       - name: Install Homebrew Build Dependencies
         run: |
-          brew install ninja pkg-config ffmpeg@6
-          echo "BAAS_FFMPEG_PREFIX=$(brew --prefix ffmpeg@6)" >> "${GITHUB_ENV}"
+          brew install ninja pkg-config
 
       - name: Setup Python & Conan
         uses: actions/setup-python@v5
@@ -494,7 +506,6 @@ jobs:
             -o "&:use_ffmpeg=True" \
             -o "&:use_lz4=False" \
             -o "&:use_benchmark=False" \
-            -o "baas-ffmpeg/*:provider=system" \
             --build=missing \
             --no-remote
 
@@ -521,6 +532,7 @@ jobs:
           name: baas-app-bin-macos-arm64
           path: dist/baas-app-bin-macos-arm64
           include-hidden-files: true
+          retention-days: 7
           if-no-files-found: error
 
       - name: Publish macOS Package to BAAS_Cpp_prebuild

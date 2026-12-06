@@ -163,6 +163,7 @@ jobs:
         with:
           name: baas-afw-wasm
           path: dist/wasm/*
+          retention-days: 7
           if-no-files-found: error
 
       - name: Attach WASM Bundle to GitHub Release on Tag

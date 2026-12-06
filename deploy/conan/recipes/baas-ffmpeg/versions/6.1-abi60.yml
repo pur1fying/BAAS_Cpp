@@ -1,21 +1,26 @@
 sources:
   "6.1-abi60":
-    prebuilt:
-      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-08-31-13-00/ffmpeg-n6.1.3-win64-lgpl-shared-6.1.zip"
-      sha256: "b5af042081d2f7887c18894801e1d91ccb6d565ebcea0d32c0070869f5f611cc"
-      archive_type: "zip"
-      strip_prefix: "ffmpeg-n6.1.3-win64-lgpl-shared-6.1"
-staging:
-  copy:
-    - from: "include/libavcodec"
-      to: "include/libavcodec"
-    - from: "include/libavutil"
-      to: "include/libavutil"
-    - from: "include/libswresample"
-      to: "include/libswresample"
-    - from: "include/libswscale"
-      to: "include/libswscale"
-    - from: "lib/{avcodec,avutil,swresample,swscale}.lib"
-      to: "lib"
-    - from: "bin/{avcodec,avutil,swresample,swscale}-*.dll"
-      to: "bin"
+    source:
+      url: "https://ffmpeg.org/releases/ffmpeg-6.1.3.tar.xz"
+      sha256: "bc5f1e4a4d283a6492354684ee1124129c52293bcfc6a9169193539fbece3487"
+      archive_type: "tar.xz"
+      strip_prefix: "ffmpeg-6.1.3"
+build:
+  configure_flags:
+    - "--enable-shared"
+    - "--disable-static"
+    - "--disable-doc"
+    - "--disable-programs"
+    - "--disable-everything"
+    - "--disable-network"
+    - "--disable-autodetect"
+    - "--disable-avdevice"
+    - "--disable-avformat"
+    - "--disable-avfilter"
+    - "--disable-swresample"
+    - "--disable-postproc"
+    - "--enable-avcodec"
+    - "--enable-avutil"
+    - "--enable-swscale"
+    - "--enable-decoder=h264"
+    - "--enable-parser=h264"

@@ -54,7 +54,9 @@ FORBIDDEN_FILE_PREFIXES = (
     "libbaas_ipc",
     "libbenchmark",
     "liblz4",
+    "libswresample",
     "lz4",
+    "swresample",
 )
 
 FORBIDDEN_SUFFIXES = {
