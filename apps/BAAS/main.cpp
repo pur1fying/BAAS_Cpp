@@ -32,6 +32,7 @@
 #include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/auto_fight.h"
 #include "module/auto_fight/mcp/McpServer.h"
+#include "module/auto_fight/workflow/WorkflowCheckCli.h"
 #include "module/auto_fight/workflow/WorkflowResources.h"
 #include "utils.h"
 #include "utils/BAASRandomUtil.h"
@@ -88,6 +89,8 @@ struct CliOptions {
 void print_usage(std::ostream& out)
 {
     out << "Usage: BAAS_APP [options]\n"
+        << "  --check                   Exclusive headless workflow validation mode (no device init)\n"
+        << "  --mcp                     Exclusive auto-fight MCP authoring server mode (no device init)\n"
         << "  --project-dir <dir>       Override BAAS runtime root directory\n"
         << "  --run-config <path|name>  Path to JSON run config or config directory name\n"
         << "  --workflow-file <path>    Explicit path to auto-fight workflow JSON file\n"
@@ -235,9 +238,19 @@ int main(int argc, char** argv)
 #endif
 
     const std::vector<std::string> utf8_args = collect_utf8_args(argc, argv);
-    if (std::find(utf8_args.begin() + 1, utf8_args.end(), "--mcp") != utf8_args.end()) {
+    if (utf8_args.size() > 1 &&
+        std::find(utf8_args.begin() + 1, utf8_args.end(), "--mcp") != utf8_args.end()) {
         baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
         return baas::run_auto_fight_mcp_server(utf8_args, std::string(BAAS_GIT_COMMIT));
+    }
+    if (utf8_args.size() > 1 &&
+        std::find(utf8_args.begin() + 1, utf8_args.end(), "--check") != utf8_args.end()) {
+        baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+        return baas::run_workflow_check_cli(
+                utf8_args,
+                std::string(BAAS_GIT_COMMIT),
+                "BAAS_APP --check"
+        );
     }
 
     CliOptions opts;

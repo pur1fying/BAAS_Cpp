@@ -57,10 +57,13 @@ if(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS)
     target_link_options(BAAS_auto_fight_workflow_core PUBLIC -fsanitize=address,undefined)
 endif()
 
-add_library(BAAS_auto_fight_workflow_native STATIC
-        "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowFileParser.cpp")
-add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
-target_link_libraries(BAAS_auto_fight_workflow_native PUBLIC BAAS::AutoFightWorkflowCore)
+if(NOT EMSCRIPTEN)
+    add_library(BAAS_auto_fight_workflow_native STATIC
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowCheckCli.cpp"
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowFileParser.cpp")
+    add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
+    target_link_libraries(BAAS_auto_fight_workflow_native PUBLIC BAAS::AutoFightWorkflowCore)
+endif()
 
 if(NOT EMSCRIPTEN AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_executable(baas_workflow_check

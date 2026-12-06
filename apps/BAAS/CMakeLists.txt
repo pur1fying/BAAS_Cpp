@@ -137,7 +137,6 @@ target_link_libraries(
         BAAS_APP
         PRIVATE
         BAAS_auto_fight_runtime
-        BAAS::Ipc
 )
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
@@ -163,13 +162,20 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
             baas-opencv
             baas-onnxruntime
             baas-ffmpeg
-            baas-lz4
             baas-spdlog
             baas-simdutf
     )
     add_test(
             NAME BAAS_auto_fight_execution_test
             COMMAND AutoFightExecutionTest
+    )
+    add_test(
+            NAME BAAS_app_check_cli_test
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/workflow_check_cli_test.py"
+                    "$<TARGET_FILE:BAAS_APP>"
+                    "${BAAS_PROJECT_PATH}"
+                    --check
     )
     add_test(
             NAME BAAS_mcp_server_cli_test
