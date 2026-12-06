@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge, sanitize, and verify BAAS_Cpp prebuild packages for CI publishing."""
+"""Sanitize, verify, and manifest single-binary BAAS_APP desktop packages for CI publishing."""
 
 from __future__ import annotations
 
@@ -13,6 +13,13 @@ import stat
 import sys
 
 
+DESKTOP_PLATFORMS = (
+    "windows-x64",
+    "windows-x64-cuda",
+    "linux-x64",
+    "macos-arm64",
+)
+
 FORBIDDEN_DIR_NAMES = {
     "config",
     "configs",
@@ -20,6 +27,7 @@ FORBIDDEN_DIR_NAMES = {
     "logs",
     "output",
     "platform-tools",
+    "test_images",
     "tmp",
 }
 
@@ -31,6 +39,23 @@ FORBIDDEN_FILE_NAMES = {
     "fastboot",
     "fastboot.exe",
 }
+
+FORBIDDEN_FILE_PREFIXES = (
+    "avdevice",
+    "avfilter",
+    "avformat",
+    "baas_ipc",
+    "baas_ocr_server",
+    "baas_workflow_check",
+    "benchmark",
+    "libavdevice",
+    "libavfilter",
+    "libavformat",
+    "libbaas_ipc",
+    "libbenchmark",
+    "liblz4",
+    "lz4",
+)
 
 FORBIDDEN_SUFFIXES = {
     ".exp",
@@ -46,18 +71,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--platform",
         required=True,
-        choices=(
-            "windows-x64",
-            "windows-x64-cuda",
-            "linux-x64",
-            "macos-arm64",
-            "android-arm64-v8a",
-            "android-x86_64",
-        ),
+        choices=DESKTOP_PLATFORMS,
     )
-    parser.add_argument("--ocr-bin", type=Path, required=True, help="Built OCR bin/ directory.")
-    parser.add_argument("--baas-bin", type=Path, default=None, help="Built BAAS_APP bin/ directory (desktop).")
-    parser.add_argument("--dest", type=Path, required=True, help="Target staging or prebuild git directory.")
+    parser.add_argument(
+        "--baas-bin",
+        type=Path,
+        required=True,
+        help="Built BAAS_APP bin/ directory.",
+    )
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        required=True,
+        help="Target staging or prebuild git directory.",
+    )
     parser.add_argument("--commit", default="", help="Source BAAS_Cpp git commit SHA.")
     return parser.parse_args()
 
@@ -66,9 +93,21 @@ def _should_skip_file(path: Path) -> bool:
     lower_name = path.name.lower()
     if lower_name in FORBIDDEN_FILE_NAMES:
         return True
+    if any(lower_name.startswith(prefix) for prefix in FORBIDDEN_FILE_PREFIXES):
+        return True
     if path.suffix.lower() in FORBIDDEN_SUFFIXES:
         return True
     return False
+
+
+def _is_shared_library(path: Path) -> bool:
+    lower_name = path.name.lower()
+    return (
+        lower_name.endswith(".dll")
+        or lower_name.endswith(".dylib")
+        or lower_name.endswith(".so")
+        or ".so." in lower_name
+    )
 
 
 def _clear_destination_preserving_git(dest: Path) -> None:
@@ -91,7 +130,7 @@ def _copy_tree_sanitized(src_root: Path, dst_root: Path) -> None:
         current_path = Path(current_dir)
         rel_dir = current_path.relative_to(resolved_src_root)
 
-        # Prune forbidden directories and directory symlinks in-place.
+        # Prune forbidden directories and reject directory symlinks in-place.
         kept_dirs: list[str] = []
         for dname in dirnames:
             candidate = current_path / dname
@@ -124,6 +163,15 @@ def _copy_tree_sanitized(src_root: Path, dst_root: Path) -> None:
             shutil.copy2(src_to_copy, dst_file, follow_symlinks=True)
 
 
+def _prune_empty_dirs(dest: Path) -> None:
+    for current_dir, _, _ in os.walk(dest, topdown=False, followlinks=False):
+        current_path = Path(current_dir)
+        if current_path == dest or ".git" in current_path.parts:
+            continue
+        if not any(current_path.iterdir()):
+            current_path.rmdir()
+
+
 def _ensure_executable_bit(path: Path) -> None:
     if os.name != "nt" and path.is_file():
         mode = path.stat().st_mode
@@ -138,7 +186,10 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> None:
+def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tuple[int, int]:
+    file_count = 0
+    total_size_bytes = 0
+
     # Verify zero symlinks and zero forbidden artifacts anywhere in dest (excluding .git).
     for root_dir, dirnames, filenames in os.walk(dest, followlinks=False):
         if ".git" in dirnames:
@@ -156,26 +207,13 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> No
                 raise RuntimeError(f"staged package contains file symlink: {fpath}")
             if _should_skip_file(fpath):
                 raise RuntimeError(f"staged package contains forbidden file: {fpath}")
-
-    if platform.startswith("android-"):
-        required_files = [
-            dest / "libBAAS_ocr_server.so",
-            dest / "libonnxruntime.so",
-            dest / "libc++_shared.so",
-        ]
-        for req in required_files:
-            if not req.is_file():
-                raise RuntimeError(f"Android package missing required shared library: {req}")
-        if commit_sha.strip():
-            (dest / ".baas-ocr-prebuild-sha").write_text(f"{commit_sha.strip()}\n", encoding="utf-8", newline="\n")
-        return
+            file_count += 1
+            total_size_bytes += fpath.stat().st_size
 
     is_win = platform.startswith("windows-")
     exe_suffix = ".exe" if is_win else ""
     required_binaries = [
-        dest / f"BAAS_ocr_server{exe_suffix}",
         dest / f"BAAS_APP{exe_suffix}",
-        dest / f"baas_workflow_check{exe_suffix}",
     ]
     for binary in required_binaries:
         if not binary.is_file():
@@ -193,9 +231,20 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> No
         if not rdir.is_dir():
             raise RuntimeError(f"Desktop package missing required resource directory: {rdir}")
 
+    shared_libraries = {
+        child.name: {
+            "size_bytes": child.stat().st_size,
+            "sha256": _sha256_file(child),
+        }
+        for child in sorted(dest.iterdir(), key=lambda p: p.name.lower())
+        if child.is_file() and _is_shared_library(child)
+    }
+
     manifest = {
         "platform": platform,
         "baas_cpp_commit": commit_sha.strip() or "unknown",
+        "file_count": file_count,
+        "total_size_bytes": total_size_bytes,
         "binaries": {
             binary.name: {
                 "size_bytes": binary.stat().st_size,
@@ -203,26 +252,28 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> No
             }
             for binary in required_binaries
         },
+        "shared_libraries": shared_libraries,
     }
     (dest / "baas-prebuild-manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
+    return file_count, total_size_bytes
 
 
 def main() -> int:
     args = parse_args()
     dest = args.dest.resolve()
     _clear_destination_preserving_git(dest)
-    _copy_tree_sanitized(args.ocr_bin, dest)
-    if not args.platform.startswith("android-"):
-        if args.baas_bin is None:
-            print("error: --baas-bin is required for desktop platforms", file=sys.stderr)
-            return 2
-        _copy_tree_sanitized(args.baas_bin, dest)
-    _verify_and_write_metadata(dest, args.platform, args.commit)
-    print(f"Staged verified package for {args.platform} at {dest}")
+    _copy_tree_sanitized(args.baas_bin, dest)
+    _prune_empty_dirs(dest)
+    file_count, total_size_bytes = _verify_and_write_metadata(dest, args.platform, args.commit)
+    total_mib = total_size_bytes / (1024 * 1024)
+    print(
+        f"Staged verified single-binary package for {args.platform} at {dest} "
+        f"({file_count} files, {total_mib:.2f} MiB)"
+    )
     return 0
 
 

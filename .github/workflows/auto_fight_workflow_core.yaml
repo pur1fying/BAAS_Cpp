@@ -2,9 +2,9 @@ name: Auto Fight Workflow Core
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, pur1fy_dev]
   push:
-    branches: [main]
+    branches: [main, pur1fy_dev]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -27,13 +29,21 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: x64
+      - name: Cache Locked Resource Downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-workflow-${{ runner.os }}-${{ hashFiles('resources.lock.json') }}
       - name: Install header-only build dependencies
         run: |
-          python -m pip install "conan==2.29.0" ninja
+          python -m pip install "conan==2.29.0" ninja pyyaml
           conan profile detect --force
           conan export deploy/conan/recipes/baas-nlohmann-json --version=3.11.3
-          conan install apps/BAAS/workflow_core -of build/core-deps -s build_type=${{ matrix.configuration }} --build=missing --no-remote
+          conan install apps/BAAS/workflow_core -of build/core-deps -s build_type=${{ matrix.configuration }} -s compiler.cppstd=20 -c tools.cmake.cmaketoolchain:generator=Ninja --build=missing --no-remote
       - name: Configure standalone Core
-        run: cmake -S apps/BAAS/workflow_core -B build/workflow -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/build/core-deps/conan_toolchain.cmake
+        run: |
+          cmake -S apps/BAAS/workflow_core -B build/workflow -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }} -DBUILD_TESTING=ON -DGIT_COMMIT_HASH=${{ github.sha }} -DBAAS_RESOURCE_DOWNLOAD_ROOT=${{ github.workspace }}/build/baas-resource-downloads -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/build/core-deps/conan_toolchain.cmake
       - name: Build standalone Core
         run: cmake --build build/workflow --parallel 4
+      - name: Run Workflow Core CTest
+        run: ctest --test-dir build/workflow --output-on-failure

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - pur1fy_dev
     tags:
       - 'v*'
     paths-ignore:
@@ -12,6 +13,7 @@ on:
   pull_request:
     branches:
       - main
+      - pur1fy_dev
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -144,6 +146,8 @@ jobs:
           conan install apps/BAAS/workflow_core \
             -of build/core-deps \
             -s build_type=Release \
+            -s compiler.cppstd=20 \
+            -c tools.cmake.cmaketoolchain:generator=Ninja \
             --build=missing \
             --no-remote
           cmake -S apps/BAAS/workflow_core \
@@ -221,7 +225,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "conan==$env:CONAN_VERSION" ninja pyyaml
-          python -m pip install -r apps/ocr_server/test/requirements.txt
 
       - name: Cache Conan Packages
         uses: actions/cache@v4
@@ -242,32 +245,15 @@ jobs:
         run: |
           python deploy/conan/scripts/manage_recipes.py export
           conan install deploy/conan `
-            -of build/conan/windows-msvc-release-ocr `
-            -pr:h=deploy/conan/profiles/windows-msvc-release `
-            -pr:h=deploy/conan/profiles/dependency-versions-default `
-            -o "&:onnxruntime_use_cuda=False" `
-            -o "&:use_ffmpeg=False" `
-            -o "&:use_benchmark=False" `
-            --build=missing `
-            --no-remote
-          conan install deploy/conan `
             -of ${{ matrix.conan_baas_out }} `
             -pr:h=deploy/conan/profiles/windows-msvc-release `
             -pr:h=deploy/conan/profiles/dependency-versions-default `
             -o "&:onnxruntime_use_cuda=${{ matrix.cuda_opt }}" `
             -o "&:use_ffmpeg=True" `
+            -o "&:use_lz4=False" `
             -o "&:use_benchmark=False" `
             --build=missing `
             --no-remote
-
-      - name: Build & Test OCR Server Preset
-        shell: pwsh
-        run: |
-          cmake --preset conan-windows-msvc-release-ocr `
-            -DBUILD_TESTING=ON `
-            -DBAAS_RESOURCE_DOWNLOAD_ROOT="$env:GITHUB_WORKSPACE/build/baas-resource-downloads"
-          cmake --build --preset conan-windows-msvc-release-ocr --parallel 4
-          ctest --preset conan-windows-msvc-release-ocr
 
       - name: Build & Test BAAS_APP Preset
         shell: pwsh
@@ -280,15 +266,14 @@ jobs:
           if ("${{ matrix.variant }}" -eq "cpu") {
             ctest --preset ${{ matrix.baas_preset }}
           } else {
-            ctest --preset ${{ matrix.baas_preset }} -R "BAASWorkflow"
+            ctest --preset ${{ matrix.baas_preset }} -R "BAASWorkflow|BAAS_app_check_cli_test|BAAS_mcp_server_cli_test"
           }
 
-      - name: Merge & Sanitize Unified Desktop Package
+      - name: Stage & Sanitize Single-Binary Desktop Package
         shell: pwsh
         run: |
           python deploy/conan/scripts/stage_prebuild_package.py `
             --platform ${{ matrix.stage_platform }} `
-            --ocr-bin build/conan-windows-msvc-release-ocr/bin `
             --baas-bin build/${{ matrix.baas_preset }}/bin `
             --dest dist/${{ matrix.artifact_name }} `
             --commit "$env:GITHUB_SHA"
@@ -306,8 +291,7 @@ jobs:
         shell: bash
         env:
           PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
-          TARGET_BRANCH: windows-x64${{ needs.plan.outputs.branch_suffix }}
-          STAGE_DIR: dist/${{ matrix.artifact_name }}
+          TARGET_BRANCH: baas-app-windows-x64${{ needs.plan.outputs.branch_suffix }}
         run: |
           set -euo pipefail
           if [ -z "${PREBUILD_TOKEN}" ]; then
@@ -325,7 +309,6 @@ jobs:
           fi
           python deploy/conan/scripts/stage_prebuild_package.py \
             --platform windows-x64 \
-            --ocr-bin build/conan-windows-msvc-release-ocr/bin \
             --baas-bin build/${{ matrix.baas_preset }}/bin \
             --dest prebuild \
             --commit "${GITHUB_SHA}"
@@ -359,7 +342,6 @@ jobs:
             ninja-build \
             pkg-config \
             libavcodec-dev \
-            libavformat-dev \
             libavutil-dev \
             libswresample-dev \
             libswscale-dev
@@ -373,7 +355,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "conan==${CONAN_VERSION}" pyyaml
-          python -m pip install -r apps/ocr_server/test/requirements.txt
 
       - name: Cache Conan Packages
         uses: actions/cache@v4
@@ -391,32 +372,15 @@ jobs:
         run: |
           python deploy/conan/scripts/manage_recipes.py export
           conan install deploy/conan \
-            -of build/conan/linux-gcc-release-ocr \
-            -pr:h=deploy/conan/profiles/linux-gcc-release \
-            -pr:h=deploy/conan/profiles/dependency-versions-default \
-            -o "&:onnxruntime_use_cuda=False" \
-            -o "&:use_ffmpeg=False" \
-            -o "&:use_benchmark=False" \
-            --build=missing \
-            --no-remote
-          conan install deploy/conan \
             -of build/conan/linux-gcc-release-baas \
             -pr:h=deploy/conan/profiles/linux-gcc-release \
             -pr:h=deploy/conan/profiles/dependency-versions-default \
             -o "&:onnxruntime_use_cuda=False" \
             -o "&:use_ffmpeg=True" \
+            -o "&:use_lz4=False" \
             -o "&:use_benchmark=False" \
             --build=missing \
             --no-remote
-
-      - name: Build & Test OCR Server Preset
-        run: |
-          cmake --preset conan-linux-gcc-release-ocr \
-            -G Ninja \
-            -DBUILD_TESTING=ON \
-            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
-          cmake --build --preset conan-linux-gcc-release-ocr --parallel "$(nproc)"
-          ctest --preset conan-linux-gcc-release-ocr
 
       - name: Build & Test BAAS_APP Preset
         run: |
@@ -427,11 +391,10 @@ jobs:
           cmake --build --preset conan-linux-gcc-release-baas --parallel "$(nproc)"
           ctest --preset conan-linux-gcc-release-baas
 
-      - name: Merge & Sanitize Unified Desktop Package
+      - name: Stage & Sanitize Single-Binary Desktop Package
         run: |
           python deploy/conan/scripts/stage_prebuild_package.py \
             --platform linux-x64 \
-            --ocr-bin build/conan-linux-gcc-release-ocr/bin \
             --baas-bin build/conan-linux-gcc-release-baas/bin \
             --dest dist/baas-app-bin-linux-x64 \
             --commit "${GITHUB_SHA}"
@@ -448,7 +411,7 @@ jobs:
         if: ${{ needs.plan.outputs.publish_channel != 'none' }}
         env:
           PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
-          TARGET_BRANCH: linux-x64${{ needs.plan.outputs.branch_suffix }}
+          TARGET_BRANCH: baas-app-linux-x64${{ needs.plan.outputs.branch_suffix }}
         run: |
           set -euo pipefail
           if [ -z "${PREBUILD_TOKEN}" ]; then
@@ -466,7 +429,6 @@ jobs:
           fi
           python deploy/conan/scripts/stage_prebuild_package.py \
             --platform linux-x64 \
-            --ocr-bin build/conan-linux-gcc-release-ocr/bin \
             --baas-bin build/conan-linux-gcc-release-baas/bin \
             --dest prebuild \
             --commit "${GITHUB_SHA}"
@@ -504,7 +466,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "conan==${CONAN_VERSION}" pyyaml
-          python -m pip install -r apps/ocr_server/test/requirements.txt
 
       - name: Cache Conan Packages
         uses: actions/cache@v4
@@ -523,18 +484,6 @@ jobs:
           python deploy/conan/scripts/manage_recipes.py export
           conan profile detect --name baas-macos-release --force
           conan install deploy/conan \
-            -of build/conan/macos-appleclang-release-ocr \
-            -pr:h=baas-macos-release \
-            -pr:h=deploy/conan/profiles/dependency-versions-default \
-            -s:h arch=armv8 \
-            -s:h build_type=Release \
-            -s:h compiler.cppstd=20 \
-            -o "&:onnxruntime_use_cuda=False" \
-            -o "&:use_ffmpeg=False" \
-            -o "&:use_benchmark=False" \
-            --build=missing \
-            --no-remote
-          conan install deploy/conan \
             -of build/conan/macos-appleclang-release-baas \
             -pr:h=baas-macos-release \
             -pr:h=deploy/conan/profiles/dependency-versions-default \
@@ -543,19 +492,11 @@ jobs:
             -s:h compiler.cppstd=20 \
             -o "&:onnxruntime_use_cuda=False" \
             -o "&:use_ffmpeg=True" \
+            -o "&:use_lz4=False" \
             -o "&:use_benchmark=False" \
             -o "baas-ffmpeg/*:provider=system" \
             --build=missing \
             --no-remote
-
-      - name: Build & Test OCR Server Preset
-        run: |
-          cmake --preset conan-macos-appleclang-release-ocr \
-            -G Ninja \
-            -DBUILD_TESTING=ON \
-            -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
-          cmake --build --preset conan-macos-appleclang-release-ocr --parallel "$(sysctl -n hw.logicalcpu)"
-          ctest --preset conan-macos-appleclang-release-ocr
 
       - name: Build & Test BAAS_APP Preset
         run: |
@@ -566,11 +507,10 @@ jobs:
           cmake --build --preset conan-macos-appleclang-release-baas --parallel "$(sysctl -n hw.logicalcpu)"
           ctest --preset conan-macos-appleclang-release-baas
 
-      - name: Merge & Sanitize Unified Desktop Package
+      - name: Stage & Sanitize Single-Binary Desktop Package
         run: |
           python deploy/conan/scripts/stage_prebuild_package.py \
             --platform macos-arm64 \
-            --ocr-bin build/conan-macos-appleclang-release-ocr/bin \
             --baas-bin build/conan-macos-appleclang-release-baas/bin \
             --dest dist/baas-app-bin-macos-arm64 \
             --commit "${GITHUB_SHA}"
@@ -587,7 +527,7 @@ jobs:
         if: ${{ needs.plan.outputs.publish_channel != 'none' }}
         env:
           PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
-          TARGET_BRANCH: macos-arm64${{ needs.plan.outputs.branch_suffix }}
+          TARGET_BRANCH: baas-app-macos-arm64${{ needs.plan.outputs.branch_suffix }}
         run: |
           set -euo pipefail
           if [ -z "${PREBUILD_TOKEN}" ]; then
@@ -605,119 +545,7 @@ jobs:
           fi
           python deploy/conan/scripts/stage_prebuild_package.py \
             --platform macos-arm64 \
-            --ocr-bin build/conan-macos-appleclang-release-ocr/bin \
             --baas-bin build/conan-macos-appleclang-release-baas/bin \
-            --dest prebuild \
-            --commit "${GITHUB_SHA}"
-          git -C prebuild config user.name "github-actions[bot]"
-          git -C prebuild config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C prebuild add -A
-          if git -C prebuild diff --cached --quiet; then
-            echo "No changes to publish for ${TARGET_BRANCH}."
-          else
-            git -C prebuild commit -m "chore(prebuild): sync ${TARGET_BRANCH} from ${GITHUB_SHA}"
-            git -C prebuild push origin "HEAD:refs/heads/${TARGET_BRANCH}"
-          fi
-
-  android-ocr:
-    name: Build Android OCR (${{ matrix.target_arch }})
-    needs: plan
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target_arch: [arm64-v8a, x86_64]
-    steps:
-      - name: Checkout Exact Source Revision
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python & Conan
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Install Conan & Ninja
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install "conan==${CONAN_VERSION}" ninja pyyaml
-          conan profile detect --force
-
-      - name: Resolve Android NDK Path
-        run: |
-          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
-            echo "error: Android NDK not found in ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME" >&2
-            exit 1
-          fi
-          echo "RESOLVED_NDK_PATH=${NDK_PATH}" >> "${GITHUB_ENV}"
-
-      - name: Cache Conan Android Packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.conan2/p
-          key: conan2-android-${{ matrix.target_arch }}-${{ hashFiles('deploy/conan/**') }}
-
-      - name: Export Private Conan Recipes & Install Android Dependencies
-        run: |
-          python deploy/conan/scripts/manage_recipes.py export
-          conan install deploy/conan \
-            -of "build/conan/android-clang-release-ocr-${{ matrix.target_arch }}" \
-            -pr:h="deploy/conan/profiles/android-clang-${{ matrix.target_arch }}-release" \
-            -pr:h=deploy/conan/profiles/dependency-versions-default \
-            -c:h "tools.android:ndk_path=${RESOLVED_NDK_PATH}" \
-            -o "&:onnxruntime_use_cuda=False" \
-            -o "&:use_ffmpeg=False" \
-            -o "&:use_benchmark=False" \
-            --build=missing \
-            --no-remote
-
-      - name: Configure & Build Android OCR Shared Library
-        run: |
-          cmake --preset "conan-android-clang-release-ocr-${{ matrix.target_arch }}" \
-            -DANDROID_NDK_PATH="${RESOLVED_NDK_PATH}"
-          cmake --build --preset "conan-android-clang-release-ocr-${{ matrix.target_arch }}" --parallel "$(nproc)"
-
-      - name: Stage & Verify Android OCR Package
-        run: |
-          python deploy/conan/scripts/stage_prebuild_package.py \
-            --platform "android-${{ matrix.target_arch }}" \
-            --ocr-bin "build/conan-android-clang-release-ocr-${{ matrix.target_arch }}/bin" \
-            --dest "dist/baas-ocr-android-lib-${{ matrix.target_arch }}" \
-            --commit "${GITHUB_SHA}"
-
-      - name: Upload Android OCR Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: baas-ocr-android-lib-${{ matrix.target_arch }}
-          path: dist/baas-ocr-android-lib-${{ matrix.target_arch }}
-          include-hidden-files: true
-          if-no-files-found: error
-
-      - name: Publish Android OCR to BAAS_Cpp_prebuild
-        if: ${{ needs.plan.outputs.publish_channel != 'none' }}
-        env:
-          PREBUILD_TOKEN: ${{ secrets.GHA_TOKEN_SECRET }}
-          TARGET_BRANCH: android-${{ matrix.target_arch }}${{ needs.plan.outputs.branch_suffix }}
-        run: |
-          set -euo pipefail
-          if [ -z "${PREBUILD_TOKEN}" ]; then
-            echo "error: GHA_TOKEN_SECRET is required to push to pur1fying/BAAS_Cpp_prebuild" >&2
-            exit 1
-          fi
-          rm -rf prebuild
-          git init prebuild
-          git -C prebuild remote add origin "https://x-access-token:${PREBUILD_TOKEN}@github.com/pur1fying/BAAS_Cpp_prebuild.git"
-          if git -C prebuild ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
-            git -C prebuild fetch --depth=1 origin "${TARGET_BRANCH}"
-            git -C prebuild checkout -B "${TARGET_BRANCH}" FETCH_HEAD
-          else
-            git -C prebuild checkout --orphan "${TARGET_BRANCH}"
-          fi
-          python deploy/conan/scripts/stage_prebuild_package.py \
-            --platform "android-${{ matrix.target_arch }}" \
-            --ocr-bin "build/conan-android-clang-release-ocr-${{ matrix.target_arch }}/bin" \
             --dest prebuild \
             --commit "${GITHUB_SHA}"
           git -C prebuild config user.name "github-actions[bot]"
@@ -738,7 +566,6 @@ jobs:
       - desktop-windows-x64
       - desktop-linux-x64
       - desktop-macos-arm64
-      - android-ocr
     if: ${{ needs.plan.outputs.publish_channel == 'stable' }}
     runs-on: ubuntu-24.04
     steps:
@@ -755,8 +582,6 @@ jobs:
           (cd artifacts/baas-app-bin-windows-x64-cuda && zip -qr ../../release_assets/baas-app-bin-windows-x64-cuda.zip .)
           tar -C artifacts/baas-app-bin-linux-x64 -czf release_assets/baas-app-bin-linux-x64.tar.gz .
           tar -C artifacts/baas-app-bin-macos-arm64 -czf release_assets/baas-app-bin-macos-arm64.tar.gz .
-          (cd artifacts/baas-ocr-android-lib-arm64-v8a && zip -qr ../../release_assets/baas-ocr-android-arm64-v8a.zip . -i '*' '.*')
-          (cd artifacts/baas-ocr-android-lib-x86_64 && zip -qr ../../release_assets/baas-ocr-android-x86_64.zip . -i '*' '.*')
           tar -C artifacts/baas-workflow-check-linux-x64 -czf release_assets/baas-workflow-check-linux-x64.tar.gz .
           (cd release_assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release_assets

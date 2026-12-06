@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - pur1fy_dev
     tags:
       - 'v*'
     paths:
@@ -20,6 +21,7 @@ on:
   pull_request:
     branches:
       - main
+      - pur1fy_dev
     paths:
       - 'apps/BAAS/**'
       - 'cmake/**'
