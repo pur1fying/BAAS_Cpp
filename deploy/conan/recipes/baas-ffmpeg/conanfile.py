@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -174,17 +175,34 @@ class BAASFfmpegConan(ConanFile):
             configure_cmd = " ".join(
                 [shlex.quote((source_dir / "configure").as_posix()), *[shlex.quote(arg) for arg in configure_args]]
             )
-            script = (
+            configure_script = (
                 "set -euo pipefail; "
                 "echo \"cl=$(command -v cl)\"; "
                 "echo \"link=$(command -v link)\"; "
                 "echo \"nasm=$(command -v nasm || echo none)\"; "
-                f"{configure_cmd}; "
-                "sed -i 's/^#define CC_IDENT .*/#define CC_IDENT \"msvc\"/' config.h; "
-                f"make -j{jobs}; "
-                "make install"
+                f"{configure_cmd}"
             )
-            self._run_checked([str(bash_exe), "-c", script], cwd=build_dir, env=env)
+            self._run_checked([str(bash_exe), "-c", configure_script], cwd=build_dir, env=env)
+
+            config_h = build_dir / "config.h"
+            if config_h.is_file():
+                text = config_h.read_text(encoding="utf-8", errors="replace")
+                text = re.sub(r"^#define CC_IDENT .*$", '#define CC_IDENT "msvc"', text, flags=re.MULTILINE)
+                config_h.write_text(text, encoding="utf-8", newline="\n")
+
+            config_mak = build_dir / "ffbuild" / "config.mak"
+            if config_mak.is_file():
+                text = config_mak.read_text(encoding="utf-8", errors="replace")
+                text = re.sub(
+                    r"^(CCDEP|CXXDEP|ASDEP|HOSTCCDEP)=.*$",
+                    r"\1=",
+                    text,
+                    flags=re.MULTILINE,
+                )
+                config_mak.write_text(text, encoding="utf-8", newline="\n")
+
+            build_script = f"set -euo pipefail; make -j{jobs}; make install"
+            self._run_checked([str(bash_exe), "-c", build_script], cwd=build_dir, env=env)
             return
 
         has_x86asm = bool(shutil.which("nasm") or shutil.which("yasm"))

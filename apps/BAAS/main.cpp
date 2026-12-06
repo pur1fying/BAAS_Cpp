@@ -301,21 +301,41 @@ int main(int argc, char** argv)
             }
         }
 
-        std::jthread parent_watchdog;
-        if (opts.parent_pid.has_value()) {
-            const std::uint64_t watched_pid = *opts.parent_pid;
-            parent_watchdog = std::jthread([stop_bridge, watched_pid](std::stop_token stoken) {
-                std::mutex wait_mutex;
-                std::condition_variable_any wait_cv;
-                while (!stoken.stop_requested()) {
-                    if (!is_process_alive(watched_pid)) {
-                        stop_bridge->trigger_stop();
-                        return;
+        struct ParentWatchdogGuard {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool stopping = false;
+            std::thread worker;
+
+            void start(const std::shared_ptr<SharedStopBridge>& bridge, std::uint64_t watched_pid)
+            {
+                worker = std::thread([this, bridge, watched_pid]() {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    while (!stopping) {
+                        if (!is_process_alive(watched_pid)) {
+                            lock.unlock();
+                            bridge->trigger_stop();
+                            return;
+                        }
+                        cv.wait_for(lock, std::chrono::milliseconds(200), [this]() { return stopping; });
                     }
-                    std::unique_lock<std::mutex> lock(wait_mutex);
-                    wait_cv.wait_for(lock, stoken, std::chrono::milliseconds(200), []() { return false; });
+                });
+            }
+
+            ~ParentWatchdogGuard()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stopping = true;
                 }
-            });
+                cv.notify_all();
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        } parent_watchdog;
+        if (opts.parent_pid.has_value()) {
+            parent_watchdog.start(stop_bridge, *opts.parent_pid);
         }
 
         if (headless_mode) {
