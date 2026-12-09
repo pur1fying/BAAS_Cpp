@@ -11,6 +11,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -21,6 +22,7 @@
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "BAASLogger.h"
+#include "ThreadPool.h"
 
 using baas::BAAS_Yolo_v8;
 using baas::BAASOCR;
@@ -92,14 +94,17 @@ void test_shared_model_cache_dedup_and_concurrency()
     require_true(first.get() == second.get(), "deduplicated shared_ptr must point to same instance");
     require_true(construct_count.load() == 1, "factory must run only once per unique key");
 
-    // External holders first & second still exist -> use_count > 1 -> try_release must refuse.
+    // External holders first & second still exist -> try_release must refuse.
     require_true(!cache.try_release("det_v4.onnx"), "try_release must return false while external holders exist");
     second.reset();
     require_true(!cache.try_release("det_v4.onnx"), "try_release must still return false while 1 external holder exists");
+    std::weak_ptr<FakeModel> observer = first;
     first.reset();
-    require_true(cache.try_release("det_v4.onnx"), "try_release must succeed once all external holders reset");
-    require_true(cache.size() == 0, "cache size should be 0 after release");
-    require_true(destroy_count.load() == 1, "released model must be destroyed");
+    require_true(observer.expired(), "weak_ptr cache must allow immediate destruction when last holder resets");
+    require_true(destroy_count.load() == 1, "model must be destroyed immediately when last external holder resets");
+    require_true(!cache.contains("det_v4.onnx"), "contains() must return false once cached weak_ptr expires");
+    require_true(cache.try_release("det_v4.onnx"), "try_release must prune expired entry after all external holders reset");
+    require_true(cache.size() == 0, "cache size should be 0 after pruning");
 
     // Failed factory must not insert a broken entry.
     bool factory_threw = false;
@@ -138,6 +143,59 @@ void test_shared_model_cache_dedup_and_concurrency()
     }
     require_true(cache.try_release_all() == 0, "try_release_all must clear all unreferenced models");
     require_true(concurrent_creations.load() >= 4, "concurrent stress test must construct models");
+}
+
+void test_thread_pool_and_shared_model_cache_release()
+{
+    baas::ThreadPool pool(4);
+    pool.init();
+
+    SharedModelCache<FakeModel> cache;
+    std::atomic<int> destroy_count{0};
+    std::vector<std::weak_ptr<FakeModel>> observers;
+    observers.reserve(8);
+
+    {
+        std::vector<std::shared_ptr<FakeModel>> active_models;
+        std::vector<std::future<void>> init_tasks;
+        for (int i = 0; i < 8; ++i) {
+            const std::string key = "pooled_model_" + std::to_string(i);
+            auto [model, created] = cache.get_or_create(key, [&]() {
+                return std::make_shared<FakeModel>(key, &destroy_count);
+            });
+            require_true(created, "fresh pooled model key must create new instance");
+            observers.emplace_back(model);
+            active_models.push_back(model);
+
+            if (i < 4) {
+                std::weak_ptr<FakeModel> weak_model = model;
+                init_tasks.push_back(pool.submit([weak_model]() {
+                    if (auto locked = weak_model.lock()) {
+                        require_true(!locked->name.empty(), "locked model must be valid");
+                    }
+                }));
+            } else {
+                // Even if a caller submits a strong shared_ptr capture, ThreadPool must release it on completion.
+                init_tasks.push_back(pool.submit([model]() {
+                    require_true(!model->name.empty(), "captured model must be valid");
+                }));
+            }
+        }
+        for (auto& task : init_tasks) {
+            task.get();
+        }
+        active_models.clear();
+    }
+
+    // Pool stays running and idle; every model must already be destroyed and cache must prune cleanly to 0.
+    for (const auto& obs : observers) {
+        require_true(obs.expired(), "model must not stay pinned by idle ThreadPool workers");
+    }
+    require_true(destroy_count.load() == 8, "all 8 pooled models must be destroyed before pool shutdown");
+    require_true(cache.try_release_all() == 0, "try_release_all must prune all expired weak entries");
+    require_true(cache.size() == 0, "cache size must reach 0 while ThreadPool remains idle");
+
+    pool.shutdown();
 }
 
 void test_utf8_unique_characters()
@@ -325,6 +383,7 @@ int main()
     baas::BAASGlobalLogger = baas::GlobalLogger::getGlobalLogger();
 
     test_shared_model_cache_dedup_and_concurrency();
+    test_thread_pool_and_shared_model_cache_release();
     test_utf8_unique_characters();
     test_ocr_instance_thread_safety_and_json();
     test_ort_and_yolo_safety();

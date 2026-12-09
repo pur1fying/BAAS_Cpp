@@ -17,6 +17,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -459,6 +460,50 @@ void test_thread_pool_rapid_submit_and_shutdown()
                     "Every queued ThreadPool task must complete before shutdown finishes"
             );
         }
+    }
+
+    // Idle workers must release captured shared_ptr objects immediately upon task completion
+    // (both normal return and exception) without waiting for subsequent tasks or pool shutdown.
+    {
+        baas::ThreadPool pool(4);
+        pool.init();
+
+        std::vector<std::weak_ptr<int>> observers;
+        std::vector<std::future<void>> futures;
+        observers.reserve(8);
+        futures.reserve(8);
+        for (int i = 0; i < 8; ++i) {
+            auto payload = std::make_shared<int>(i);
+            observers.emplace_back(payload);
+            futures.push_back(pool.submit([payload, i]() {
+                if (i % 2 == 1) {
+                    throw std::runtime_error("simulated task error");
+                }
+                (void)*payload;
+            }));
+        }
+
+        for (std::size_t i = 0; i < futures.size(); ++i) {
+            bool threw = false;
+            try {
+                futures[i].get();
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            REQUIRE(
+                    threw == (i % 2 == 1),
+                    "ThreadPool exception propagation must match throwing tasks"
+            );
+        }
+
+        for (const auto& observer : observers) {
+            REQUIRE(
+                    observer.expired(),
+                    "ThreadPool worker must not retain captured shared_ptr after future.get() returns"
+            );
+        }
+
+        pool.shutdown();
     }
 }
 

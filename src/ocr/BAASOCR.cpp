@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -264,16 +266,41 @@ std::vector<int> BAASOCR::init(
                     pending.db_nets.size() + pending.angle_nets.size() + pending.crnn_nets.size()
             );
             for (const auto& net : pending.db_nets) {
-                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+                std::weak_ptr<DbNet> weak_net = net;
+                tasks.push_back(pool_->submit([weak_net]() {
+                    if (auto locked = weak_net.lock()) {
+                        locked->initModel();
+                    }
+                }));
             }
             for (const auto& net : pending.angle_nets) {
-                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+                std::weak_ptr<AngleNet> weak_net = net;
+                tasks.push_back(pool_->submit([weak_net]() {
+                    if (auto locked = weak_net.lock()) {
+                        locked->initModel();
+                    }
+                }));
             }
             for (const auto& net : pending.crnn_nets) {
-                tasks.push_back(pool_->submit([net]() { net->initModel(); }));
+                std::weak_ptr<CrnnNet> weak_net = net;
+                tasks.push_back(pool_->submit([weak_net]() {
+                    if (auto locked = weak_net.lock()) {
+                        locked->initModel();
+                    }
+                }));
             }
+            std::exception_ptr first_error;
             for (auto& task : tasks) {
-                task.get();
+                try {
+                    task.get();
+                } catch (...) {
+                    if (!first_error) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+            if (first_error) {
+                std::rethrow_exception(first_error);
             }
         } else {
             for (const auto& net : pending.db_nets) {

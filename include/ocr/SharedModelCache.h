@@ -29,8 +29,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(key);
-        if (it != entries_.end() && it->second != nullptr) {
-            return {it->second, false};
+        if (it != entries_.end()) {
+            if (auto existing = it->second.lock()) {
+                return {std::move(existing), false};
+            }
+            entries_.erase(it);
         }
         std::shared_ptr<Net> instance = std::forward<Factory>(factory)();
         entries_[key] = instance;
@@ -44,7 +47,7 @@ public:
         if (it == entries_.end()) {
             return false;
         }
-        if (it->second.use_count() > 1) {
+        if (!it->second.expired()) {
             return false;
         }
         entries_.erase(it);
@@ -55,7 +58,7 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->second.use_count() > 1) {
+            if (!it->second.expired()) {
                 ++it;
                 continue;
             }
@@ -73,7 +76,8 @@ public:
     [[nodiscard]] bool contains(const std::string& key) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return entries_.find(key) != entries_.end();
+        auto it = entries_.find(key);
+        return it != entries_.end() && !it->second.expired();
     }
 
     [[nodiscard]] std::size_t size() const
@@ -84,7 +88,7 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::map<std::string, std::shared_ptr<Net>> entries_;
+    std::map<std::string, std::weak_ptr<Net>> entries_;
 };
 
 BAAS_NAMESPACE_END

@@ -37,22 +37,21 @@ private:
 
         void operator()()
         {
-            std::function<void()> func;
             while (true) {
-                bool dequeued = false;
+                std::function<void()> func;
                 {
                     std::unique_lock<std::mutex> lock(m_pool->m_conditional_mutex);
                     m_pool->m_conditional_lock.wait(lock, [this]() {
                         return m_pool->m_shutdown.load() || !m_pool->m_queue.empty();
                     });
-                    dequeued = m_pool->m_queue.pop(func);
-                    if (!dequeued && m_pool->m_shutdown.load()) {
-                        return;
+                    if (!m_pool->m_queue.pop(func)) {
+                        if (m_pool->m_shutdown.load()) {
+                            return;
+                        }
+                        continue;
                     }
                 }
-                if (dequeued) {
-                    func();
-                }
+                func();
             }
         }
     };
@@ -109,12 +108,35 @@ public:
     ) -> std::future<std::invoke_result_t<F, Args...>>
     {
         using ReturnType = std::invoke_result_t<F, Args...>;
-        std::function<ReturnType()> bound_func =
-                std::bind(std::forward<F>(f), std::forward<Args>(args)...);
-        auto task_ptr = std::make_shared<std::packaged_task<ReturnType()>>(std::move(bound_func));
+        auto task_fn = std::make_shared<std::function<ReturnType()>>(
+                std::bind(std::forward<F>(f), std::forward<Args>(args)...)
+        );
+        auto promise = std::make_shared<std::promise<ReturnType>>();
+        std::future<ReturnType> future = promise->get_future();
 
-        std::function<void()> wrapper_func = [task_ptr]() {
-            (*task_ptr)();
+        // Destroy the bound callable before signaling the promise so any captured
+        // resources (such as shared_ptr handles) are already released when future.get() returns.
+        std::function<void()> wrapper_func = [task_fn, promise]() {
+            std::function<ReturnType()> fn = std::move(*task_fn);
+            *task_fn = nullptr;
+            try {
+                if constexpr (std::is_void_v<ReturnType>) {
+                    fn();
+                    fn = nullptr;
+                    promise->set_value();
+                } else if constexpr (std::is_reference_v<ReturnType>) {
+                    ReturnType result = fn();
+                    fn = nullptr;
+                    promise->set_value(result);
+                } else {
+                    ReturnType result = fn();
+                    fn = nullptr;
+                    promise->set_value(std::move(result));
+                }
+            } catch (...) {
+                fn = nullptr;
+                promise->set_exception(std::current_exception());
+            }
         };
 
         {
@@ -123,7 +145,7 @@ public:
         }
         m_conditional_lock.notify_one();
 
-        return task_ptr->get_future();
+        return future;
     }
 };
 
