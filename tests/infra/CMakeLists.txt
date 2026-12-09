@@ -23,10 +23,6 @@ baas_link_runtime_target(
         LIBRARIES
         BAAS::ConfigAndResource
         BAAS::Ipc
-        PACKAGES
-        baas-opencv
-        baas-spdlog
-        baas-simdutf
 )
 
 add_test(

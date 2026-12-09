@@ -183,6 +183,7 @@ jobs:
           cp -f "${BIN}" dist/workflow-check-linux-x64/baas_workflow_check
           strip dist/workflow-check-linux-x64/baas_workflow_check
           chmod 0755 dist/workflow-check-linux-x64/baas_workflow_check
+          ls -lh dist/workflow-check-linux-x64/baas_workflow_check
           (cd dist/workflow-check-linux-x64 && sha256sum baas_workflow_check > SHA256SUMS.txt)
 
       - name: Upload baas_workflow_check Artifact
@@ -242,11 +243,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/p
-          key: conan2-v2-win-x64-${{ matrix.variant }}-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
+          key: conan2-v3-win-x64-${{ matrix.variant }}-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
           restore-keys: |
-            conan2-v2-win-x64-${{ matrix.variant }}-
-            conan2-v2-win-x64-
-            conan2-win-x64-${{ matrix.variant }}-
+            conan2-v3-win-x64-${{ matrix.variant }}-
 
       - name: Setup MSYS2 Build Tools for Minimal H.264 FFmpeg
         id: msys2
@@ -395,10 +394,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/p
-          key: conan2-v2-linux-x64-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
+          key: conan2-v3-linux-x64-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
           restore-keys: |
-            conan2-v2-linux-x64-
-            conan2-linux-x64-
+            conan2-v3-linux-x64-
 
       - name: Cache Locked Resource Downloads
         uses: actions/cache@v4
@@ -514,10 +512,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/p
-          key: conan2-v2-macos-arm64-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
+          key: conan2-v3-macos-arm64-${{ hashFiles('deploy/conan/conanfile.py', 'deploy/conan/profiles/**', 'deploy/conan/recipes/**') }}
           restore-keys: |
-            conan2-v2-macos-arm64-
-            conan2-macos-arm64-
+            conan2-v3-macos-arm64-
 
       - name: Cache Locked Resource Downloads
         uses: actions/cache@v4
@@ -537,6 +534,10 @@ jobs:
             -s:h arch=armv8 \
             -s:h build_type=Release \
             -s:h compiler.cppstd=20 \
+            -c:h 'tools.build:cflags=["-O3","-DNDEBUG","-g0","-ffunction-sections","-fdata-sections","-fvisibility=hidden"]' \
+            -c:h 'tools.build:cxxflags=["-O3","-DNDEBUG","-g0","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-fvisibility-inlines-hidden"]' \
+            -c:h 'tools.build:exelinkflags=["-Wl,-dead_strip"]' \
+            -c:h 'tools.build:sharedlinkflags=["-Wl,-dead_strip"]' \
             -o "&:onnxruntime_use_cuda=False" \
             -o "&:use_ffmpeg=True" \
             -o "&:use_lz4=False" \

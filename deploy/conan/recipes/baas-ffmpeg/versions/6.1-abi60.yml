@@ -7,8 +7,8 @@ sources:
       strip_prefix: "ffmpeg-6.1.3"
 build:
   configure_flags:
-    - "--enable-shared"
-    - "--disable-static"
+    - "--disable-shared"
+    - "--enable-static"
     - "--disable-doc"
     - "--disable-programs"
     - "--disable-everything"

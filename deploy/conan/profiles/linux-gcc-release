@@ -9,3 +9,7 @@ build_type=Release
 
 [conf]
 tools.build:compiler_executables={"c": "gcc-13", "cpp": "g++-13"}
+tools.build:cflags=["-O3","-DNDEBUG","-g0","-ffunction-sections","-fdata-sections","-fvisibility=hidden"]
+tools.build:cxxflags=["-O3","-DNDEBUG","-g0","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-fvisibility-inlines-hidden"]
+tools.build:exelinkflags=["-Wl,--gc-sections","-Wl,--strip-all"]
+tools.build:sharedlinkflags=["-Wl,--gc-sections","-Wl,--strip-all"]

@@ -7,7 +7,7 @@ class BAASSimdutfConan(ConanFile):
     name = "baas-simdutf"
     version = "6.2.0"
     license = "Apache-2.0"
-    package_type = "shared-library"
+    package_type = "static-library"
     settings = "os", "arch", "compiler", "build_type"
 
     def layout(self):
@@ -21,6 +21,9 @@ class BAASSimdutfConan(ConanFile):
         tc = CMakeToolchain(self)
         for key, value in self.conan_data["build"]["cmake_options"].items():
             tc.variables[key] = str(value)
+        if self.settings.os == "Windows":
+            # Prevent simdutf 6.2.0 from defaulting SIMDUTF_DLLIMPORTEXPORT to __declspec(dllexport) in static builds.
+            tc.preprocessor_definitions["SIMDUTF_DLLIMPORTEXPORT"] = ""
         tc.generate()
 
     def build(self):
@@ -36,5 +39,6 @@ class BAASSimdutfConan(ConanFile):
         self.cpp_info.set_property("cmake_file_name", "baas-simdutf")
         self.cpp_info.set_property("cmake_target_name", "BAAS::simdutf")
         self.cpp_info.libs = collect_libs(self)
-        self.cpp_info.bindirs = ["bin"]
-        self.cpp_info.defines = ["SIMDUTF_USING_LIBRARY=1"]
+        self.cpp_info.bindirs = []
+        if self.settings.os == "Windows":
+            self.cpp_info.defines = ["SIMDUTF_DLLIMPORTEXPORT="]

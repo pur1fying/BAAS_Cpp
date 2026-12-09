@@ -159,11 +159,7 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
             LIBRARIES
             BAAS_auto_fight_runtime
             PACKAGES
-            baas-opencv
             baas-onnxruntime
-            baas-ffmpeg
-            baas-spdlog
-            baas-simdutf
     )
     add_test(
             NAME BAAS_auto_fight_execution_test

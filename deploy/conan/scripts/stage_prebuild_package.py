@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -40,6 +41,12 @@ FORBIDDEN_FILE_NAMES = {
     "fastboot.exe",
 }
 
+CPU_ONLY_FORBIDDEN_FILES = {
+    "libonnxruntime_providers_shared.dylib",
+    "libonnxruntime_providers_shared.so",
+    "onnxruntime_providers_shared.dll",
+}
+
 FORBIDDEN_FILE_PREFIXES = (
     "avdevice",
     "avfilter",
@@ -57,6 +64,22 @@ FORBIDDEN_FILE_PREFIXES = (
     "libswresample",
     "lz4",
     "swresample",
+)
+
+# Libraries statically linked (or header-only) into BAAS_APP must never ship as stray shared libs.
+FORBIDDEN_SHARED_LIB_PREFIXES = (
+    "avcodec",
+    "avutil",
+    "libavcodec",
+    "libavutil",
+    "libopencv",
+    "libsimdutf",
+    "libspdlog",
+    "libswscale",
+    "opencv_",
+    "simdutf",
+    "spdlog",
+    "swscale",
 )
 
 FORBIDDEN_SUFFIXES = {
@@ -91,17 +114,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _should_skip_file(path: Path) -> bool:
-    lower_name = path.name.lower()
-    if lower_name in FORBIDDEN_FILE_NAMES:
-        return True
-    if any(lower_name.startswith(prefix) for prefix in FORBIDDEN_FILE_PREFIXES):
-        return True
-    if path.suffix.lower() in FORBIDDEN_SUFFIXES:
-        return True
-    return False
-
-
 def _is_shared_library(path: Path) -> bool:
     lower_name = path.name.lower()
     return (
@@ -110,6 +122,67 @@ def _is_shared_library(path: Path) -> bool:
         or lower_name.endswith(".so")
         or ".so." in lower_name
     )
+
+
+def _is_unversioned_unix_shared_lib(name: str) -> bool:
+    lower = name.lower()
+    if lower.endswith(".so"):
+        return True
+    if lower.endswith(".dylib") and not re.search(r"\.[0-9]+.*\.dylib$", lower):
+        return True
+    return False
+
+
+def _should_skip_file(path: Path, platform: str) -> bool:
+    lower_name = path.name.lower()
+    if lower_name in FORBIDDEN_FILE_NAMES:
+        return True
+    if platform != "windows-x64-cuda" and lower_name in CPU_ONLY_FORBIDDEN_FILES:
+        return True
+    if any(lower_name.startswith(prefix) for prefix in FORBIDDEN_FILE_PREFIXES):
+        return True
+    if _is_shared_library(path) and any(
+        lower_name.startswith(prefix) for prefix in FORBIDDEN_SHARED_LIB_PREFIXES
+    ):
+        return True
+    if path.suffix.lower() in FORBIDDEN_SUFFIXES:
+        return True
+    return False
+
+
+def _has_identical_versioned_sibling(src_file: Path, sibling_names: list[str]) -> bool:
+    name = src_file.name
+    lower = name.lower()
+    if lower.endswith(".so"):
+        prefix = lower + "."
+        candidates = [
+            src_file.parent / sib
+            for sib in sibling_names
+            if sib != name and sib.lower().startswith(prefix)
+        ]
+    elif lower.endswith(".dylib"):
+        stem = lower[: -len(".dylib")]
+        pattern = re.compile(rf"^{re.escape(stem)}\.[0-9]+.*\.dylib$")
+        candidates = [
+            src_file.parent / sib
+            for sib in sibling_names
+            if sib != name and pattern.match(sib.lower())
+        ]
+    else:
+        return False
+
+    if not candidates:
+        return False
+    src_size = src_file.stat().st_size
+    src_hash: str | None = None
+    for cand in candidates:
+        if not cand.is_file() or cand.stat().st_size != src_size:
+            continue
+        if src_hash is None:
+            src_hash = _sha256_file(src_file)
+        if _sha256_file(cand) == src_hash:
+            return True
+    return False
 
 
 def _clear_destination_preserving_git(dest: Path) -> None:
@@ -123,7 +196,7 @@ def _clear_destination_preserving_git(dest: Path) -> None:
             shutil.rmtree(child)
 
 
-def _copy_tree_sanitized(src_root: Path, dst_root: Path) -> None:
+def _copy_tree_sanitized(src_root: Path, dst_root: Path, platform: str) -> None:
     resolved_src_root = src_root.resolve()
     if not resolved_src_root.is_dir():
         raise FileNotFoundError(f"source bin directory does not exist: {src_root}")
@@ -148,15 +221,25 @@ def _copy_tree_sanitized(src_root: Path, dst_root: Path) -> None:
 
         for fname in filenames:
             src_file = current_path / fname
-            if _should_skip_file(src_file):
+            if _should_skip_file(src_file, platform):
                 continue
             if src_file.is_symlink():
-                # Materialize intra-tree SONAME symlinks as regular files so updaters see zero symlinks.
                 resolved_target = src_file.resolve()
                 if not resolved_target.is_file():
                     raise ValueError(f"broken symbolic link in build output: {src_file}")
+                # Skip unversioned compile-time linker symlinks when their versioned target sits beside them.
+                if (
+                    _is_unversioned_unix_shared_lib(fname)
+                    and resolved_target != src_file
+                    and resolved_target.parent == src_file.parent
+                ):
+                    continue
                 src_to_copy = resolved_target
             else:
+                if _is_unversioned_unix_shared_lib(fname) and _has_identical_versioned_sibling(
+                    src_file, filenames
+                ):
+                    continue
                 src_to_copy = src_file
 
             dst_file = target_dir / fname
@@ -188,7 +271,16 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tuple[int, int]:
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root_dir, _, filenames in os.walk(path, followlinks=False):
+        root_path = Path(root_dir)
+        for fname in filenames:
+            total += (root_path / fname).stat().st_size
+    return total
+
+
+def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tuple[int, int, dict]:
     file_count = 0
     total_size_bytes = 0
 
@@ -207,7 +299,7 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tu
             fpath = root_path / fname
             if fpath.is_symlink():
                 raise RuntimeError(f"staged package contains file symlink: {fpath}")
-            if _should_skip_file(fpath):
+            if _should_skip_file(fpath, platform):
                 raise RuntimeError(f"staged package contains forbidden file: {fpath}")
             file_count += 1
             total_size_bytes += fpath.stat().st_size
@@ -261,21 +353,31 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tu
         encoding="utf-8",
         newline="\n",
     )
-    return file_count, total_size_bytes
+    return file_count, total_size_bytes, manifest
 
 
 def main() -> int:
     args = parse_args()
     dest = args.dest.resolve()
     _clear_destination_preserving_git(dest)
-    _copy_tree_sanitized(args.baas_bin, dest)
+    _copy_tree_sanitized(args.baas_bin, dest, args.platform)
     _prune_empty_dirs(dest)
-    file_count, total_size_bytes = _verify_and_write_metadata(dest, args.platform, args.commit)
+    file_count, total_size_bytes, manifest = _verify_and_write_metadata(dest, args.platform, args.commit)
     total_mib = total_size_bytes / (1024 * 1024)
     print(
         f"Staged verified single-binary package for {args.platform} at {dest} "
         f"({file_count} files, {total_mib:.2f} MiB)"
     )
+    for name, info in manifest["binaries"].items():
+        print(f"  binary   {name}: {info['size_bytes'] / (1024 * 1024):.2f} MiB ({info['size_bytes']} B)")
+    for name, info in manifest["shared_libraries"].items():
+        print(f"  shlib    {name}: {info['size_bytes'] / (1024 * 1024):.2f} MiB ({info['size_bytes']} B)")
+    resource_root = dest / "resource"
+    if resource_root.is_dir():
+        for child in sorted(resource_root.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir():
+                size_b = _dir_size_bytes(child)
+                print(f"  resource {child.name}/: {size_b / (1024 * 1024):.2f} MiB ({size_b} B)")
     return 0
 
 

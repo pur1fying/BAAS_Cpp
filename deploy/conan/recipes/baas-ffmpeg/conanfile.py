@@ -14,7 +14,7 @@ class BAASFfmpegConan(ConanFile):
     name = "baas-ffmpeg"
     version = "6.1-abi60"
     license = "LGPL-2.1-or-later"
-    package_type = "shared-library"
+    package_type = "static-library"
     settings = "os", "arch", "compiler", "build_type"
     options = {"provider": ["source", "system"]}
     default_options = {"provider": "source"}
@@ -113,16 +113,18 @@ class BAASFfmpegConan(ConanFile):
             args.append("--toolchain=msvc")
             args.append("--target-os=win64" if arch == "x86_64" else "--target-os=win32")
             args.append(f"--arch={'x86_64' if arch == 'x86_64' else 'x86'}")
-            crt_flag = "-MDd" if is_debug else "-MD"
+            crt_flag = "-MDd" if is_debug else "-MD -Gy -Gw"
             args.append(f"--extra-cflags={crt_flag}")
             if not has_x86asm:
                 args.append("--disable-x86asm")
         elif os_name == "Linux":
             args.append("--enable-pic")
+            args.append("--extra-cflags=-ffunction-sections -fdata-sections")
             if arch in {"x86", "x86_64"} and not has_x86asm:
                 args.append("--disable-x86asm")
         elif os_name == "Macos":
             args.append("--enable-pic")
+            args.append("--extra-cflags=-ffunction-sections -fdata-sections")
             if arch == "armv8":
                 args.append("--arch=arm64")
             elif arch in {"x86", "x86_64"} and not has_x86asm:
@@ -211,40 +213,6 @@ class BAASFfmpegConan(ConanFile):
         self._run_checked(["make", f"-j{jobs}"], cwd=build_dir, env=env)
         self._run_checked(["make", "install"], cwd=build_dir, env=env)
 
-    def _fix_macos_install_names(self, lib_dir: Path, stage_lib_dir: Path) -> None:
-        dylibs = sorted(
-            path for path in lib_dir.glob("*.dylib") if path.is_file() and not path.is_symlink()
-        )
-        old_prefix = stage_lib_dir.as_posix().rstrip("/")
-        for dylib in dylibs:
-            parts = dylib.name.split(".")
-            soname = f"{parts[0]}.{parts[1]}.dylib" if len(parts) >= 3 and parts[1].isdigit() else dylib.name
-            self._run_checked(
-                ["install_name_tool", "-id", f"@rpath/{soname}", str(dylib)],
-                cwd=lib_dir,
-                env=os.environ.copy(),
-            )
-            otool = subprocess.run(
-                ["otool", "-L", str(dylib)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            for line in otool.stdout.splitlines()[1:]:
-                dep = line.strip().split(" ", 1)[0]
-                if dep.startswith(old_prefix + "/"):
-                    dep_name = Path(dep).name
-                    self._run_checked(
-                        ["install_name_tool", "-change", dep, f"@rpath/{dep_name}", str(dylib)],
-                        cwd=lib_dir,
-                        env=os.environ.copy(),
-                    )
-            self._run_checked(
-                ["codesign", "--force", "--sign", "-", str(dylib)],
-                cwd=lib_dir,
-                env=os.environ.copy(),
-            )
-
     def package(self):
         if str(self.options.provider) == "system":
             return
@@ -254,30 +222,33 @@ class BAASFfmpegConan(ConanFile):
         for header_dir in ("libavcodec", "libavutil", "libswscale"):
             copy(self, "*", str(stage / "include" / header_dir), str(package / "include" / header_dir))
 
+        pkg_lib = package / "lib"
+        pkg_lib.mkdir(parents=True, exist_ok=True)
         if self.settings.os == "Windows":
             for lib_name in ("avcodec", "avutil", "swscale"):
-                copy(self, f"{lib_name}.lib", str(stage / "bin"), str(package / "lib"))
-                copy(self, f"{lib_name}.lib", str(stage / "lib"), str(package / "lib"))
-                copy(self, f"{lib_name}-*.dll", str(stage / "bin"), str(package / "bin"))
-        elif self.settings.os == "Linux":
-            for lib_name in ("libavcodec", "libavutil", "libswscale"):
-                copy(self, f"{lib_name}.so*", str(stage / "lib"), str(package / "lib"))
-        elif self.settings.os == "Macos":
-            for lib_name in ("libavcodec", "libavutil", "libswscale"):
-                copy(self, f"{lib_name}*.dylib", str(stage / "lib"), str(package / "lib"))
-            self._fix_macos_install_names(package / "lib", stage / "lib")
+                candidates = [
+                    stage / "lib" / f"lib{lib_name}.a",
+                    stage / "lib" / f"{lib_name}.lib",
+                    stage / "bin" / f"{lib_name}.lib",
+                ]
+                src = next((c for c in candidates if c.is_file()), None)
+                if src is not None:
+                    shutil.copy2(src, pkg_lib / f"{lib_name}.lib")
+        else:
+            for lib_name in ("libavcodec.a", "libavutil.a", "libswscale.a"):
+                copy(self, lib_name, str(stage / "lib"), str(pkg_lib))
 
         self._check_minimum_package()
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "baas-ffmpeg")
         self.cpp_info.set_property("cmake_target_name", "BAAS::FFmpeg")
-        self.cpp_info.libs = ["avcodec", "avutil", "swscale"]
-        self.cpp_info.bindirs = ["bin"] if self.settings.os == "Windows" else ["lib", "bin"]
+        # Link order matters for static archives on single-pass GNU ld: avutil must come last.
+        self.cpp_info.libs = ["avcodec", "swscale", "avutil"]
+        self.cpp_info.bindirs = []
         if str(self.options.provider) == "system":
             self.cpp_info.includedirs = []
             self.cpp_info.libdirs = []
-            self.cpp_info.bindirs = []
             if self.settings.os == "Macos":
                 prefix = self._macos_system_prefix()
                 if prefix is not None:
@@ -290,6 +261,14 @@ class BAASFfmpegConan(ConanFile):
                     self.cpp_info.exelinkflags = link_flags
             self.cpp_info.system_libs = self.cpp_info.libs
             self.cpp_info.libs = []
+            return
+
+        if self.settings.os == "Windows":
+            self.cpp_info.system_libs = ["bcrypt"]
+        elif self.settings.os == "Linux":
+            self.cpp_info.system_libs = ["pthread", "m"]
+        elif self.settings.os == "Macos":
+            self.cpp_info.system_libs = ["m"]
 
     def _check_minimum_package(self):
         package = Path(self.package_folder)
@@ -303,27 +282,16 @@ class BAASFfmpegConan(ConanFile):
                     package / "lib" / "avcodec.lib",
                     package / "lib" / "avutil.lib",
                     package / "lib" / "swscale.lib",
-                    package / "bin" / "avcodec-60.dll",
-                    package / "bin" / "avutil-58.dll",
-                    package / "bin" / "swscale-7.dll",
                 ]
             )
-        elif self.settings.os == "Linux":
+        else:
             required.extend(
                 [
-                    package / "lib" / "libavcodec.so",
-                    package / "lib" / "libavutil.so",
-                    package / "lib" / "libswscale.so",
-                ]
-            )
-        elif self.settings.os == "Macos":
-            required.extend(
-                [
-                    package / "lib" / "libavcodec.dylib",
-                    package / "lib" / "libavutil.dylib",
-                    package / "lib" / "libswscale.dylib",
+                    package / "lib" / "libavcodec.a",
+                    package / "lib" / "libavutil.a",
+                    package / "lib" / "libswscale.a",
                 ]
             )
         missing = [str(path.relative_to(package)) for path in required if not path.exists()]
         if missing:
-            raise ConanException("FFmpeg package is missing required files: " + ", ".join(missing))
+            raise ConanException("FFmpeg static package is missing required files: " + ", ".join(missing))

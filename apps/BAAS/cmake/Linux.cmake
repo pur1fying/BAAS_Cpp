@@ -31,9 +31,5 @@ baas_link_runtime_target(
         DESTINATION "${CMAKE_BINARY_DIR}/bin"
         LIBRARIES ${LIB_RAW}
         PACKAGES
-        baas-opencv
         baas-onnxruntime
-        baas-ffmpeg
-        baas-spdlog
-        baas-simdutf
 )

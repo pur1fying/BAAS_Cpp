@@ -22,10 +22,6 @@ baas_link_runtime_target(
         SCOPE PRIVATE
         LIBRARIES
         BAAS::Feature
-        PACKAGES
-        baas-opencv
-        baas-spdlog
-        baas-simdutf
 )
 
 add_test(

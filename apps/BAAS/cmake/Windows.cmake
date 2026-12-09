@@ -20,7 +20,6 @@ set(
         BAAS::simdutf
         shell32
         ws2_32
-        shlwapi
 )
 
 if(BAAS_APP_USE_CUDA)
@@ -35,11 +34,7 @@ baas_link_runtime_target(
         SCOPE PRIVATE
         LIBRARIES ${LIB_RAW}
         PACKAGES
-        baas-opencv
         baas-onnxruntime
-        baas-ffmpeg
-        baas-spdlog
-        baas-simdutf
 )
 
 set(ICON_RESOURCE "${BAAS_APP_BAAS_CPP_DIR}/src/rc/logo.ico")

@@ -25,10 +25,7 @@ baas_link_runtime_target(
         BAAS::OcrEngine
         BAAS::YoloEngine
         PACKAGES
-        baas-opencv
         baas-onnxruntime
-        baas-spdlog
-        baas-simdutf
 )
 add_test(
         NAME BAAS_ocr_yolo_test
@@ -52,23 +49,12 @@ if(MSVC)
             /W0
     )
 endif()
-set(
-        _device_test_packages
-        baas-opencv
-        baas-spdlog
-        baas-simdutf
-)
-if(TARGET BAAS::FFmpeg)
-    list(APPEND _device_test_packages baas-ffmpeg)
-endif()
 baas_link_runtime_target(
         DeviceLayerTest
         SCOPE PRIVATE
         DESTINATION "${_baas_test_output_dir}"
         LIBRARIES
         BAAS::Device
-        PACKAGES
-        ${_device_test_packages}
 )
 add_test(
         NAME BAAS_device_layer_test

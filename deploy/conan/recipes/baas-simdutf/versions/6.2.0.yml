@@ -6,7 +6,8 @@ sources:
     strip_prefix: "simdutf-6.2.0"
 build:
   cmake_options:
-    BUILD_SHARED_LIBS: "ON"
+    BUILD_SHARED_LIBS: "OFF"
+    CMAKE_POSITION_INDEPENDENT_CODE: "ON"
     SIMDUTF_TESTS: "OFF"
     SIMDUTF_TOOLS: "OFF"
     SIMDUTF_BENCHMARKS: "OFF"

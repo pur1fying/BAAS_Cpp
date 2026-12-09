@@ -12,3 +12,4 @@ tools.cmake.cmaketoolchain:generator=Ninja
 tools.build:cflags=["/O2","/Ob2","/DNDEBUG","/Gy","/Gw"]
 tools.build:cxxflags=["/O2","/Ob2","/DNDEBUG","/Gy","/Gw","/Zc:inline"]
 tools.build:sharedlinkflags=["/INCREMENTAL:NO","/OPT:REF","/OPT:ICF"]
+tools.build:exelinkflags=["/INCREMENTAL:NO","/OPT:REF","/OPT:ICF"]
