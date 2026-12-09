@@ -7,4 +7,4 @@ user.baas.dependencies:simdutf_version=6.2.0
 user.baas.dependencies:benchmark_version=1.9.1
 user.baas.dependencies:opencv_version=4.13.0
 user.baas.dependencies:ffmpeg_version=6.1-abi60
-user.baas.dependencies:onnxruntime_version=1.22.0
+user.baas.dependencies:onnxruntime_version=1.22.1-slim1

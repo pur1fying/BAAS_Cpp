@@ -1,0 +1,36 @@
+sources:
+  "1.22.1-slim1":
+    windows-x86_64:
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.22.1-slim1/baas-onnxruntime-1.22.1-slim1-windows-x64.zip"
+      sha256: "666914b0fe7320e22f7b88c93a0a6a090997082785e4ea0d170490b3fa56677d"
+      archive_type: "zip"
+      strip_root: true
+    windows-x86_64-cuda:
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.22.1-slim1/baas-onnxruntime-1.22.1-slim1-windows-x64-cuda.zip"
+      sha256: "9f0624972674ba8a8d45853a84c3365a28ecd6ea7e56bd6d18ff4d6fbe7860ef"
+      archive_type: "zip"
+      strip_root: true
+    linux-x86_64:
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.22.1-slim1/baas-onnxruntime-1.22.1-slim1-linux-x64.tar.gz"
+      sha256: "499b03f9d46b80e56e422c03016f1e735fb2a3263919f01c0ceea10f70516678"
+      archive_type: "tar.gz"
+      strip_root: true
+    macos-armv8:
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.22.1-slim1/baas-onnxruntime-1.22.1-slim1-macos-arm64.tar.gz"
+      sha256: "04c8cd5facc5b48004df488b27a7e17c6f56b6b7d9cf0ea360af8bdcba4a6e57"
+      archive_type: "tar.gz"
+      strip_root: true
+    android:
+      url: "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.22.0/onnxruntime-android-1.22.0.aar"
+      sha256: "04a4617a9c797cf49225595e45b5546081cb34c86ac817581141577d3b7dbfe2"
+      archive_type: "aar"
+staging:
+  copy:
+    - from: "include"
+      to: "include"
+    - from: "include"
+      to: "include/onnxruntime"
+    - from: "lib/*.lib"
+      to: "lib"
+    - from: "lib/*.dll"
+      to: "bin"

@@ -13,7 +13,7 @@ from conan.tools.files import copy, download, get, unzip
 
 class BAASOnnxRuntimeConan(ConanFile):
     name = "baas-onnxruntime"
-    version = "1.22.0"
+    version = "1.22.1-slim1"
     license = "MIT"
     package_type = "shared-library"
     settings = "os", "arch", "compiler", "build_type"
