@@ -1,0 +1,514 @@
+name: Build & Publish Slim ONNX Runtime Prebuilts
+
+on:
+  workflow_dispatch:
+    inputs:
+      ort_tag:
+        description: 'Upstream microsoft/onnxruntime git tag'
+        required: true
+        type: string
+        default: 'v1.22.1'
+      package_version:
+        description: 'BAAS slim package version (e.g. 1.22.1-slim1)'
+        required: true
+        type: string
+        default: '1.22.1-slim1'
+      cuda_architectures:
+        description: 'CMake CUDA architectures (SASS + PTX)'
+        required: true
+        type: string
+        default: '61-real;75-real;86-real;89'
+      publish_release:
+        description: 'Publish prebuilt archives to a GitHub pre-release'
+        required: true
+        type: boolean
+        default: true
+  push:
+    branches:
+      - pur1fy_dev
+    paths:
+      - 'deploy/conan/recipes/baas-onnxruntime/required_operators.config'
+      - 'deploy/conan/scripts/setup_windows_cuda_sysroot.py'
+      - 'deploy/conan/scripts/verify_and_package_slim_ort.py'
+      - '.github/workflows/build_slim_onnxruntime.yaml'
+
+permissions:
+  contents: write
+
+env:
+  PYTHON_VERSION: '3.12'
+  DEFAULT_ORT_TAG: 'v1.22.1'
+  DEFAULT_PKG_VER: '1.22.1-slim1'
+  DEFAULT_CUDA_ARCHS: '61-real;75-real;86-real;89'
+
+jobs:
+  plan:
+    name: Resolve Slim ORT Build Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      ort_tag: ${{ steps.meta.outputs.ort_tag }}
+      package_version: ${{ steps.meta.outputs.package_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      cuda_architectures: ${{ steps.meta.outputs.cuda_architectures }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - name: Compute Metadata
+        id: meta
+        shell: bash
+        run: |
+          ORT_TAG="${{ inputs.ort_tag || env.DEFAULT_ORT_TAG }}"
+          PKG_VER="${{ inputs.package_version || env.DEFAULT_PKG_VER }}"
+          CUDA_ARCHS="${{ inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHS }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PUBLISH="${{ inputs.publish_release }}"
+          else
+            PUBLISH="true"
+          fi
+          echo "ort_tag=${ORT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "package_version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=prebuilt-ort-${PKG_VER}" >> "$GITHUB_OUTPUT"
+          echo "cuda_architectures=${CUDA_ARCHS}" >> "$GITHUB_OUTPUT"
+          echo "publish_release=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ort_tag=${ORT_TAG} package_version=${PKG_VER} release_tag=prebuilt-ort-${PKG_VER} cuda_architectures=${CUDA_ARCHS} publish=${PUBLISH}"
+
+  build-windows-x64:
+    name: Build Slim ORT (Windows x64 CPU)
+    needs: plan
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Free Runner Disk Space
+        shell: pwsh
+        run: |
+          $targets = @(
+            'C:\Android',
+            'C:\ghc',
+            'C:\Strawberry',
+            'C:\SeleniumWebDrivers',
+            'C:\hostedtoolcache\windows\CodeQL',
+            'C:\Program Files\dotnet\packs'
+          )
+          foreach ($t in $targets) {
+            if (Test-Path $t) {
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $t
+            }
+          }
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
+
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: TheMrMilchmann/setup-msvc-dev@v3
+        with:
+          arch: x64
+
+      - name: Install Build Python Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ninja flatbuffers numpy packaging pyyaml
+
+      - name: Cache Locked OCR & YOLO Models
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-win-${{ hashFiles('resources.lock.json') }}
+
+      - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        shell: pwsh
+        run: |
+          python scripts/fetch_resources.py `
+            --lock resources.lock.json `
+            --output-root build/smoke-models `
+            --download-root build/baas-resource-downloads `
+            --resource ocr_models `
+            --resource yolo_models
+
+      - name: Checkout Upstream ONNX Runtime
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch ${{ needs.plan.outputs.ort_tag }} https://github.com/microsoft/onnxruntime.git C:\ort-src
+
+      - name: Build Reduced-Ops ONNX Runtime (Windows CPU)
+        shell: pwsh
+        run: |
+          $opsConfig = (Resolve-Path "deploy/conan/recipes/baas-onnxruntime/required_operators.config").Path
+          python C:\ort-src\tools\ci_build\build.py `
+            --build_dir C:\ort-build `
+            --config Release `
+            --build_shared_lib `
+            --parallel 4 `
+            --skip_tests `
+            --disable_ml_ops `
+            --include_ops_by_config "$opsConfig" `
+            --enable_reduced_operator_type_support `
+            --compile_no_warning_as_error `
+            --cmake_generator Ninja `
+            --skip_submodule_sync
+
+      - name: Smoke Test & Package Slim ORT
+        shell: pwsh
+        run: |
+          python deploy/conan/scripts/verify_and_package_slim_ort.py `
+            --platform windows-x64 `
+            --ort-src C:\ort-src `
+            --build-out C:\ort-build\Release `
+            --models-root build/smoke-models `
+            --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-windows-x64" `
+            --output-dir dist/ort
+
+      - name: Upload Slim ORT Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: slim-ort-windows-x64
+          path: dist/ort/*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  build-windows-x64-cuda:
+    name: Build Slim ORT (Windows x64 CUDA)
+    needs: plan
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - name: Free Runner Disk Space
+        shell: pwsh
+        run: |
+          $targets = @(
+            'C:\Android',
+            'C:\ghc',
+            'C:\Strawberry',
+            'C:\SeleniumWebDrivers',
+            'C:\hostedtoolcache\windows\CodeQL',
+            'C:\Program Files\dotnet\packs'
+          )
+          foreach ($t in $targets) {
+            if (Test-Path $t) {
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $t
+            }
+          }
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
+
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: TheMrMilchmann/setup-msvc-dev@v3
+        with:
+          arch: x64
+
+      - name: Install Build Python Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ninja flatbuffers numpy packaging pyyaml
+
+      - name: Assemble Minimal CUDA 12.8.1 + cuDNN 9.8.0 Sysroot
+        shell: pwsh
+        run: |
+          python deploy/conan/scripts/setup_windows_cuda_sysroot.py `
+            --cuda-version 12.8.1 `
+            --cudnn-version 9.8.0 `
+            --cuda-root C:\baas-cuda `
+            --cudnn-root C:\baas-cudnn `
+            --tmp-dir C:\baas-cuda-tmp
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue C:\baas-cuda-tmp
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
+
+      - name: Cache Locked OCR & YOLO Models
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-win-${{ hashFiles('resources.lock.json') }}
+
+      - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        shell: pwsh
+        run: |
+          python scripts/fetch_resources.py `
+            --lock resources.lock.json `
+            --output-root build/smoke-models `
+            --download-root build/baas-resource-downloads `
+            --resource ocr_models `
+            --resource yolo_models
+
+      - name: Checkout Upstream ONNX Runtime
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch ${{ needs.plan.outputs.ort_tag }} https://github.com/microsoft/onnxruntime.git C:\ort-src
+
+      - name: Build Reduced-Ops ONNX Runtime (Windows CUDA)
+        shell: pwsh
+        run: |
+          $opsConfig = (Resolve-Path "deploy/conan/recipes/baas-onnxruntime/required_operators.config").Path
+          python C:\ort-src\tools\ci_build\build.py `
+            --build_dir C:\ort-build `
+            --config Release `
+            --build_shared_lib `
+            --parallel 4 `
+            --nvcc_threads 1 `
+            --skip_tests `
+            --use_cuda `
+            --cuda_version 12.8 `
+            --cuda_home C:/baas-cuda `
+            --cudnn_home C:/baas-cudnn `
+            --disable_ml_ops `
+            --disable_contrib_ops `
+            --include_ops_by_config "$opsConfig" `
+            --enable_reduced_operator_type_support `
+            --compile_no_warning_as_error `
+            --cmake_generator Ninja `
+            --skip_submodule_sync `
+            --cmake_extra_defines `
+              "CMAKE_CUDA_ARCHITECTURES=${{ needs.plan.outputs.cuda_architectures }}" `
+              "CUDAToolkit_ROOT=C:/baas-cuda"
+
+      - name: Smoke Test & Package Slim ORT (CUDA)
+        shell: pwsh
+        run: |
+          python deploy/conan/scripts/verify_and_package_slim_ort.py `
+            --platform windows-x64-cuda `
+            --ort-src C:\ort-src `
+            --build-out C:\ort-build\Release `
+            --models-root build/smoke-models `
+            --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-windows-x64-cuda" `
+            --output-dir dist/ort
+
+      - name: Upload Slim ORT Archive (CUDA)
+        uses: actions/upload-artifact@v4
+        with:
+          name: slim-ort-windows-x64-cuda
+          path: dist/ort/*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Build Slim ORT (Linux x64 CPU)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            g++-13 \
+            gcc-13 \
+            ninja-build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Build Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install flatbuffers numpy packaging pyyaml
+
+      - name: Cache Locked OCR & YOLO Models
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-desktop-linux-${{ hashFiles('resources.lock.json') }}
+
+      - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        run: |
+          python scripts/fetch_resources.py \
+            --lock resources.lock.json \
+            --output-root build/smoke-models \
+            --download-root build/baas-resource-downloads \
+            --resource ocr_models \
+            --resource yolo_models
+
+      - name: Checkout Upstream ONNX Runtime
+        run: |
+          git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
+
+      - name: Build Reduced-Ops ONNX Runtime (Linux x64 CPU)
+        env:
+          CC: gcc-13
+          CXX: g++-13
+        run: |
+          OPS_CONFIG="$(realpath deploy/conan/recipes/baas-onnxruntime/required_operators.config)"
+          python ort-src/tools/ci_build/build.py \
+            --build_dir ort-build \
+            --config Release \
+            --build_shared_lib \
+            --parallel "$(nproc)" \
+            --skip_tests \
+            --disable_ml_ops \
+            --include_ops_by_config "${OPS_CONFIG}" \
+            --enable_reduced_operator_type_support \
+            --compile_no_warning_as_error \
+            --cmake_generator Ninja \
+            --skip_submodule_sync \
+            --cmake_extra_defines \
+              "CMAKE_C_FLAGS=-ffunction-sections -fdata-sections" \
+              "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
+
+      - name: Smoke Test & Package Slim ORT (Linux x64)
+        run: |
+          python deploy/conan/scripts/verify_and_package_slim_ort.py \
+            --platform linux-x64 \
+            --ort-src ort-src \
+            --build-out ort-build/Release \
+            --models-root build/smoke-models \
+            --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-linux-x64" \
+            --output-dir dist/ort
+
+      - name: Upload Slim ORT Archive (Linux x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: slim-ort-linux-x64
+          path: dist/ort/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build Slim ORT (macOS arm64 CPU)
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Ninja
+        run: |
+          brew install ninja
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Build Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install flatbuffers numpy packaging pyyaml
+
+      - name: Cache Locked OCR & YOLO Models
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-macos-${{ hashFiles('resources.lock.json') }}
+
+      - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        run: |
+          python scripts/fetch_resources.py \
+            --lock resources.lock.json \
+            --output-root build/smoke-models \
+            --download-root build/baas-resource-downloads \
+            --resource ocr_models \
+            --resource yolo_models
+
+      - name: Checkout Upstream ONNX Runtime
+        run: |
+          git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
+
+      - name: Build Reduced-Ops ONNX Runtime (macOS arm64 CPU)
+        run: |
+          OPS_CONFIG="$(python -c 'import os; print(os.path.abspath("deploy/conan/recipes/baas-onnxruntime/required_operators.config"))')"
+          python ort-src/tools/ci_build/build.py \
+            --build_dir ort-build \
+            --config Release \
+            --build_shared_lib \
+            --osx_arch arm64 \
+            --parallel "$(sysctl -n hw.logicalcpu)" \
+            --skip_tests \
+            --disable_ml_ops \
+            --include_ops_by_config "${OPS_CONFIG}" \
+            --enable_reduced_operator_type_support \
+            --compile_no_warning_as_error \
+            --cmake_generator Ninja \
+            --skip_submodule_sync \
+            --cmake_extra_defines \
+              "CMAKE_OSX_DEPLOYMENT_TARGET=13.0" \
+              "CMAKE_C_FLAGS=-ffunction-sections -fdata-sections" \
+              "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
+
+      - name: Smoke Test & Package Slim ORT (macOS arm64)
+        run: |
+          python deploy/conan/scripts/verify_and_package_slim_ort.py \
+            --platform macos-arm64 \
+            --ort-src ort-src \
+            --build-out ort-build/Release \
+            --models-root build/smoke-models \
+            --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-macos-arm64" \
+            --output-dir dist/ort
+
+      - name: Upload Slim ORT Archive (macOS arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: slim-ort-macos-arm64
+          path: dist/ort/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-slim-ort-release:
+    name: Publish Slim ORT Pre-Release & Checksums
+    needs:
+      - plan
+      - build-windows-x64
+      - build-windows-x64-cuda
+      - build-linux-x64
+      - build-macos-arm64
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download All Slim ORT Archives
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Assemble Release Assets & Print Conan Metadata
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp raw-artifacts/slim-ort-*/* release-assets/
+          cp deploy/conan/recipes/baas-onnxruntime/required_operators.config release-assets/
+          (cd release-assets && sha256sum baas-onnxruntime-* required_operators.config > SHA256SUMS.txt)
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish Slim ORT GitHub Pre-Release
+        if: ${{ needs.plan.outputs.publish_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          name: "Prebuilt Slim ONNX Runtime (${{ needs.plan.outputs.package_version }})"
+          prerelease: true
+          make_latest: false
+          body: |
+            Reduced-operator ONNX Runtime prebuilt binaries compiled from upstream `${{ needs.plan.outputs.ort_tag }}` using `deploy/conan/recipes/baas-onnxruntime/required_operators.config` and verified against all shipped BAAS OCR and YOLO `.onnx` models under `ORT_ENABLE_ALL`.
+
+            - CUDA architectures: `${{ needs.plan.outputs.cuda_architectures }}` (native SASS for GTX 10 / RTX 20 / 30 / 40 + `compute_89` PTX forward compatibility)
+            - Consumed by `deploy/conan/recipes/baas-onnxruntime/versions/${{ needs.plan.outputs.package_version }}.yml`
+          files: release-assets/*
