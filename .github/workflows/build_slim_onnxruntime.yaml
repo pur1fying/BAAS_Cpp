@@ -81,24 +81,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
-      - name: Free Runner Disk Space
-        shell: pwsh
-        run: |
-          $targets = @(
-            'C:\Android',
-            'C:\ghc',
-            'C:\Strawberry',
-            'C:\SeleniumWebDrivers',
-            'C:\hostedtoolcache\windows\CodeQL',
-            'C:\Program Files\dotnet\packs'
-          )
-          foreach ($t in $targets) {
-            if (Test-Path $t) {
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $t
-            }
-          }
-          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
-
       - name: Checkout BAAS_Cpp
         uses: actions/checkout@v4
         with:
@@ -184,24 +166,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
-      - name: Free Runner Disk Space
-        shell: pwsh
-        run: |
-          $targets = @(
-            'C:\Android',
-            'C:\ghc',
-            'C:\Strawberry',
-            'C:\SeleniumWebDrivers',
-            'C:\hostedtoolcache\windows\CodeQL',
-            'C:\Program Files\dotnet\packs'
-          )
-          foreach ($t in $targets) {
-            if (Test-Path $t) {
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $t
-            }
-          }
-          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
-
       - name: Checkout BAAS_Cpp
         uses: actions/checkout@v4
         with:

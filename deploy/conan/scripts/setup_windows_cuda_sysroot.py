@@ -37,6 +37,7 @@ CUDA_LINK_ONLY_PACKAGES = (
     "libcublas",
     "libcufft",
     "libcurand",
+    "libcusparse",
 )
 
 
@@ -177,6 +178,7 @@ def main() -> int:
         cuda_root / "lib" / "x64" / "cufft.lib",
         cuda_root / "lib" / "x64" / "curand.lib",
         cuda_root / "lib" / "x64" / "nvrtc.lib",
+        cuda_root / "include" / "cusparse.h",
         cudnn_root / "include" / "cudnn.h",
         cudnn_root / "lib" / "x64" / "cudnn.lib",
     ]
