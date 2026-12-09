@@ -274,6 +274,7 @@ jobs:
             --cmake_generator Ninja `
             --skip_submodule_sync `
             --cmake_extra_defines `
+              "CMAKE_CUDA_COMPILER=C:/baas-cuda/bin/nvcc.exe" `
               "CMAKE_CUDA_ARCHITECTURES=${{ needs.plan.outputs.cuda_architectures }}" `
               "CUDAToolkit_ROOT=C:/baas-cuda"
 
