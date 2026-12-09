@@ -30,7 +30,9 @@ PUBLIC_HEADERS = (
 SMOKE_TEST_CPP = r"""
 #include <onnxruntime_cxx_api.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -81,9 +83,10 @@ int main(int argc, char** argv) {
         }
     }
     if (models.empty()) {
-        std::cerr << "error: no .onnx models found under " << root << "\n";
+        std::cerr << "error: no .onnx models found under " << root << std::endl;
         return 2;
     }
+    std::sort(models.begin(), models.end());
 
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "verify_slim_ort");
     Ort::AllocatorWithDefaultOptions allocator;
@@ -92,74 +95,81 @@ int main(int argc, char** argv) {
     int passed = 0;
     for (const auto& model_path : models) {
         const std::string fname = model_path.filename().string();
-        Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(2);
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        try {
+            Ort::SessionOptions opts;
+            opts.SetIntraOpNumThreads(2);
+            opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
 #ifdef _WIN32
-        Ort::Session session(env, model_path.wstring().c_str(), opts);
+            Ort::Session session(env, model_path.wstring().c_str(), opts);
 #else
-        Ort::Session session(env, model_path.c_str(), opts);
+            Ort::Session session(env, model_path.c_str(), opts);
 #endif
 
-        const size_t in_count = session.GetInputCount();
-        const size_t out_count = session.GetOutputCount();
-        std::vector<Ort::AllocatedStringPtr> in_ptrs;
-        std::vector<const char*> in_names;
-        std::vector<Ort::AllocatedStringPtr> out_ptrs;
-        std::vector<const char*> out_names;
-        std::vector<Ort::Value> in_tensors;
-        std::vector<std::vector<float>> fp32_buffers;
-        std::vector<std::vector<Ort::Float16_t>> fp16_buffers;
-        fp32_buffers.reserve(in_count);
-        fp16_buffers.reserve(in_count);
+            const size_t in_count = session.GetInputCount();
+            const size_t out_count = session.GetOutputCount();
+            std::vector<Ort::AllocatedStringPtr> in_ptrs;
+            std::vector<const char*> in_names;
+            std::vector<Ort::AllocatedStringPtr> out_ptrs;
+            std::vector<const char*> out_names;
+            std::vector<Ort::Value> in_tensors;
+            std::vector<std::vector<float>> fp32_buffers;
+            std::vector<std::vector<Ort::Float16_t>> fp16_buffers;
+            fp32_buffers.reserve(in_count);
+            fp16_buffers.reserve(in_count);
 
-        for (size_t i = 0; i < in_count; ++i) {
-            in_ptrs.push_back(session.GetInputNameAllocated(i, allocator));
-            in_names.push_back(in_ptrs.back().get());
-            auto info = session.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
-            const auto elem_type = info.GetElementType();
-            const auto shape = make_smoke_shape(fname, info.GetShape());
-            size_t count = 1;
-            for (int64_t d : shape) {
-                count *= static_cast<size_t>(d);
+            for (size_t i = 0; i < in_count; ++i) {
+                in_ptrs.push_back(session.GetInputNameAllocated(i, allocator));
+                in_names.push_back(in_ptrs.back().get());
+                // Keep owning Ort::TypeInfo alive while reading ConstTensorTypeAndShapeInfo.
+                Ort::TypeInfo type_info = session.GetInputTypeInfo(i);
+                auto info = type_info.GetTensorTypeAndShapeInfo();
+                const auto elem_type = info.GetElementType();
+                const auto shape = make_smoke_shape(fname, info.GetShape());
+                size_t count = 1;
+                for (int64_t d : shape) {
+                    count *= static_cast<size_t>(d);
+                }
+                if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                    fp32_buffers.emplace_back(count, 0.25f);
+                    in_tensors.push_back(Ort::Value::CreateTensor<float>(
+                        mem_info, fp32_buffers.back().data(), count, shape.data(), shape.size()));
+                } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    fp16_buffers.emplace_back(count, Ort::Float16_t::FromBits(static_cast<uint16_t>(0x3400)));
+                    in_tensors.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                        mem_info, fp16_buffers.back().data(), count, shape.data(), shape.size()));
+                } else {
+                    std::cerr << "error: unsupported smoke input dtype " << elem_type << " in " << fname << std::endl;
+                    return 3;
+                }
             }
-            if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                fp32_buffers.emplace_back(count, 0.25f);
-                in_tensors.push_back(Ort::Value::CreateTensor<float>(
-                    mem_info, fp32_buffers.back().data(), count, shape.data(), shape.size()));
-            } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-                fp16_buffers.emplace_back(count, Ort::Float16_t::FromBits(static_cast<uint16_t>(0x3400)));
-                in_tensors.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
-                    mem_info, fp16_buffers.back().data(), count, shape.data(), shape.size()));
-            } else {
-                std::cerr << "error: unsupported smoke input dtype " << elem_type << " in " << fname << "\n";
-                return 3;
+
+            for (size_t i = 0; i < out_count; ++i) {
+                out_ptrs.push_back(session.GetOutputNameAllocated(i, allocator));
+                out_names.push_back(out_ptrs.back().get());
             }
-        }
 
-        for (size_t i = 0; i < out_count; ++i) {
-            out_ptrs.push_back(session.GetOutputNameAllocated(i, allocator));
-            out_names.push_back(out_ptrs.back().get());
+            auto outputs = session.Run(
+                Ort::RunOptions{nullptr},
+                in_names.data(),
+                in_tensors.data(),
+                in_tensors.size(),
+                out_names.data(),
+                out_names.size()
+            );
+            if (outputs.size() != out_count) {
+                std::cerr << "error: output count mismatch for " << fname << std::endl;
+                return 4;
+            }
+            std::cout << "PASS " << fname << " (inputs=" << in_count << ", outputs=" << out_count << ")" << std::endl;
+            ++passed;
+        } catch (const std::exception& e) {
+            std::cerr << "FAIL " << fname << ": " << e.what() << std::endl;
+            return 5;
         }
-
-        auto outputs = session.Run(
-            Ort::RunOptions{nullptr},
-            in_names.data(),
-            in_tensors.data(),
-            in_tensors.size(),
-            out_names.data(),
-            out_names.size()
-        );
-        if (outputs.size() != out_count) {
-            std::cerr << "error: output count mismatch for " << fname << "\n";
-            return 4;
-        }
-        std::cout << "PASS " << fname << " (inputs=" << in_count << ", outputs=" << out_count << ")\n";
-        ++passed;
     }
 
-    std::cout << "All " << passed << " ONNX models loaded and executed cleanly under ORT_ENABLE_ALL.\n";
+    std::cout << "All " << passed << " ONNX models loaded and executed cleanly under ORT_ENABLE_ALL." << std::endl;
     return 0;
 }
 """

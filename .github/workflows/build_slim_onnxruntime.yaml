@@ -35,6 +35,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   PYTHON_VERSION: '3.12'
   DEFAULT_ORT_TAG: 'v1.22.1'
@@ -152,7 +156,8 @@ jobs:
             --enable_reduced_operator_type_support `
             --compile_no_warning_as_error `
             --cmake_generator Ninja `
-            --skip_submodule_sync
+            --skip_submodule_sync `
+            --cmake_extra_defines "onnxruntime_BUILD_UNIT_TESTS=OFF"
 
       - name: Smoke Test & Package Slim ORT
         shell: pwsh
@@ -274,6 +279,7 @@ jobs:
             --cmake_generator Ninja `
             --skip_submodule_sync `
             --cmake_extra_defines `
+              "onnxruntime_BUILD_UNIT_TESTS=OFF" `
               "CMAKE_CUDA_COMPILER=C:/baas-cuda/bin/nvcc.exe" `
               "CMAKE_CUDA_ARCHITECTURES=${{ needs.plan.outputs.cuda_architectures }}" `
               "CUDAToolkit_ROOT=C:/baas-cuda"
@@ -365,6 +371,7 @@ jobs:
             --cmake_generator Ninja \
             --skip_submodule_sync \
             --cmake_extra_defines \
+              "onnxruntime_BUILD_UNIT_TESTS=OFF" \
               "CMAKE_C_FLAGS=-ffunction-sections -fdata-sections" \
               "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
 
@@ -447,7 +454,8 @@ jobs:
             --cmake_generator Ninja \
             --skip_submodule_sync \
             --cmake_extra_defines \
-              "CMAKE_OSX_DEPLOYMENT_TARGET=13.0" \
+              "onnxruntime_BUILD_UNIT_TESTS=OFF" \
+              "CMAKE_OSX_DEPLOYMENT_TARGET=13.3" \
               "CMAKE_C_FLAGS=-ffunction-sections -fdata-sections" \
               "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
 

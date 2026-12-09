@@ -33,6 +33,7 @@ CUDA_FULL_PACKAGES = (
 
 # Packages where only include/ and lib/ (.lib import libraries) are needed for linking.
 CUDA_LINK_ONLY_PACKAGES = (
+    "cuda_nvrtc",
     "libcublas",
     "libcufft",
     "libcurand",
@@ -175,6 +176,7 @@ def main() -> int:
         cuda_root / "lib" / "x64" / "cublasLt.lib",
         cuda_root / "lib" / "x64" / "cufft.lib",
         cuda_root / "lib" / "x64" / "curand.lib",
+        cuda_root / "lib" / "x64" / "nvrtc.lib",
         cudnn_root / "include" / "cudnn.h",
         cudnn_root / "lib" / "x64" / "cudnn.lib",
     ]
