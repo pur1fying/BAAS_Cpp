@@ -26,6 +26,7 @@
 | `auto-fight-dev.mdx` | 自动战斗状态机模型、识别数据更新器队列、截图后端与 OCR 机制 |
 | `updater-internals.mdx` | `baas-updater` 对 `BAAS_Cpp_prebuild` / Mirror 酱同步、进程回收与 Android `.so` 边界 |
 | `development.mdx` | `baas-tauri` 文档站构建（`bun run build`）、`meta.json` 注册与中英文 1:1 同步规范 |
+| `../blue_archive_auto_script/roadmap/README.md` | BAAS 跨仓 Obsidian 研发路线图（单一事实源在 `blue_archive_auto_script` `master`）与 5 步原子同步协议 |
 
 本仓本地编码参考 `docs/C++coding style gudie.txt`（其中 `include` 与 `src` 描述写反：头文件放 `include`，实现放 `src`；Google C++ 风格仅作参考）及 `docs/auto-fight/workflow-core-native.md`；历史设计稿 `docs/superpowers/specs/2026-08-30-auto-fight-workflow-mcp-design.md` 凡与本文件第 3–6 节冲突，一律以本文件与 `cpp-architecture.mdx` 为准。
 
@@ -80,3 +81,11 @@
 - **`--mcp` 与 WASM 边界**：MCP 与 Native/WASM 核心归 `BAAS_Cpp`（`GO_BAAS` 仅作客户端/启动器）。`BAAS_APP --mcp` 排他运行，不初始化设备/战斗；`stdio`（`stdout` 仅协议帧）与仅回环 `Streamable HTTP` 共用服务与结果模型。仅读写/创建/重命名/导出显式配置根目录内的轴文件（防路径穿越，覆盖/删除须显式指定目标），不管账号、发布、分享或运行控制。AI 决定战术与迁移操作；MCP 严禁调模型、猜策略、给修复建议/`fix_id`/补丁或自动迁移（迁移仅只读分析）。编辑须走原子批次类型化域操作（引用安全重命名更新引用，校验失败不改修订号；禁文本替换、JSON Patch/Pointer、任意路径写或隐式级联删除）。同源上下文 JSON Schema 仅作引导，不替代元素与整图语义校验；校验器禁含设备等待、重试或网络。契约身份跟随 `BAAS_Cpp` 提交 SHA（脏构建附源码摘要）与资源摘要。
 - **变更同步与产品参考**：`BAAS_Cpp` 字段/解析/范围/校验/Schema/事件变更须同步核查消费方、基线、示例与文档；`GO_BAAS` OpenAPI/生命周期变更须同步客户端、WebUI 与文档；文档勘误改行为描述时须引用 C++ 源码位置；避免跨仓复制语义常量（必要时补兼容夹具）。产品层级/REST/OpenAPI/异步导入导出参考 CVAT Community，可变草稿与不可变版本交互参考 Activepieces / Windmill（核查许可证，仅作设计参考；首期个人命名空间预留组织扩展，严格区分草稿、发布版本、导出产物与运行实例）。
 - **GUI 参考与状态图契约**：GUI 节点、端口、连线、选中/悬停、画布导航、执行高亮与错误展示参考本地 `../ComfyUI`（及其 `requirements.txt` 锁定的前端包源码；语义归 `BAAS_Cpp`）。首期为只读状态图：一状态一节点，含动作引用（隐藏步骤细节，点击展开或跳转）及三类独立端口与连线样式的转移（有序 `transitions`、`default_transition`、`action_fail_transition`）；唯一入口由 `start_state` 决定，允许多终态，区分确定终态（无出边）与带失败逃逸的成功终态（仅 `action_fail_transition`）；解析数据不可变，运行态为独立临时覆盖层；运行时事件须带稳定 `workflow`/`version`/`run` 标识，支持高亮活跃状态并在目标状态激活前精确动画展示选中的转移连线。
+
+---
+
+## 7. 跨仓路线图（`roadmap/`）强制同步
+
+- BAAS 全生态研发进度统一维护在 `../blue_archive_auto_script/roadmap/`（`blue_archive_auto_script` 的 `master` 分支，基准 `5158a79ad`；**严禁在本仓复制 `roadmap/` 副本**）。
+- **每次在本仓处理问题、修复 Bug、推进里程碑或新增功能后**，任务收尾前必须定位 `blue_archive_auto_script` 挂载 `master` 的 worktree（`git -C ../blue_archive_auto_script worktree list`），严格按 `roadmap/README.md` §4–§5 原子完成 5 步同步：`tasks/<id>.md`（含真实 commit SHA/PR/验收结果）→ 重算全图 `ready` 与 DAG 校验 → `02-开发看板.md` → `01-节点推进图.canvas`（正文、状态色、出边色及零重叠网格）→ `00-总览看板.md` 与 `03-进度总表.md`（UTF-8 + LF）。
+- 仅纯只读分析/问答不修改 `roadmap/`；未获用户明确指令不得代为 `git push`。
