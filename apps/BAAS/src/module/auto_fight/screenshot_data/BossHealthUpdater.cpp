@@ -27,18 +27,18 @@ UpdaterResult BossHealthUpdater::update(const UpdaterRoundRequest& req)
 {
     BossHealthUpdateResult out;
     if (req.boss_health_flags & 0b100) {
-        _update_all(req.screenshot, out);
+        _update_all(req.frame, out);
         return out;
     }
 
     if (req.boss_health_flags & 0b010) {
         out.update_current = true;
-        out.current_health = _update_current_health(req.screenshot);
+        out.current_health = _update_current_health(req.frame);
     }
 
     if (req.boss_health_flags & 0b001) {
         out.update_max = true;
-        out.max_health = _update_max_health(req.screenshot);
+        out.max_health = _update_max_health(req.frame);
     }
 
     return out;
@@ -72,9 +72,9 @@ std::string BossHealthUpdater::data_name() const
     return "BossHealth";
 }
 
-std::optional<long long> BossHealthUpdater::_update_current_health(const cv::Mat& screenshot) const
+std::optional<long long> BossHealthUpdater::_update_current_health(const ScreenshotFrame& frame) const
 {
-    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, current_ocr_region);
+    const cv::Mat cropped_image = frame.crop_native_from_1280(current_ocr_region);
     TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
@@ -87,9 +87,9 @@ std::optional<long long> BossHealthUpdater::_update_current_health(const cv::Mat
     return std::stoll(ocr_result.text);
 }
 
-std::optional<long long> BossHealthUpdater::_update_max_health(const cv::Mat& screenshot) const
+std::optional<long long> BossHealthUpdater::_update_max_health(const ScreenshotFrame& frame) const
 {
-    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, max_ocr_region);
+    const cv::Mat cropped_image = frame.crop_native_from_1280(max_ocr_region);
     TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,
@@ -102,11 +102,11 @@ std::optional<long long> BossHealthUpdater::_update_max_health(const cv::Mat& sc
     return std::stoll(ocr_result.text);
 }
 
-void BossHealthUpdater::_update_all(const cv::Mat& screenshot, BossHealthUpdateResult& out) const
+void BossHealthUpdater::_update_all(const ScreenshotFrame& frame, BossHealthUpdateResult& out) const
 {
     out.update_current = true;
     out.update_max = true;
-    cv::Mat cropped_image = BAASImageUtil::crop(screenshot, ocr_region);
+    const cv::Mat cropped_image = frame.crop_native_from_1280(ocr_region);
     TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,

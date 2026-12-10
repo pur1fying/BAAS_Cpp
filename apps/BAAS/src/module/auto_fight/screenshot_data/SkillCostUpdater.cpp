@@ -61,7 +61,7 @@ UpdaterResult SkillCostUpdater::update(const UpdaterRoundRequest& req)
             continue;
         }
 
-        cv::Mat cropped_image = BAASImageUtil::crop(req.screenshot, skill_cost_ocr_region[i]);
+        const cv::Mat cropped_image = req.frame.crop_native_from_1280(skill_cost_ocr_region[i]);
         BAASOCR::shared().ocr_for_single_line(
                 ocr_model_name,
                 cropped_image,

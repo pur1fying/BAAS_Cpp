@@ -1,24 +1,39 @@
-//
-// Created by pc on 2024/7/28.
-//
-
 #include "device/screenshot/ScrcpyScreenshot.h"
 
 BAAS_NAMESPACE_BEGIN
 
-ScrcpyScreenshot::ScrcpyScreenshot(BAASConnection* connection) : BaseScreenshot(connection)
+ScrcpyScreenshot::ScrcpyScreenshot(BAASConnection* connection)
+    : BaseScreenshot(connection)
 {
     client = BAASScrcpyClient::get_client(connection);
 }
 
 void ScrcpyScreenshot::init()
 {
-    logger->hr("Screenshot Method ScrcpyScreenshot init.");
-    if(client->get_alive()) logger->BAASInfo("Scrcpy loop already started.");
-    else {
-        logger->BAASInfo("Start Scrcpy loop.");
+    if (logger != nullptr) {
+        logger->hr("Screenshot Method ScrcpyScreenshot init.");
+    }
+    if (client->get_alive()) {
+        if (logger != nullptr) {
+            logger->BAASInfo("Scrcpy loop already started.");
+        }
+    } else {
+        if (logger != nullptr) {
+            logger->BAASInfo("Start Scrcpy loop.");
+        }
         client->start();
     }
+}
+
+ScreenshotFrame ScrcpyScreenshot::capture(
+        FramePool& native_pool,
+        const std::shared_ptr<FramePool>& canonical_pool,
+        std::uint64_t frame_id
+)
+{
+    (void)native_pool;
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
+    return client->capture_frame(canonical_pool, frame_id);
 }
 
 void ScrcpyScreenshot::screenshot(cv::Mat& img)
@@ -29,7 +44,9 @@ void ScrcpyScreenshot::screenshot(cv::Mat& img)
 
 void ScrcpyScreenshot::exit()
 {
-    logger->BAASInfo("ScrcpyScreenshot exit.");
+    if (logger != nullptr) {
+        logger->BAASInfo("ScrcpyScreenshot exit.");
+    }
     BAASScrcpyClient::try_release_client(client);
 }
 
@@ -40,4 +57,3 @@ bool ScrcpyScreenshot::is_lossy()
 }
 
 BAAS_NAMESPACE_END
-

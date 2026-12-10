@@ -5,19 +5,35 @@
 #include <string>
 #include <vector>
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include "BAASTypes.h"
+#include "ScreenshotFrame.h"
 #include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN
 
 struct FeatureContext {
-    cv::Mat screenshot;
+    ScreenshotFrame frame;
     std::string image_resource_prefix;
     std::string rgb_feature_key;
     double screen_ratio = 1.0;
     bool show_log = false;
+
+    [[nodiscard]] const cv::Mat& native_image() const noexcept
+    {
+        return frame.native();
+    }
+
+    [[nodiscard]] const cv::Mat& canonical_image() const
+    {
+        return frame.canonical_1280();
+    }
+
+    [[nodiscard]] double effective_screen_ratio() const noexcept
+    {
+        return !frame.empty() ? frame.screen_ratio() : screen_ratio;
+    }
 };
 
 struct FeatureMatchResult {

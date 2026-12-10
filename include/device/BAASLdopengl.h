@@ -65,6 +65,11 @@ public:
         return instance_id;
     }
 
+    [[nodiscard]] inline std::pair<int, int> get_screen_resolution() const noexcept
+    {
+        return resolution;
+    }
+
 private:
     void init_dll();
 

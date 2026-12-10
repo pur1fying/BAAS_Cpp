@@ -2,6 +2,10 @@
 
 #ifdef _WIN32
 
+#include <utility>
+
+#include "utils/BAASChronoUtil.h"
+
 BAAS_NAMESPACE_BEGIN
 
 LDOpenGLScreenshot::LDOpenGLScreenshot(BAASConnection* connection)
@@ -15,8 +19,33 @@ void LDOpenGLScreenshot::init()
     instance_id = ldopengl_connection->get_instance_id();
 }
 
+ScreenshotFrame LDOpenGLScreenshot::capture(
+        FramePool& native_pool,
+        const std::shared_ptr<FramePool>& canonical_pool,
+        std::uint64_t frame_id
+)
+{
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
+    // BAASLdopengl::resolution stores {height, width}.
+    const auto [rows, cols] = ldopengl_connection->get_screen_resolution();
+    cv::Mat slot = (rows > 0 && cols > 0)
+            ? native_pool.acquire(rows, cols, CV_8UC3)
+            : native_pool.acquire_any();
+    ldopengl_connection->screenshot(slot);
+    return ScreenshotFrame::from_published(
+            native_pool.publish(std::move(slot)),
+            frame_id,
+            BAASChronoUtil::getCurrentTimeMS(),
+            canonical_pool
+    );
+}
+
 void LDOpenGLScreenshot::screenshot(cv::Mat& output)
 {
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
+    if (!output.empty() && output.u != nullptr && output.u->refcount > 1) {
+        output.release();
+    }
     ldopengl_connection->screenshot(output);
 }
 

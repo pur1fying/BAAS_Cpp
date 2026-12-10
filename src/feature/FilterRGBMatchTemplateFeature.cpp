@@ -62,7 +62,7 @@ bool FilterRGBMatchTemplateFeature::appear(
         return false;
     }
 
-    const cv::Mat& image = context.screenshot;
+    const cv::Mat& image = context.canonical_image();
     if (image.empty()) {
         if (context.show_log) {
             output.log.emplace_back("Screenshot is empty, Quit.");
@@ -79,14 +79,18 @@ bool FilterRGBMatchTemplateFeature::appear(
     }
 
     cv::Mat cropped = BAASImageUtil::crop(image, template_image.region);
-    cv::Mat mask;
+    cv::Mat computed_mask;
+    const cv::Mat& mask = template_image.has_non_black_cache
+            ? template_image.non_black_mask
+            : (BAASImageUtil::gen_not_black_region_mask(template_image.image, computed_mask), computed_mask);
     cv::Mat filtered;
-    BAASImageUtil::gen_not_black_region_mask(template_image.image, mask);
     cv::bitwise_and(cropped, cropped, filtered, mask);
 
     if (check_mean_rgb) {
         const cv::Vec3b cropped_diff = BAASImageUtil::get_region_not_black_mean_rgb(filtered);
-        const cv::Vec3b template_diff = BAASImageUtil::get_region_not_black_mean_rgb(template_image.image);
+        const cv::Vec3b template_diff = template_image.has_non_black_cache
+                ? template_image.non_black_mean_rgb
+                : BAASImageUtil::get_region_not_black_mean_rgb(template_image.image);
         if (context.show_log) {
             output.log.push_back(
                     "Screenshot Mean RGB  : [\t" + std::to_string(cropped_diff[0]) + " ,\t" +

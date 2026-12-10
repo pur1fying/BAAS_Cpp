@@ -32,14 +32,17 @@ BAASScrcpyClient::~BAASScrcpyClient()
 
 long long BAASScrcpyClient::get_last_frame_arrive_time()
 {
-    std::lock_guard<std::mutex> lock(time_mutex);
+    std::lock_guard<std::mutex> lock(frame_mutex);
     return last_frame_arrive_time;
 }
 
 void BAASScrcpyClient::set_last_frame_arrive_time()
 {
-    std::lock_guard<std::mutex> lock(time_mutex);
-    last_frame_arrive_time = BAASChronoUtil::getCurrentTimeMS();
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex);
+        last_frame_arrive_time = BAASChronoUtil::getCurrentTimeMS();
+    }
+    frame_cv_.notify_all();
 }
 
 std::pair<std::uint16_t, std::uint16_t> BAASScrcpyClient::get_resolution()
@@ -62,14 +65,18 @@ std::uint16_t BAASScrcpyClient::get_resolution_y()
 
 bool BAASScrcpyClient::get_alive()
 {
-    std::lock_guard<std::mutex> lock(alive_mutex);
-    return alive;
+    return alive.load(std::memory_order_acquire);
 }
 
 void BAASScrcpyClient::set_alive(bool state)
 {
-    std::lock_guard<std::mutex> lock(alive_mutex);
-    alive = state;
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex);
+        alive.store(state, std::memory_order_release);
+    }
+    if (!state) {
+        frame_cv_.notify_all();
+    }
 }
 
 void BAASScrcpyClient::set_resolution(
@@ -113,6 +120,13 @@ bool BAASScrcpyClient::ffmpeg_init()
 
 bool BAASScrcpyClient::ffmpeg_release_resource() noexcept
 {
+    if (sws_ctx_ != nullptr) {
+        sws_freeContext(sws_ctx_);
+        sws_ctx_ = nullptr;
+        sws_width_ = 0;
+        sws_height_ = 0;
+        sws_format_ = -1;
+    }
     if (parser != nullptr) {
         av_parser_close(parser);
         parser = nullptr;
@@ -300,27 +314,30 @@ bool BAASScrcpyClient::screenshot_loop()
                     continue;
                 }
                 while (avcodec_receive_frame(codecContext, frame) == 0) {
-                    {
-                        std::lock_guard<std::mutex> frame_lock(frame_mutex);
-                        const int width = frame->width;
-                        const int height = frame->height;
-                        const auto resol = get_resolution();
-                        if (static_cast<std::uint16_t>(width) != resol.first ||
-                            static_cast<std::uint16_t>(height) != resol.second) {
-                            if (logger != nullptr) {
-                                logger->BAASInfo(
-                                        "Device Resolution changed : " + std::to_string(resol.first) + "x" +
-                                        std::to_string(resol.second) + " --> " + std::to_string(width) + "x" +
-                                        std::to_string(height)
-                                );
-                            }
-                            set_resolution(static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height));
+                    const int width = frame->width;
+                    const int height = frame->height;
+                    const auto resol = get_resolution();
+                    if (static_cast<std::uint16_t>(width) != resol.first ||
+                        static_cast<std::uint16_t>(height) != resol.second) {
+                        if (logger != nullptr) {
+                            logger->BAASInfo(
+                                    "Device Resolution changed : " + std::to_string(resol.first) + "x" +
+                                    std::to_string(resol.second) + " --> " + std::to_string(width) + "x" +
+                                    std::to_string(height)
+                            );
                         }
-                        if (last_frame.rows != height || last_frame.cols != width || last_frame.type() != CV_8UC3) {
-                            last_frame = cv::Mat(height, width, CV_8UC3);
+                        set_resolution(static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height));
+                    }
+
+                    if (sws_ctx_ == nullptr ||
+                        sws_width_ != width ||
+                        sws_height_ != height ||
+                        sws_format_ != frame->format) {
+                        if (sws_ctx_ != nullptr) {
+                            sws_freeContext(sws_ctx_);
+                            sws_ctx_ = nullptr;
                         }
-                        int cv_line_size[1] = {static_cast<int>(last_frame.step1())};
-                        SwsContext* conversion = sws_getContext(
+                        sws_ctx_ = sws_getContext(
                                 width,
                                 height,
                                 static_cast<AVPixelFormat>(frame->format),
@@ -332,21 +349,32 @@ bool BAASScrcpyClient::screenshot_loop()
                                 nullptr,
                                 nullptr
                         );
-                        if (conversion == nullptr) {
+                        if (sws_ctx_ == nullptr) {
                             throw ScrcpyError("Cannot create SwsContext");
                         }
-                        sws_scale(
-                                conversion,
-                                frame->data,
-                                frame->linesize,
-                                0,
-                                height,
-                                &last_frame.data,
-                                cv_line_size
-                        );
-                        sws_freeContext(conversion);
+                        sws_width_ = width;
+                        sws_height_ = height;
+                        sws_format_ = frame->format;
                     }
-                    set_last_frame_arrive_time();
+
+                    cv::Mat slot = frame_pool_.acquire(height, width, CV_8UC3);
+                    int cv_line_size[1] = {static_cast<int>(slot.step1())};
+                    sws_scale(
+                            sws_ctx_,
+                            frame->data,
+                            frame->linesize,
+                            0,
+                            height,
+                            &slot.data,
+                            cv_line_size
+                    );
+                    auto published = frame_pool_.publish(std::move(slot));
+                    {
+                        std::lock_guard<std::mutex> frame_lock(frame_mutex);
+                        latest_frame_owner_ = std::move(published);
+                        last_frame_arrive_time = BAASChronoUtil::getCurrentTimeMS();
+                    }
+                    frame_cv_.notify_all();
                 }
             }
         }
@@ -369,19 +397,33 @@ bool BAASScrcpyClient::screenshot_loop()
     return true;
 }
 
+ScreenshotFrame BAASScrcpyClient::capture_frame(
+        const std::shared_ptr<FramePool>& canonical_pool,
+        std::uint64_t frame_id
+)
+{
+    const long long request_time = BAASChronoUtil::getCurrentTimeMS();
+    std::unique_lock<std::mutex> lock(frame_mutex);
+    frame_cv_.wait(lock, [&]() {
+        return (last_frame_arrive_time >= request_time && latest_frame_owner_ != nullptr) ||
+               !alive.load(std::memory_order_acquire);
+    });
+    if (!alive.load(std::memory_order_acquire)) {
+        throw RuntimeError("Scrcpy Client is not alive");
+    }
+    return ScreenshotFrame::from_published(
+            latest_frame_owner_,
+            frame_id,
+            last_frame_arrive_time,
+            canonical_pool
+    );
+}
+
 bool BAASScrcpyClient::screenshot(cv::Mat& output)
 {
-    const long long currentTime = BAASChronoUtil::getCurrentTimeMS();
-    while (get_last_frame_arrive_time() < currentTime) {
-        if (!get_alive()) {
-            throw RuntimeError("Scrcpy Client is not alive");
-        }
-        BAASChronoUtil::sleepMS(1);
-    }
-
-    std::lock_guard<std::mutex> lock(frame_mutex);
-    output = last_frame.clone();
-    return true;
+    const ScreenshotFrame captured = capture_frame(nullptr, 0);
+    output = captured.empty() ? cv::Mat() : captured.native().clone();
+    return !output.empty();
 }
 
 bool BAASScrcpyClient::start()

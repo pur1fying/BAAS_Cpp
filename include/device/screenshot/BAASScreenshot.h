@@ -1,10 +1,13 @@
 #ifndef BAAS_CPP_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
 #define BAAS_CPP_DEVICE_SCREENSHOT_BAASSCREENSHOT_H_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
 
+#include "ScreenshotFrame.h"
 #include "device/screenshot/BaseScreenshot.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -31,6 +34,10 @@ public:
     void init();
 
     void set_interval(double value) noexcept;
+
+    [[nodiscard]] ScreenshotFrame capture();
+
+    [[nodiscard]] ScreenshotFrame immediate_capture();
 
     void screenshot(cv::Mat& img);
 
@@ -59,6 +66,16 @@ public:
         return interval;
     }
 
+    [[nodiscard]] inline const FramePool& native_pool() const noexcept
+    {
+        return native_pool_;
+    }
+
+    [[nodiscard]] inline const FramePool& canonical_pool() const noexcept
+    {
+        return *canonical_pool_;
+    }
+
 private:
     std::unique_ptr<BaseScreenshot> screenshot_instance;
     std::string screenshot_method;
@@ -67,6 +84,10 @@ private:
     int interval = 300;
     long long last_screenshot_time = 0;
     bool exited_ = true;
+
+    FramePool native_pool_{4};
+    std::shared_ptr<FramePool> canonical_pool_{std::make_shared<FramePool>(4)};
+    std::atomic<std::uint64_t> next_frame_id_{1};
 
     static const std::set<std::string> available_methods;
 };

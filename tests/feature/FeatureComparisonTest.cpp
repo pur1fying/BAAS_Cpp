@@ -503,6 +503,21 @@ int main()
             jp_cache.set_screenshot(icon_screen);
             jp_cache.reset_all();
             require(jp_cache.appear("shared_template"), "JP_ja-jp resolves shared.shared_grp.icon fallback");
+
+            // Plan B 1920x1080 test: native original stays 1080p while template features use lazy canonical_1280,
+            // and JudgePointRGBRangeFeature samples native pixels with effective_screen_ratio (1.5).
+            cv::Mat native_1080;
+            cv::resize(icon_screen, native_1080, cv::Size(1920, 1080), 0.0, 0.0, cv::INTER_CUBIC);
+            // Set native pixel at 1280-base (6, 1) * 1.5 = (9, 1) for JP_ja-jp RGB feature.
+            native_1080.at<cv::Vec3b>(1, 9) = cv::Vec3b(255, 255, 255);
+            const baas::ScreenshotFrame hd_frame = baas::ScreenshotFrame::from_unique_mat(std::move(native_1080), 77, 0);
+            jp_cache.set_frame_and_reset(hd_frame);
+            require(jp_cache.frame().native_width() == 1920 && jp_cache.frame().native_height() == 1080,
+                    "FeatureCache preserves native 1920x1080 frame");
+            require(jp_cache.appear("shared_template"),
+                    "MatchTemplateFeature matches 1080p frame via lazy canonical_1280");
+            require(jp_cache.appear("hud_default_rgb"),
+                    "JudgePointRGBRangeFeature matches 1080p native pixel via effective_screen_ratio");
         }
 
         BAASFeature::clear();

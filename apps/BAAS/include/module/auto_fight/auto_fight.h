@@ -109,7 +109,7 @@ private:
 
     std::shared_ptr<UpdaterRoundRequest> _build_round_request(
             const UpdaterScheduleFlags& flags,
-            const cv::Mat& screenshot
+            const ScreenshotFrame& frame
     );
 
     std::vector<std::uint8_t> _collect_sorted_updater_indices(const UpdaterScheduleFlags& flags) const;

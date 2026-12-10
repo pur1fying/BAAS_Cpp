@@ -271,37 +271,53 @@ void BAAS::update_screenshot_array()
 {
     std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
     ensure_running();
-    screenshot->screenshot(latest_screenshot);
-    feature_cache_.set_screenshot(latest_screenshot);
+    latest_frame_ = screenshot->capture();
+    feature_cache_.set_frame(latest_frame_);
 }
 
 void BAAS::i_update_screenshot_array()
 {
     std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
     ensure_running();
-    screenshot->immediate_screenshot(latest_screenshot);
-    feature_cache_.set_screenshot(latest_screenshot);
+    latest_frame_ = screenshot->immediate_capture();
+    feature_cache_.set_frame(latest_frame_);
+}
+
+ScreenshotFrame BAAS::latest_frame() const
+{
+    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
+    ensure_running();
+    return latest_frame_;
+}
+
+void BAAS::set_latest_frame(const ScreenshotFrame& frame)
+{
+    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
+    latest_frame_ = frame;
+    feature_cache_.set_frame(latest_frame_);
+}
+
+cv::Mat BAAS::crop_native_copy(const BAASRectangle& region_1280) const
+{
+    const ScreenshotFrame frame = latest_frame();
+    return frame.crop_native_from_1280(region_1280).clone();
 }
 
 void BAAS::get_latest_screenshot_clone(cv::Mat& img)
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    ensure_running();
-    img = latest_screenshot.clone();
+    const ScreenshotFrame frame = latest_frame();
+    img = frame.empty() ? cv::Mat() : frame.native().clone();
 }
 
 void BAAS::get_latest_screenshot(cv::Mat& img)
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    ensure_running();
-    img = latest_screenshot;
+    const ScreenshotFrame frame = latest_frame();
+    img = frame.native();
 }
 
 void BAAS::set_latest_screenshot(cv::Mat& img)
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    latest_screenshot = img;
-    feature_cache_.set_screenshot(latest_screenshot);
+    set_latest_frame(ScreenshotFrame::from_mat(img));
 }
 
 void BAAS::get_latest_screenshot(
@@ -309,15 +325,14 @@ void BAAS::get_latest_screenshot(
         const BAASRectangle& region
 )
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    ensure_running();
-    img = BAASImageUtil::crop(latest_screenshot, region);
+    const ScreenshotFrame frame = latest_frame();
+    img = frame.crop_canonical_1280(region);
 }
 
 bool BAAS::has_screenshot() const
 {
     std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    return !latest_screenshot.empty();
+    return !latest_frame_.empty();
 }
 
 void BAAS::wait_region_static(
@@ -330,8 +345,7 @@ void BAAS::wait_region_static(
 {
     ensure_running();
 
-    cv::Mat last_frame;
-    cv::Mat this_frame;
+    ScreenshotFrame last_frame_handle = latest_frame();
     cv::Mat last_frame_gray;
     cv::Mat this_frame_gray;
     cv::Mat diff;
@@ -340,7 +354,6 @@ void BAAS::wait_region_static(
     const long long start_time = BAASChronoUtil::getCurrentTimeMS();
     long long static_start_time = start_time;
     const long long exe_time = static_cast<long long>(max_execute_time * 1000.0);
-    get_latest_screenshot(last_frame, region);
 
     const int diff_pixel_cnt =
             static_cast<int>(static_cast<double>(region.width() * region.height()) * (1.0 - frame_diff_ratio));
@@ -354,9 +367,9 @@ void BAAS::wait_region_static(
             break;
         }
         update_screenshot_array();
-        get_latest_screenshot(this_frame, region);
-        cv::cvtColor(last_frame, last_frame_gray, cv::COLOR_BGR2GRAY);
-        cv::cvtColor(this_frame, this_frame_gray, cv::COLOR_BGR2GRAY);
+        const ScreenshotFrame this_frame_handle = latest_frame();
+        cv::cvtColor(last_frame_handle.crop_canonical_1280(region), last_frame_gray, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(this_frame_handle.crop_canonical_1280(region), this_frame_gray, cv::COLOR_BGR2GRAY);
         cv::absdiff(last_frame_gray, this_frame_gray, diff);
         const int diff_cnt = cv::countNonZero(diff);
         if (diff_cnt <= diff_pixel_cnt) {
@@ -365,7 +378,7 @@ void BAAS::wait_region_static(
             static_frame_cnt = 0;
             static_start_time = BAASChronoUtil::getCurrentTimeMS();
         }
-        last_frame = this_frame.clone();
+        last_frame_handle = this_frame_handle;
     }
     ensure_running();
 }
@@ -421,8 +434,8 @@ bool BAAS::judge_rgb_range(
         const cv::Vec3b& max
 )
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    return BAASImageUtil::judge_rgb_range(latest_screenshot, point, min, max, screen_ratio);
+    const ScreenshotFrame frame = latest_frame();
+    return BAASImageUtil::judge_rgb_range(frame.native(), point, min, max, frame.screen_ratio());
 }
 
 void BAAS::ocr_for_single_line(
@@ -434,8 +447,8 @@ void BAAS::ocr_for_single_line(
 )
 {
     ensure_running();
-    cv::Mat roi_img;
-    screenshot_cut(region, roi_img);
+    const ScreenshotFrame frame = latest_frame();
+    const cv::Mat roi_img = frame.crop_native_from_1280(region);
     BAASOCR::shared().ocr_for_single_line(language_code, roi_img, result, log_content, logger, candidates);
 }
 
@@ -444,12 +457,8 @@ void BAAS::screenshot_cut(
         cv::Mat& output
 )
 {
-    std::lock_guard<std::recursive_mutex> lock(feature_cache_.mutex());
-    const int x1 = static_cast<int>(region.ul.x * screen_ratio);
-    const int y1 = static_cast<int>(region.ul.y * screen_ratio);
-    const int x2 = static_cast<int>(region.lr.x * screen_ratio);
-    const int y2 = static_cast<int>(region.lr.y * screen_ratio);
-    BAASImageUtil::crop(latest_screenshot, x1, y1, x2, y2).copyTo(output);
+    const ScreenshotFrame frame = latest_frame();
+    frame.crop_native_from_1280(region).copyTo(output);
 }
 
 void BAAS::ocr(
@@ -460,8 +469,8 @@ void BAAS::ocr(
 )
 {
     ensure_running();
-    cv::Mat roi_img;
-    screenshot_cut(region, roi_img);
+    const ScreenshotFrame frame = latest_frame();
+    const cv::Mat roi_img = frame.crop_native_from_1280(region);
     BAASOCR::shared().ocr(language_code, roi_img, result, logger, candidates);
 }
 

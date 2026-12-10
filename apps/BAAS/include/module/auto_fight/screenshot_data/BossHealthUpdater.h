@@ -26,11 +26,11 @@ public:
     void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
-    void _update_all(const cv::Mat& screenshot, BossHealthUpdateResult& out) const;
+    void _update_all(const ScreenshotFrame& frame, BossHealthUpdateResult& out) const;
 
-    std::optional<long long> _update_current_health(const cv::Mat& screenshot) const;
+    std::optional<long long> _update_current_health(const ScreenshotFrame& frame) const;
 
-    std::optional<long long> _update_max_health(const cv::Mat& screenshot) const;
+    std::optional<long long> _update_max_health(const ScreenshotFrame& frame) const;
 
     std::string ocr_model_name;
     BAASRectangle ocr_region;

@@ -20,6 +20,9 @@ struct BAASImage {
     std::uint8_t direction = 0;
     cv::Mat image;
     cv::Vec3b mean_rgb;
+    cv::Mat non_black_mask;
+    cv::Vec3b non_black_mean_rgb{0, 0, 0};
+    bool has_non_black_cache = false;
 
     explicit BAASImage(
             int ulx,

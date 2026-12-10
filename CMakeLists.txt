@@ -177,6 +177,7 @@ if(BUILD_APP_BAAS OR ((BUILD_TESTING OR BUILD_BAAS_BENCHMARKS) AND NOT TARGET_OS
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/SkillNameBenchmark.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/NemuConvertBenchmark.cmake")
 
 if(BUILD_APP_BAAS OR BAAS_BUILD_WASM)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")

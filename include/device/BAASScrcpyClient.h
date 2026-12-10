@@ -6,7 +6,9 @@ extern "C" {
 #include "libswscale/swscale.h"
 }
 
+#include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -16,10 +18,11 @@ extern "C" {
 #include <utility>
 #include <vector>
 
-#include <opencv2/opencv.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include "BAASExceptions.h"
 #include "BAASSocket.h"
+#include "ScreenshotFrame.h"
 #include "device/BAASAdbUtils.h"
 #include "device/BAASConnection.h"
 #include "utils/BAASChronoUtil.h"
@@ -356,6 +359,11 @@ public:
 
     bool stop();
 
+    [[nodiscard]] ScreenshotFrame capture_frame(
+            const std::shared_ptr<FramePool>& canonical_pool,
+            std::uint64_t frame_id
+    );
+
     bool screenshot(cv::Mat& output);
 
     [[nodiscard]] long long get_last_frame_arrive_time();
@@ -446,12 +454,12 @@ private:
     static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;
 
     BAASLogger* logger = nullptr;
-    cv::Mat last_frame;
+    FramePool frame_pool_{4};
+    std::shared_ptr<const cv::Mat> latest_frame_owner_;
     std::mutex frame_mutex;
+    std::condition_variable frame_cv_;
     long long last_frame_arrive_time = LLONG_MIN;
-    std::mutex time_mutex;
-    bool alive = false;
-    std::mutex alive_mutex;
+    std::atomic<bool> alive{false};
 
     int maxWidth = 0;
     int maxFPS = 0;
@@ -477,6 +485,10 @@ private:
     AVCodecContext* codecContext = nullptr;
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
+    SwsContext* sws_ctx_ = nullptr;
+    int sws_width_ = 0;
+    int sws_height_ = 0;
+    int sws_format_ = -1;
 };
 
 BAAS_NAMESPACE_END

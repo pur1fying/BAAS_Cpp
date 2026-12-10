@@ -81,16 +81,31 @@ void BAASScreenshot::init()
     exited_ = false;
 }
 
-void BAASScreenshot::screenshot(cv::Mat& img)
+ScreenshotFrame BAASScreenshot::capture()
 {
     ensure_interval();
-    screenshot_instance->screenshot(img);
+    const std::uint64_t fid = next_frame_id_.fetch_add(1, std::memory_order_relaxed);
+    ScreenshotFrame frame = screenshot_instance->capture(native_pool_, canonical_pool_, fid);
     last_screenshot_time = BAASChronoUtil::getCurrentTimeMS();
+    return frame;
+}
+
+ScreenshotFrame BAASScreenshot::immediate_capture()
+{
+    const std::uint64_t fid = next_frame_id_.fetch_add(1, std::memory_order_relaxed);
+    return screenshot_instance->capture(native_pool_, canonical_pool_, fid);
+}
+
+void BAASScreenshot::screenshot(cv::Mat& img)
+{
+    const ScreenshotFrame frame = capture();
+    img = frame.empty() ? cv::Mat() : frame.native().clone();
 }
 
 void BAASScreenshot::immediate_screenshot(cv::Mat& img)
 {
-    screenshot_instance->screenshot(img);
+    const ScreenshotFrame frame = immediate_capture();
+    img = frame.empty() ? cv::Mat() : frame.native().clone();
 }
 
 void BAASScreenshot::ensure_interval() const
@@ -201,13 +216,14 @@ void BAASScreenshot::set_screenshot_method(
 double BAASScreenshot::get_screen_ratio()
 {
     constexpr double benchmark = 1280.0;
-    cv::Mat img;
-    screenshot(img);
+    const ScreenshotFrame frame = capture();
+    const int width = frame.native_width();
+    const int height = frame.native_height();
     if (logger != nullptr) {
-        logger->BAASInfo("Screenshot size : " + std::to_string(img.cols) + "x" + std::to_string(img.rows));
+        logger->BAASInfo("Screenshot size : " + std::to_string(width) + "x" + std::to_string(height));
     }
-    const double long_edge = static_cast<double>((std::max)(img.cols, img.rows));
-    const double short_edge = static_cast<double>((std::min)(img.cols, img.rows));
+    const double long_edge = static_cast<double>((std::max)(width, height));
+    const double short_edge = static_cast<double>((std::min)(width, height));
     constexpr double ls_ratio = 9.0 / 16.0;
     if (long_edge <= 0.0 || std::abs((short_edge / long_edge) - ls_ratio) > 1e-3) {
         if (logger != nullptr) {

@@ -11,6 +11,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include "ScreenshotFrame.h"
 #include "device/control/BAASControl.h"
 #include "device/screenshot/BAASScreenshot.h"
 #include "feature/FeatureCache.h"
@@ -43,6 +44,12 @@ public:
     void update_screenshot_array();
 
     void i_update_screenshot_array();
+
+    [[nodiscard]] ScreenshotFrame latest_frame() const;
+
+    void set_latest_frame(const ScreenshotFrame& frame);
+
+    [[nodiscard]] cv::Mat crop_native_copy(const BAASRectangle& region_1280) const;
 
     void get_latest_screenshot_clone(cv::Mat& img);
 
@@ -251,7 +258,7 @@ private:
     std::string language;
     bool script_show_image_compare_log = false;
     std::atomic<bool> flag_run{false};
-    cv::Mat latest_screenshot;
+    ScreenshotFrame latest_frame_;
     double screen_ratio = 1.0;
 
     BAASLogger* logger = nullptr;

@@ -118,10 +118,9 @@ public:
         if (cost_updater_ == nullptr) {
             return;
         }
-        cv::Mat frame;
-        baas_->get_latest_screenshot(frame);
+        const ScreenshotFrame frame = baas_->latest_frame();
         const FeatureContext feature_ctx = baas_->make_feature_context(false);
-        snapshot_.cost = cost_updater_->recognize_cost(frame, feature_ctx);
+        snapshot_.cost = cost_updater_->recognize_cost(frame.canonical_1280(), feature_ctx);
     }
 
 private:
@@ -238,13 +237,13 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
 
 std::shared_ptr<UpdaterRoundRequest> AutoFight::_build_round_request(
         const UpdaterScheduleFlags& flags,
-        const cv::Mat& screenshot
+        const ScreenshotFrame& frame
 )
 {
     auto req = std::make_shared<UpdaterRoundRequest>();
     static_cast<UpdaterScheduleFlags&>(*req) = flags;
     req->round_id = round_cnt_;
-    req->screenshot = screenshot;
+    req->frame = frame;
     if (baas != nullptr) {
         req->feature_context = baas->make_feature_context(false);
     } else {
@@ -252,10 +251,10 @@ std::shared_ptr<UpdaterRoundRequest> AutoFight::_build_round_request(
         req->feature_context.rgb_feature_key = catalog_.server.empty()
                 ? std::string("default")
                 : (catalog_.server + "_" + catalog_.language);
-        req->feature_context.screen_ratio = 1.0;
+        req->feature_context.screen_ratio = frame.screen_ratio();
         req->feature_context.show_log = false;
     }
-    req->feature_context.screenshot = screenshot;
+    req->feature_context.frame = frame;
     req->prior_skills = snapshot_.skills;
     return req;
 }
@@ -283,9 +282,9 @@ void AutoFight::update_data()
     }
 
     ++round_cnt_;
-    cv::Mat frame;
+    ScreenshotFrame frame;
     if (baas != nullptr) {
-        baas->get_latest_screenshot_clone(frame);
+        frame = baas->latest_frame();
     }
     const auto req = _build_round_request(round_flags_, frame);
 
@@ -657,9 +656,8 @@ void AutoFight::start_state_transition(bool skip_enter_fight)
             }
         }
         if (cost_updater_ != nullptr && cost_updater_->get_detect_max_cost_when() == "enter_fight") {
-            cv::Mat screenshot;
-            baas->get_latest_screenshot(screenshot);
-            cost_updater_->detect_max_cost(screenshot, baas->make_feature_context(false));
+            const ScreenshotFrame frame = baas->latest_frame();
+            cost_updater_->detect_max_cost(frame.canonical_1280(), baas->make_feature_context(false));
         }
     } catch (const std::exception& e) {
         if (event_sink_) {
@@ -735,18 +733,20 @@ bool AutoFight::_state_start_trans_cond_j_loop()
             return _try_default_trans();
         }
 
-        cv::Mat round_screenshot;
+        ScreenshotFrame round_frame;
         if (baas != nullptr) {
             baas->i_update_screenshot_array();
             baas->reset_all_feature();
             if (!BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
                 continue;
             }
-            baas->get_latest_screenshot_clone(round_screenshot);
+            round_frame = baas->latest_frame();
         } else if (headless_hooks_.next_fight_frame) {
-            if (!headless_hooks_.next_fight_frame(round_screenshot)) {
+            cv::Mat headless_mat;
+            if (!headless_hooks_.next_fight_frame(headless_mat)) {
                 continue;
             }
+            round_frame = ScreenshotFrame::from_unique_mat(std::move(headless_mat));
         }
 
         _state_set_d_update_flags();
@@ -762,7 +762,7 @@ bool AutoFight::_state_start_trans_cond_j_loop()
             continue;
         }
 
-        const auto req = _build_round_request(round_flags_, round_screenshot);
+        const auto req = _build_round_request(round_flags_, round_frame);
         bool decided = false;
         bool should_transit = false;
 

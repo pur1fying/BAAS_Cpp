@@ -43,6 +43,7 @@ set(
         "${BAAS_PROJECT_PATH}/src/device/BAASConnectionAttr.cpp"
         "${BAAS_PROJECT_PATH}/src/device/BAASLdopengl.cpp"
         "${BAAS_PROJECT_PATH}/src/device/BAASNemu.cpp"
+        "${BAAS_PROJECT_PATH}/src/device/NemuPixelConvert.cpp"
         "${BAAS_PROJECT_PATH}/src/device/control/AdbControl.cpp"
         "${BAAS_PROJECT_PATH}/src/device/control/BAASControl.cpp"
         "${BAAS_PROJECT_PATH}/src/device/control/BaseControl.cpp"
@@ -65,6 +66,26 @@ if(TARGET BAAS::FFmpeg)
     )
 endif()
 
+set(BAAS_DEVICE_HAS_NEMU_AVX2 OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|i[3-6]86")
+    set(BAAS_DEVICE_HAS_NEMU_AVX2 ON)
+    set(BAAS_NEMU_AVX2_SOURCE "${BAAS_PROJECT_PATH}/src/device/NemuPixelConvertAvx2.cpp")
+    list(APPEND BAAS_DEVICE_SOURCES "${BAAS_NEMU_AVX2_SOURCE}")
+    if(MSVC)
+        set_source_files_properties(
+                "${BAAS_NEMU_AVX2_SOURCE}"
+                PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX2"
+        )
+    else()
+        set_source_files_properties(
+                "${BAAS_NEMU_AVX2_SOURCE}"
+                PROPERTIES
+                COMPILE_OPTIONS "-mavx2"
+        )
+    endif()
+endif()
+
 add_library(
         BAAS_device
         STATIC
@@ -72,6 +93,13 @@ add_library(
 )
 add_library(BAAS::Device ALIAS BAAS_device)
 _baas_apply_common_compile_options(BAAS_device)
+if(BAAS_DEVICE_HAS_NEMU_AVX2)
+    target_compile_definitions(
+            BAAS_device
+            PUBLIC
+            BAAS_NEMU_HAS_AVX2=1
+    )
+endif()
 target_link_libraries(
         BAAS_device
         PUBLIC

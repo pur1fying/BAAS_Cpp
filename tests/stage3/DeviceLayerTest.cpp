@@ -1,6 +1,8 @@
+#include "ScreenshotFrame.h"
 #include "device/BAASAdbUtils.h"
 #include "device/BAASConnection.h"
 #include "device/BAASConnectionAttr.h"
+#include "device/NemuPixelConvert.h"
 #include "device/control/BAASControl.h"
 #include "device/control/BaseControl.h"
 #include "device/screenshot/BAASScreenshot.h"
@@ -14,12 +16,19 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include <opencv2/core/utility.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
@@ -30,13 +39,16 @@ using baas::BAASConnectionAttr;
 using baas::BAASControl;
 using baas::BAASLogger;
 using baas::BAASPoint;
+using baas::BAASRectangle;
 using baas::BAASScreenshot;
 using baas::BAASUserConfig;
 using baas::BaseControl;
 using baas::BaseScreenshot;
 using baas::DeviceConnectConfig;
+using baas::FramePool;
 using baas::LoggerMode;
 using baas::RequestHumanTakeOver;
+using baas::ScreenshotFrame;
 
 namespace {
 
@@ -96,6 +108,23 @@ public:
     void init() override
     {
         counters_.init_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ScreenshotFrame capture(
+            FramePool& native_pool,
+            const std::shared_ptr<FramePool>& canonical_pool,
+            std::uint64_t frame_id
+    ) override
+    {
+        const int seq = counters_.action_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        cv::Mat slot = native_pool.acquire(height_, width_, CV_8UC3);
+        slot.setTo(cv::Scalar(seq % 251, (seq * 3) % 251, (seq * 7) % 251));
+        return ScreenshotFrame::from_published(
+                native_pool.publish(std::move(slot)),
+                frame_id,
+                static_cast<long long>(seq),
+                canonical_pool
+        );
     }
 
     void screenshot(cv::Mat& img) override
@@ -225,8 +254,24 @@ void test_revise_serial_and_pair_helpers()
             "LDPlayer instance id calculation mismatch"
     );
     require_true(
-            baas::MuMu_serial2instance_id("127.0.0.1:16416") == 1,
-            "MuMu12 instance id calculation mismatch"
+            baas::MuMu_serial2instance_id("127.0.0.1:16384") == 0,
+            "MuMu12 instance 0 exact port mismatch"
+    );
+    require_true(
+            baas::MuMu_serial2instance_id("127.0.0.1:16386") == 0,
+            "MuMu12 instance 0 +2 offset mismatch"
+    );
+    require_true(
+            baas::MuMu_serial2instance_id("127.0.0.1:16414") == 1 &&
+            baas::MuMu_serial2instance_id("127.0.0.1:16415") == 1 &&
+            baas::MuMu_serial2instance_id("127.0.0.1:16416") == 1 &&
+            baas::MuMu_serial2instance_id("127.0.0.1:16417") == 1 &&
+            baas::MuMu_serial2instance_id("127.0.0.1:16418") == 1,
+            "MuMu12 instance 1 +-2 port offset calculation mismatch"
+    );
+    require_true(
+            baas::MuMu_serial2instance_id("127.0.0.1:16395") == -1,
+            "MuMu12 out-of-range offset must return -1"
     );
 }
 
@@ -365,6 +410,144 @@ void test_polymorphic_raii_screenshot_and_control()
     require_true(ctrl_counters.destructor_calls.load() == 1, "~BAASControl must destroy active backend");
 }
 
+void test_frame_pool_and_screenshot_frame_plan_b()
+{
+    // 1. FramePool recycling and immutability isolation when a previous frame is retained.
+    BackendCounters pool_counters;
+    BAASScreenshot wrapper(
+            std::make_unique<FakeScreenshot>(pool_counters, 1280, 720),
+            baas::BAASGlobalLogger,
+            0.0
+    );
+
+    const std::uint8_t* first_data = nullptr;
+    {
+        ScreenshotFrame f1 = wrapper.immediate_capture();
+        require_true(!f1.empty(), "f1 must not be empty");
+        require_true(f1.is_canonical_1280(), "1280x720 frame must be marked already canonical");
+        require_true(&f1.canonical_1280() == &f1.native(), "1280x720 canonical_1280 must be zero-copy identical to native");
+        first_data = f1.native().data;
+    }
+    require_true(wrapper.native_pool().idle_count() == 1, "dropped frame must recycle into native_pool");
+
+    ScreenshotFrame retained = wrapper.immediate_capture();
+    require_true(retained.native().data == first_data, "sequential capture must reuse recycled buffer address");
+    const cv::Vec3b retained_pixel = retained.native().at<cv::Vec3b>(10, 10);
+
+    ScreenshotFrame next = wrapper.immediate_capture();
+    require_true(next.native().data != retained.native().data, "live retained frame buffer must never be overwritten");
+    require_true(retained.native().at<cv::Vec3b>(10, 10) == retained_pixel, "retained frame pixels must stay immutable");
+
+    // 2. Plan B on 1920x1080: retain native original + thread-safe single lazy canonical_1280.
+    auto canon_pool = std::make_shared<FramePool>(2);
+    cv::Mat native_1080(1080, 1920, CV_8UC3, cv::Scalar(10, 20, 30));
+    native_1080(cv::Rect(150, 300, 150, 150)).setTo(cv::Scalar(40, 120, 220));
+    ScreenshotFrame hd_frame = ScreenshotFrame::from_unique_mat(std::move(native_1080), 42, 1000, canon_pool);
+
+    require_true(!hd_frame.is_canonical_1280(), "1920x1080 frame must not be already canonical");
+    require_true(hd_frame.native_width() == 1920 && hd_frame.native_height() == 1080, "native dimensions preserved");
+    require_true(std::abs(hd_frame.screen_ratio() - 1.5) < 1e-6, "1080p screen_ratio must equal 1.5");
+
+    const cv::Mat native_crop = hd_frame.crop_native_from_1280(BAASRectangle{100, 200, 200, 300});
+    require_true(native_crop.cols == 150 && native_crop.rows == 150, "crop_native_from_1280 must scale 1280 ROI by 1.5");
+    require_true(native_crop.at<cv::Vec3b>(0, 0) == cv::Vec3b(40, 120, 220), "native high-res crop pixel mismatch");
+
+    // Concurrent calls to canonical_1280() must all observe the exact same lazily created 1280x720 Mat.
+    constexpr int kWorkers = 8;
+    std::vector<const std::uint8_t*> seen_ptrs(kWorkers, nullptr);
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (int i = 0; i < kWorkers; ++i) {
+        workers.emplace_back([&, i]() {
+            const cv::Mat& c = hd_frame.canonical_1280();
+            if (c.cols == 1280 && c.rows == 720 && c.type() == CV_8UC3) {
+                seen_ptrs[static_cast<std::size_t>(i)] = c.data;
+            }
+        });
+    }
+    for (auto& t : workers) {
+        t.join();
+    }
+    require_true(seen_ptrs[0] != nullptr, "canonical_1280 must produce 1280x720 CV_8UC3");
+    for (int i = 1; i < kWorkers; ++i) {
+        require_true(seen_ptrs[static_cast<std::size_t>(i)] == seen_ptrs[0], "concurrent canonical_1280 pointers must match");
+    }
+    require_true(hd_frame.native().cols == 1920 && hd_frame.native().rows == 1080, "native image remains untouched");
+
+    // 3. Frame outliving its FramePool must destroy safely via weak_ptr guard.
+    ScreenshotFrame orphan;
+    {
+        FramePool ephemeral_pool(2);
+        cv::Mat slot = ephemeral_pool.acquire(32, 64, CV_8UC3);
+        slot.setTo(cv::Scalar(9, 8, 7));
+        orphan = ScreenshotFrame::from_published(ephemeral_pool.publish(std::move(slot)), 99, 2000);
+    }
+    require_true(orphan.native().at<cv::Vec3b>(0, 0) == cv::Vec3b(9, 8, 7), "frame must remain valid after pool dies");
+}
+
+void test_nemu_pixel_convert_simd_equivalence()
+{
+    const std::vector<std::pair<int, int>> sizes = {
+            {1, 1},
+            {7, 5},
+            {8, 3},
+            {11, 4},
+            {16, 2},
+            {17, 13},
+            {33, 9},
+            {1280, 720},
+            {1920, 1080}
+    };
+
+    for (const auto& [w, h] : sizes) {
+        const std::size_t byte_count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4ULL;
+        std::vector<std::uint8_t> rgba(byte_count);
+        for (std::size_t i = 0; i < byte_count; ++i) {
+            rgba[i] = static_cast<std::uint8_t>((i * 37ULL + 13ULL) & 0xFFULL);
+        }
+
+        // Reference via legacy OpenCV cvtColor(BGRA2RGB) + flip(0).
+        cv::Mat raw(h, w, CV_8UC4, rgba.data());
+        cv::Mat ref_bgr;
+        cv::cvtColor(raw, ref_bgr, cv::COLOR_BGRA2RGB);
+        cv::flip(ref_bgr, ref_bgr, 0);
+
+        cv::Mat scalar_bgr;
+        baas::rgba_bottom_up_to_bgr_top_down_scalar(rgba.data(), w, h, scalar_bgr);
+        require_true(
+                scalar_bgr.rows == h && scalar_bgr.cols == w && scalar_bgr.type() == CV_8UC3 &&
+                std::memcmp(scalar_bgr.data, ref_bgr.data, static_cast<std::size_t>(w) * h * 3ULL) == 0,
+                "scalar fused RGBA->BGR+flip mismatch vs OpenCV reference at " +
+                        std::to_string(w) + "x" + std::to_string(h)
+        );
+
+        cv::Mat simd128_bgr;
+        baas::rgba_bottom_up_to_bgr_top_down_simd128(rgba.data(), w, h, simd128_bgr);
+        require_true(
+                std::memcmp(simd128_bgr.data, ref_bgr.data, static_cast<std::size_t>(w) * h * 3ULL) == 0,
+                "simd128 fused RGBA->BGR+flip mismatch at " + std::to_string(w) + "x" + std::to_string(h)
+        );
+
+#ifdef BAAS_NEMU_HAS_AVX2
+        if (cv::checkHardwareSupport(CV_CPU_AVX2)) {
+            cv::Mat avx2_bgr;
+            baas::rgba_bottom_up_to_bgr_top_down_avx2(rgba.data(), w, h, avx2_bgr);
+            require_true(
+                    std::memcmp(avx2_bgr.data, ref_bgr.data, static_cast<std::size_t>(w) * h * 3ULL) == 0,
+                    "avx2 fused RGBA->BGR+flip mismatch at " + std::to_string(w) + "x" + std::to_string(h)
+            );
+        }
+#endif
+
+        cv::Mat dispatched_bgr;
+        baas::rgba_bottom_up_to_bgr_top_down(rgba.data(), w, h, dispatched_bgr);
+        require_true(
+                std::memcmp(dispatched_bgr.data, ref_bgr.data, static_cast<std::size_t>(w) * h * 3ULL) == 0,
+                "dispatched fused RGBA->BGR+flip mismatch at " + std::to_string(w) + "x" + std::to_string(h)
+        );
+    }
+}
+
 } // namespace
 
 int main()
@@ -376,6 +559,8 @@ int main()
     test_revise_serial_and_pair_helpers();
     test_zero_disk_write_device_connect_config();
     test_polymorphic_raii_screenshot_and_control();
+    test_frame_pool_and_screenshot_frame_plan_b();
+    test_nemu_pixel_convert_simd_equivalence();
 
     std::cout << "DeviceLayerTest PASSED all checks." << std::endl;
     return 0;

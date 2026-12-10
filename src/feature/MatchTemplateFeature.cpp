@@ -63,7 +63,7 @@ bool MatchTemplateFeature::appear(
         return false;
     }
 
-    const cv::Mat& image = context.screenshot;
+    const cv::Mat& image = context.canonical_image();
     if (image.empty()) {
         if (context.show_log) {
             output.log.emplace_back("Screenshot is empty, Quit.");
@@ -79,19 +79,8 @@ bool MatchTemplateFeature::appear(
         return false;
     }
 
-    cv::Mat temp = image;
-    const int longer_edge = std::max(image.cols, image.rows);
-    if (longer_edge != 1280) {
-        temp = image.clone();
-        if (dir == 0) {
-            BAASImageUtil::resize(temp, temp, 1280, 720);
-        } else {
-            BAASImageUtil::resize(temp, temp, 720, 1280);
-        }
-    }
-
     if (check_mean_rgb) {
-        const cv::Vec3b cropped_diff = BAASImageUtil::get_region_mean_rgb(temp, template_image.region);
+        const cv::Vec3b cropped_diff = BAASImageUtil::get_region_mean_rgb(image, template_image.region);
         if (context.show_log) {
             output.log.push_back(
                     "Screenshot Mean RGB  : [\t" + std::to_string(cropped_diff[0]) + " ,\t" +
@@ -112,7 +101,7 @@ bool MatchTemplateFeature::appear(
         }
     }
 
-    cv::Mat cropped = BAASImageUtil::crop(temp, template_image.region);
+    cv::Mat cropped = BAASImageUtil::crop(image, template_image.region);
     cv::Mat result;
     cv::matchTemplate(cropped, template_image.image, result, cv::TM_CCOEFF_NORMED);
 

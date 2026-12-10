@@ -62,7 +62,7 @@ UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
                 continue;
             }
 
-            cv::Mat screenshot_crop_img = BAASImageUtil::crop(req.screenshot, each_skill_match_template_region[i]);
+            cv::Mat screenshot_crop_img = req.frame.crop_canonical_1280(each_skill_match_template_region[i]);
             for (const auto& active_template : catalog_.all_possible_skills[existing_idx].skill_active_templates) {
                 if (_template_appear(screenshot_crop_img, active_template)) {
                     appeared_skill_idx.insert(existing_idx);
@@ -75,7 +75,7 @@ UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
             continue;
         }
 
-        cv::Mat screenshot_crop_img = BAASImageUtil::crop(req.screenshot, each_skill_match_template_region[i]);
+        cv::Mat screenshot_crop_img = req.frame.crop_canonical_1280(each_skill_match_template_region[i]);
         bool found = false;
         for (const int tmp_idx : req.each_slot_possible_templates[i]) {
             if (appeared_skill_idx.contains(tmp_idx)) {

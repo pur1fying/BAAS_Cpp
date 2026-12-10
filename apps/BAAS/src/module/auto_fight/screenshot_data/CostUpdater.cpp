@@ -38,7 +38,7 @@ CostUpdater::CostUpdater(
 
 UpdaterResult CostUpdater::update(const UpdaterRoundRequest& req)
 {
-    return CostUpdateResult{recognize_cost(req.screenshot, req.make_feature_context())};
+    return CostUpdateResult{recognize_cost(req.frame.canonical_1280(), req.make_feature_context())};
 }
 
 double CostUpdater::recognize_cost(const cv::Mat& screenshot, const FeatureContext& feature_ctx) const

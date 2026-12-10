@@ -52,8 +52,7 @@ UpdaterResult ObjectPositionUpdater::update(const UpdaterRoundRequest& req)
     }
 
     yolo_res y_result;
-    cv::Mat frame = req.screenshot;
-    _yolo->run_session(frame, y_result, nms_op);
+    _yolo->run_session(req.frame.canonical_1280(), y_result, nms_op);
     _yolo_last_update_t = now_ms;
     const auto t2 = BAASChronoUtil::getCurrentTimeMS();
     if (logger) {

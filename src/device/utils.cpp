@@ -70,15 +70,16 @@ void insert_swipe(
 int MuMu_serial2instance_id(const std::string& serial)
 {
     const int port = serial2port(serial);
-    if (port >= 16384) {
-        const int temp = port - 16384;
-        const int index = temp / 32;
-        const int offset = temp % 32;
-        if (offset < 3 && index <= 31) {
+    if (port >= 16384 && port < 16384 + 32 * 32) {
+        const int shifted = port - 16384 + 16;
+        const int index = shifted / 32;
+        const int offset = (shifted % 32) - 16;
+        if (index >= 0 && index <= 31 && offset >= -2 && offset <= 2) {
             return index;
         }
+        return -1;
     }
-    if (port >= 5555) {
+    if (port >= 5555 && port < 5555 + 64) {
         const int temp = port - 5555;
         const int index = temp / 2;
         if (index <= 31) {

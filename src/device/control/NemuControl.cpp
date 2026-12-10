@@ -35,6 +35,7 @@ void NemuControl::long_click(
         double duration
 )
 {
+    std::lock_guard<std::mutex> lock(control_mtx);
     nemu_connection->long_click(x, y, duration);
 }
 
@@ -46,6 +47,7 @@ void NemuControl::swipe(
         double duration
 )
 {
+    std::lock_guard<std::mutex> lock(control_mtx);
     int step_len;
     double sleep_delay;
     calc_swipe_params(x1, y1, x2, y2, duration, step_len, sleep_delay);
@@ -55,8 +57,8 @@ void NemuControl::swipe(
 
 void NemuControl::exit()
 {
-    // maybe same instance nemu screenshot still needs it, just try release, do not disconnect
-    BAASNemu::try_release(nemu_connection, true);
+    // Release shared ownership; BAASNemu disconnects automatically once all holders drop it.
+    nemu_connection.reset();
 }
 
 BAAS_NAMESPACE_END

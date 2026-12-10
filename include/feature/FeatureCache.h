@@ -30,6 +30,12 @@ public:
 
     void init(const FeatureContext& initial_context);
 
+    void set_frame(const ScreenshotFrame& frame);
+
+    void set_frame_and_reset(const ScreenshotFrame& frame);
+
+    [[nodiscard]] ScreenshotFrame frame() const;
+
     void set_screenshot(const cv::Mat& screenshot);
 
     [[nodiscard]] cv::Mat screenshot() const;

@@ -318,7 +318,7 @@ baas::UpdaterRoundRequest make_updater_request(
 {
     baas::UpdaterRoundRequest req;
     req.round_id = 1;
-    req.screenshot = frame;
+    req.frame = baas::ScreenshotFrame::from_mat(frame);
     req.prior_skills.assign(kSlotCount, baas::slot_skill{});
     req.each_slot_possible_templates.assign(kSlotCount, {});
     for (int s = 0; s < kSlotCount; ++s) {

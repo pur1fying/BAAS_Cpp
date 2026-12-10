@@ -48,7 +48,7 @@ bool JudgePointRGBRangeFeature::appear(
 {
     output.clear();
 
-    const cv::Mat& image = context.screenshot;
+    const cv::Mat& image = context.native_image();
     if (image.empty()) {
         return false;
     }
@@ -66,6 +66,8 @@ bool JudgePointRGBRangeFeature::appear(
         return false;
     }
 
+    const double ratio = context.effective_screen_ratio();
+
     switch (_op) {
         case Op::ALL: {
             for (const auto& info : it->second) {
@@ -74,7 +76,7 @@ bool JudgePointRGBRangeFeature::appear(
                             info.p,
                             info._min,
                             info._max,
-                            context.screen_ratio,
+                            ratio,
                             check_around,
                             around_range
                     )) {
@@ -91,7 +93,7 @@ bool JudgePointRGBRangeFeature::appear(
                             info.p,
                             info._min,
                             info._max,
-                            context.screen_ratio,
+                            ratio,
                             check_around,
                             around_range
                     )) {
@@ -108,7 +110,7 @@ bool JudgePointRGBRangeFeature::appear(
                             info.p,
                             info._min,
                             info._max,
-                            context.screen_ratio,
+                            ratio,
                             check_around,
                             around_range
                     )) {
@@ -125,7 +127,7 @@ bool JudgePointRGBRangeFeature::appear(
                             info.p,
                             info._min,
                             info._max,
-                            context.screen_ratio,
+                            ratio,
                             check_around,
                             around_range
                     )) {

@@ -136,7 +136,7 @@ void test_stale_round_race_and_immutable_round_request()
 
     auto req1 = std::make_shared<UpdaterRoundRequest>();
     req1->round_id = 10;
-    req1->screenshot = cv::Mat(16, 16, CV_8UC3, cv::Scalar(77, 77, 77));
+    req1->frame = ScreenshotFrame::from_unique_mat(cv::Mat(16, 16, CV_8UC3, cv::Scalar(77, 77, 77)), 10, 0);
     req1->each_slot_possible_templates = {{0, 1}, {2}, {}};
     req1->stop_when_skill_is_activate[1] = true;
     req1->prior_skills = {slot_skill{0, 3, false}, slot_skill{}, slot_skill{}};
@@ -165,7 +165,7 @@ void test_stale_round_race_and_immutable_round_request()
                     // Inspect seen_req AFTER main thread has transitioned, mutated snapshot, and started Round 11.
                     const bool intact =
                             seen_req.round_id == 10 &&
-                            seen_req.screenshot.at<cv::Vec3b>(0, 0) == cv::Vec3b(77, 77, 77) &&
+                            seen_req.frame.native().at<cv::Vec3b>(0, 0) == cv::Vec3b(77, 77, 77) &&
                             seen_req.each_slot_possible_templates.size() == 3 &&
                             seen_req.each_slot_possible_templates[0] == std::vector<int>({0, 1}) &&
                             seen_req.stop_when_skill_is_activate.at(1) == true &&
@@ -193,7 +193,7 @@ void test_stale_round_race_and_immutable_round_request()
     snapshot.reset_all();
     auto req2 = std::make_shared<UpdaterRoundRequest>();
     req2->round_id = 11;
-    req2->screenshot = cv::Mat(16, 16, CV_8UC3, cv::Scalar(200, 200, 200));
+    req2->frame = ScreenshotFrame::from_unique_mat(cv::Mat(16, 16, CV_8UC3, cv::Scalar(200, 200, 200)), 11, 0);
     req2->each_slot_possible_templates = {{}, {}, {}};
 
     int round2_applied = 0;

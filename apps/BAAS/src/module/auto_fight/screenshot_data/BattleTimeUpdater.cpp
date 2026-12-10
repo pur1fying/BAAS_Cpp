@@ -30,7 +30,7 @@ BattleTimeUpdater::BattleTimeUpdater(
 
 UpdaterResult BattleTimeUpdater::update(const UpdaterRoundRequest& req)
 {
-    cv::Mat cropped_image = BAASImageUtil::crop(req.screenshot, ocr_region);
+    const cv::Mat cropped_image = req.frame.crop_native_from_1280(ocr_region);
     TextLine ocr_result;
     BAASOCR::shared().ocr_for_single_line(
             ocr_model_name,

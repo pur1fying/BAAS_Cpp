@@ -11,6 +11,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "ScreenshotFrame.h"
 #include "core_defines.h"
 #include "feature/FeatureCache.h"
 #include "feature/FeatureContext.h"
@@ -65,14 +66,14 @@ struct BattleCatalog {
 // Immutable per-round snapshot shared via std::shared_ptr<const UpdaterRoundRequest> across workers.
 struct UpdaterRoundRequest : UpdaterScheduleFlags {
     std::uint64_t round_id = 0;
-    cv::Mat screenshot;
+    ScreenshotFrame frame;
     FeatureContext feature_context;
     std::vector<slot_skill> prior_skills;
 
     [[nodiscard]] FeatureContext make_feature_context() const
     {
         FeatureContext ctx = feature_context;
-        ctx.screenshot = screenshot;
+        ctx.frame = frame;
         return ctx;
     }
 };

@@ -67,6 +67,7 @@ add_library(
         STATIC
         "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
         "${BAAS_PROJECT_PATH}/src/BAASLogger.cpp"
+        "${BAAS_PROJECT_PATH}/src/ScreenshotFrame.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASChronoUtil.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASRandomUtil.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASStringUtil.cpp"

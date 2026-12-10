@@ -28,22 +28,42 @@ void FeatureCache::init(const FeatureContext& initial_context)
     }
 }
 
-void FeatureCache::set_screenshot(const cv::Mat& screenshot)
+void FeatureCache::set_frame(const ScreenshotFrame& frame)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    context_.screenshot = screenshot;
+    context_.frame = frame;
+}
+
+void FeatureCache::set_frame_and_reset(const ScreenshotFrame& frame)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    context_.frame = frame;
+    for (auto& [_, state] : feature_state_map_) {
+        state.reset();
+    }
+}
+
+ScreenshotFrame FeatureCache::frame() const
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return context_.frame;
+}
+
+void FeatureCache::set_screenshot(const cv::Mat& screenshot)
+{
+    set_frame(ScreenshotFrame::from_mat(screenshot));
 }
 
 cv::Mat FeatureCache::screenshot() const
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return context_.screenshot;
+    return context_.frame.native();
 }
 
 cv::Mat FeatureCache::screenshot_clone() const
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return context_.screenshot.clone();
+    return context_.frame.empty() ? cv::Mat() : context_.frame.native().clone();
 }
 
 FeatureContext FeatureCache::context(bool show_log) const

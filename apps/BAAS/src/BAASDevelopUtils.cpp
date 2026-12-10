@@ -31,9 +31,8 @@ void BAASDevelopUtils::shotStudentSkill(
     } else if (type == SKILL_RIGHT) {
         target_dir /= "r_inactive";
     }
-    cv::Mat image;
-    baas->get_latest_screenshot(image);
-    cv::Mat cropped = BAASImageUtil::crop(image, r);
+    const ScreenshotFrame frame = baas->latest_frame();
+    const cv::Mat cropped = frame.crop_canonical_1280(r);
     BAASImageUtil::save(cropped, name, target_dir.string(), true);
 }
 
@@ -116,11 +115,10 @@ void BAASDevelopUtils::fight_screenshot_extract(
         }
 
         baas->i_update_screenshot_array();
-        cv::Mat image;
-        baas->get_latest_screenshot(image);
+        const ScreenshotFrame frame = baas->latest_frame();
 
         std::filesystem::path filename = folder / (std::to_string(next_index++) + ".png");
-        cv::imwrite(filename.string(), image);
+        cv::imwrite(filename.string(), frame.native());
         if (BAASGlobalLogger != nullptr) {
             BAASGlobalLogger->BAASInfo(
                     filename.filename().string() + " saved. Left: " + std::to_string(params.img_count - i)

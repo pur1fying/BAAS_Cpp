@@ -2,88 +2,344 @@
 
 #ifdef _WIN32
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <new>
+#include <thread>
+
+#include "BAASGlobals.h"
+#include "device/NemuPixelConvert.h"
 #include "device/utils.h"
-#include "utils/BAASChronoUtil.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-std::mutex BAASNemu::connections_mutex;
-std::map<int, std::shared_ptr<BAASNemu>> BAASNemu::connections;
+namespace {
 
-const std::vector<std::string> BAASNemu::nemu_possible_dll_path = {
-    "./shell/sdk/external_renderer_ipc.dll",
-    "./nx_device/12.0/shell/sdk/external_renderer_ipc.dll",
+using nemuConnect = int (*)(
+        const wchar_t*,
+        int
+);
+using nemuDisconnect = void (*)(int);
+using nemuCaptureDisplay = int (*)(
+        int,
+        unsigned int,
+        int,
+        int*,
+        int*,
+        unsigned char*
+);
+using nemuInputText = int (*)(
+        int,
+        int,
+        const char*
+);
+using nemuInputEventTouchDown = int (*)(
+        int,
+        int,
+        int,
+        int
+);
+using nemuInputEventTouchUp = int (*)(
+        int,
+        int
+);
+using nemuInputEventKeyDown = int (*)(
+        int,
+        int,
+        int
+);
+using nemuInputEventKeyUp = int (*)(
+        int,
+        int,
+        int
+);
+
+class HighResWaitTimer {
+public:
+    HighResWaitTimer() noexcept
+    {
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        timer_ = CreateWaitableTimerExW(
+                nullptr,
+                nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS
+        );
+#endif
+    }
+
+    ~HighResWaitTimer() noexcept
+    {
+        if (timer_ != nullptr) {
+            CloseHandle(timer_);
+            timer_ = nullptr;
+        }
+    }
+
+    HighResWaitTimer(const HighResWaitTimer&) = delete;
+    HighResWaitTimer& operator=(const HighResWaitTimer&) = delete;
+
+    void wait_until(std::chrono::steady_clock::time_point deadline) const
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (deadline <= now) {
+            return;
+        }
+        if (timer_ == nullptr) {
+            std::this_thread::sleep_until(deadline);
+            return;
+        }
+        const auto remaining_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+        const LONGLONG ticks_100ns = (std::max)(LONGLONG(1), static_cast<LONGLONG>(remaining_ns / 100LL));
+        LARGE_INTEGER due_time;
+        due_time.QuadPart = -ticks_100ns;
+        if (SetWaitableTimer(timer_, &due_time, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer_, INFINITE);
+            return;
+        }
+        std::this_thread::sleep_until(deadline);
+    }
+
+private:
+    HANDLE timer_ = nullptr;
 };
+
+[[nodiscard]] std::wstring utf8_to_wstring(const std::string& input)
+{
+    std::wstring out;
+    BAASStringUtil::str2wstr(input, out);
+    return out;
+}
+
+[[nodiscard]] std::string wstring_to_utf8(const std::wstring& input)
+{
+    std::string out;
+    BAASStringUtil::wstr2str(input, out);
+    return out;
+}
+
+[[nodiscard]] std::wstring normalize_install_wpath(const std::string& install_path)
+{
+    std::wstring wpath = utf8_to_wstring(install_path);
+    if (wpath.empty()) {
+        return wpath;
+    }
+    std::error_code ec;
+    const std::filesystem::path normalized = std::filesystem::weakly_canonical(std::filesystem::path(wpath), ec);
+    std::wstring result = ec ? std::filesystem::path(wpath).lexically_normal().wstring() : normalized.wstring();
+    while (result.size() > 3 && (result.back() == L'\\' || result.back() == L'/')) {
+        result.pop_back();
+    }
+    return result;
+}
+
+} // namespace
+
+struct BAASNemu::AlignedByteBuffer {
+    struct AlignedDeleter {
+        void operator()(std::uint8_t* ptr) const noexcept
+        {
+            ::operator delete[](ptr, std::align_val_t{64});
+        }
+    };
+
+    std::unique_ptr<std::uint8_t[], AlignedDeleter> ptr;
+    std::size_t logical_size = 0;
+    std::size_t capacity = 0;
+
+    void resize(std::size_t new_size)
+    {
+        if (new_size > capacity) {
+            const std::size_t alloc_size = ((new_size + 63ULL) / 64ULL) * 64ULL;
+            auto* raw = static_cast<std::uint8_t*>(::operator new[](alloc_size, std::align_val_t{64}));
+            ptr.reset(raw);
+            capacity = alloc_size;
+        }
+        logical_size = new_size;
+    }
+
+    [[nodiscard]] std::uint8_t* data() noexcept
+    {
+        return ptr.get();
+    }
+
+    [[nodiscard]] const std::uint8_t* data() const noexcept
+    {
+        return ptr.get();
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+    {
+        return logical_size;
+    }
+};
+
+struct BAASNemu::NativeLibrary {
+    HMODULE handle = nullptr;
+    nemuConnect nemu_connect = nullptr;
+    nemuDisconnect nemu_disconnect = nullptr;
+    nemuCaptureDisplay nemu_capture_display = nullptr;
+    nemuInputText nemu_input_text = nullptr;
+    nemuInputEventTouchDown nemu_input_event_touch_down = nullptr;
+    nemuInputEventTouchUp nemu_input_event_touch_up = nullptr;
+    nemuInputEventKeyDown nemu_input_event_key_down = nullptr;
+    nemuInputEventKeyUp nemu_input_event_key_up = nullptr;
+
+    ~NativeLibrary() noexcept
+    {
+        if (handle != nullptr) {
+            FreeLibrary(handle);
+            handle = nullptr;
+        }
+    }
+};
+
+std::mutex BAASNemu::connections_mutex;
+std::map<BAASNemu::InstanceKey, std::weak_ptr<BAASNemu>> BAASNemu::connections;
+
+const std::vector<std::wstring> BAASNemu::nemu_possible_dll_path = {
+    L"shell/sdk/external_renderer_ipc.dll",
+    L"nx_device/12.0/shell/sdk/external_renderer_ipc.dll",
+    L"nx_device/15.0/shell/sdk/external_renderer_ipc.dll",
+};
+
+BAASNemu::InstanceKey BAASNemu::make_instance_key(
+        const std::string& install_path,
+        int id
+)
+{
+    std::wstring key_path = normalize_install_wpath(install_path);
+    std::transform(key_path.begin(), key_path.end(), key_path.begin(), [](wchar_t ch) {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+    });
+    return {std::move(key_path), id};
+}
 
 std::shared_ptr<BAASNemu> BAASNemu::get_instance(BAASConnection* connection)
 {
-    std::lock_guard<std::mutex> lock(connections_mutex);
     const std::string mm_path = connection->emulator_folder_path();
     const int id = MuMu_serial2instance_id(connection->get_serial());
-    for (const auto& [conn_id, conn_ptr] : connections) {
-        if (conn_ptr != nullptr && conn_ptr->mumu_install_path == mm_path && conn_ptr->instance_id == id) {
-            return conn_ptr;
+    const InstanceKey key = make_instance_key(mm_path, id);
+
+    {
+        std::lock_guard<std::mutex> lock(connections_mutex);
+        auto it = connections.find(key);
+        if (it != connections.end()) {
+            if (auto existing = it->second.lock()) {
+                return existing;
+            }
+            connections.erase(it);
         }
     }
-    auto temp = std::make_shared<BAASNemu>(connection);
-    connections[temp->connection_id] = temp;
-    return temp;
+
+    auto created = std::make_shared<BAASNemu>(connection);
+
+    {
+        std::lock_guard<std::mutex> lock(connections_mutex);
+        auto it = connections.find(key);
+        if (it != connections.end()) {
+            if (auto existing = it->second.lock()) {
+                return existing;
+            }
+        }
+        connections[key] = created;
+    }
+    return created;
 }
 
 BAASNemu::BAASNemu(BAASConnection* connection)
-    : logger(connection->get_logger()),
-      mumu_install_path(connection->emulator_folder_path()),
-      instance_id(MuMu_serial2instance_id(connection->get_serial())),
-      display_id(0)
+    : logger(connection != nullptr ? connection->get_logger() : BAASGlobalLogger),
+      mumu_install_path(connection != nullptr ? connection->emulator_folder_path() : std::string()),
+      w_mumu_install_path_(utf8_to_wstring(mumu_install_path)),
+      instance_id(connection != nullptr ? MuMu_serial2instance_id(connection->get_serial()) : -1),
+      display_id(0),
+      pixels_(std::make_unique<AlignedByteBuffer>()),
+      lib_(std::make_unique<NativeLibrary>())
 {
+    if (instance_id < 0) {
+        throw NemuIpcError("Invalid MuMu instance id derived from serial");
+    }
     init_dll();
-    connect();
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    connect_locked();
 }
 
-BAASNemu::BAASNemu(const std::string& installPath)
+BAASNemu::BAASNemu(const std::string& install_path)
     : logger(BAASGlobalLogger),
-      mumu_install_path(installPath),
+      mumu_install_path(install_path),
+      w_mumu_install_path_(utf8_to_wstring(install_path)),
       instance_id(0),
-      display_id(0)
+      display_id(0),
+      pixels_(std::make_unique<AlignedByteBuffer>()),
+      lib_(std::make_unique<NativeLibrary>())
 {
     init_dll();
-    connect();
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    connect_locked();
 }
 
 BAASNemu::~BAASNemu()
 {
-    if (connection_id > 0 && nemu_disconnect != nullptr) {
-        nemu_disconnect(connection_id);
-        connection_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(ipc_mtx_);
+        disconnect_locked();
     }
-    if (hDllInst != nullptr) {
-        FreeLibrary(hDllInst);
-        hDllInst = nullptr;
+
+    const InstanceKey key = make_instance_key(mumu_install_path, instance_id);
+    std::lock_guard<std::mutex> lock(connections_mutex);
+    auto it = connections.find(key);
+    if (it != connections.end() && it->second.expired()) {
+        connections.erase(it);
     }
 }
 
-void BAASNemu::connect()
+void BAASNemu::ensure_pixel_capacity_locked(
+        int width,
+        int height
+)
 {
-    std::wstring w_mumu_install_path;
-    BAASStringUtil::str2wstr(mumu_install_path, w_mumu_install_path);
-    connection_id = nemu_connect(w_mumu_install_path.c_str(), instance_id);
-    if (connection_id == 0) {
+    if (width <= 0 || height <= 0) {
+        throw NemuIpcError("Invalid Nemu resolution: " + std::to_string(width) + "x" + std::to_string(height));
+    }
+    const std::size_t required =
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4ULL;
+    pixels_->resize(required);
+}
+
+void BAASNemu::connect_locked()
+{
+    if (connection_id > 0) {
+        return;
+    }
+    connection_id = lib_->nemu_connect(w_mumu_install_path_.c_str(), instance_id);
+    if (connection_id <= 0) {
         if (logger != nullptr) {
             logger->BAASError("Nemu connect failed");
         }
         connection_id = -1;
         throw NemuIpcError("Nemu connect failed");
     }
-    if (get_resolution(connection_id, display_id, resolution) > 0) {
+    if (get_resolution_locked(connection_id, display_id, resolution) != 0) {
         if (logger != nullptr) {
             logger->BAASError("Nemu get display resolution failed.");
         }
-        nemu_disconnect(connection_id);
+        lib_->nemu_disconnect(connection_id);
         connection_id = -1;
         throw NemuIpcError("Nemu get display resolution failed");
     }
-    pixels.resize(static_cast<std::size_t>(resolution.first) * static_cast<std::size_t>(resolution.second) * 4ULL);
+    ensure_pixel_capacity_locked(resolution.first, resolution.second);
     if (logger != nullptr) {
         const std::vector<std::string> msg = {
                 "Nemu connected :   {",
@@ -98,6 +354,12 @@ void BAASNemu::connect()
     }
 }
 
+void BAASNemu::connect()
+{
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    connect_locked();
+}
+
 void BAASNemu::disconnect_locked()
 {
     if (connection_id <= 0) {
@@ -105,48 +367,141 @@ void BAASNemu::disconnect_locked()
     }
     const int old_id = connection_id;
     connection_id = -1;
-    connections.erase(old_id);
-    if (nemu_disconnect != nullptr) {
-        nemu_disconnect(old_id);
+    if (lib_ != nullptr && lib_->nemu_disconnect != nullptr) {
+        lib_->nemu_disconnect(old_id);
+    }
+    if (logger != nullptr) {
+        logger->BAASInfo("Nemu connection [ " + std::to_string(old_id) + " ] disconnected.");
     }
 }
 
 void BAASNemu::disconnect()
 {
-    std::lock_guard<std::mutex> lock(connections_mutex);
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
     disconnect_locked();
 }
 
-void BAASNemu::screenshot(cv::Mat& image)
+void BAASNemu::reconnect_locked()
 {
-    if (nemu_capture_display(
+    disconnect_locked();
+    connect_locked();
+}
+
+void BAASNemu::reconnect()
+{
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    reconnect_locked();
+}
+
+void BAASNemu::screenshot_into(cv::Mat& dst_bgr)
+{
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    if (connection_id <= 0) {
+        connect_locked();
+    }
+
+    int cap_w = resolution.first;
+    int cap_h = resolution.second;
+    int rc = lib_->nemu_capture_display(
+            connection_id,
+            static_cast<unsigned int>(display_id),
+            static_cast<int>(pixels_->size()),
+            &cap_w,
+            &cap_h,
+            pixels_->data()
+    );
+
+    if (rc != 0) {
+        // Cold-path recovery 1: re-query resolution in case display size changed.
+        std::pair<int, int> refreshed_res = {0, 0};
+        if (get_resolution_locked(connection_id, display_id, refreshed_res) == 0 &&
+            refreshed_res.first > 0 && refreshed_res.second > 0) {
+            if (refreshed_res != resolution) {
+                if (logger != nullptr) {
+                    logger->BAASInfo(
+                            "Resolution changed : " + std::to_string(resolution.first) + "x" +
+                            std::to_string(resolution.second) + " -> " + std::to_string(refreshed_res.first) + "x" +
+                            std::to_string(refreshed_res.second)
+                    );
+                }
+                resolution = refreshed_res;
+                ensure_pixel_capacity_locked(resolution.first, resolution.second);
+            }
+            cap_w = resolution.first;
+            cap_h = resolution.second;
+            rc = lib_->nemu_capture_display(
+                    connection_id,
+                    static_cast<unsigned int>(display_id),
+                    static_cast<int>(pixels_->size()),
+                    &cap_w,
+                    &cap_h,
+                    pixels_->data()
+            );
+        }
+    }
+
+    if (rc != 0) {
+        // Cold-path recovery 2: reconnect once on transient IPC disconnect.
+        if (logger != nullptr) {
+            logger->BAASWarn("Nemu capture display failed (rc=" + std::to_string(rc) + "), reconnecting once.");
+        }
+        reconnect_locked();
+        cap_w = resolution.first;
+        cap_h = resolution.second;
+        rc = lib_->nemu_capture_display(
                 connection_id,
-                0,
-                static_cast<int>(pixels.size()),
-                &resolution.first,
-                &resolution.second,
-                pixels.data()
-        ) != 0) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Nemu capture display failed");
+                static_cast<unsigned int>(display_id),
+                static_cast<int>(pixels_->size()),
+                &cap_w,
+                &cap_h,
+                pixels_->data()
+        );
+    }
+
+    if (rc != 0 || cap_w <= 0 || cap_h <= 0) {
+        BAASLogger* active_logger = logger != nullptr ? logger : BAASGlobalLogger;
+        if (active_logger != nullptr) {
+            active_logger->BAASError("Nemu capture display failed");
         }
         throw NemuIpcError("Nemu capture display failed");
     }
 
-    cv::Mat temp(resolution.second, resolution.first, CV_8UC4, pixels.data());
-    cv::cvtColor(temp, image, cv::COLOR_BGRA2RGB);
-    cv::flip(image, image, 0);
+    const std::size_t required_bytes =
+            static_cast<std::size_t>(cap_w) * static_cast<std::size_t>(cap_h) * 4ULL;
+    if (required_bytes > pixels_->size()) {
+        resolution = {cap_w, cap_h};
+        ensure_pixel_capacity_locked(cap_w, cap_h);
+        if (lib_->nemu_capture_display(
+                    connection_id,
+                    static_cast<unsigned int>(display_id),
+                    static_cast<int>(pixels_->size()),
+                    &cap_w,
+                    &cap_h,
+                    pixels_->data()
+            ) != 0) {
+            throw NemuIpcError("Nemu capture display failed after buffer resize");
+        }
+    } else if (cap_w != resolution.first || cap_h != resolution.second) {
+        resolution = {cap_w, cap_h};
+    }
+
+    rgba_bottom_up_to_bgr_top_down(pixels_->data(), cap_w, cap_h, dst_bgr);
 }
 
-int BAASNemu::get_resolution(
-        int connectionId,
-        int displayId,
-        std::pair<int, int>& out_resolution
-)
+void BAASNemu::screenshot(cv::Mat& image)
 {
-    return nemu_capture_display(
-            connectionId,
-            displayId,
+    screenshot_into(image);
+}
+
+int BAASNemu::get_resolution_locked(
+        int target_connection_id,
+        int target_display_id,
+        std::pair<int, int>& out_resolution
+) const
+{
+    return lib_->nemu_capture_display(
+            target_connection_id,
+            static_cast<unsigned int>(target_display_id),
             0,
             &out_resolution.first,
             &out_resolution.second,
@@ -154,14 +509,24 @@ int BAASNemu::get_resolution(
     );
 }
 
+int BAASNemu::get_resolution(
+        int target_connection_id,
+        int target_display_id,
+        std::pair<int, int>& out_resolution
+)
+{
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    return get_resolution_locked(target_connection_id, target_display_id, out_resolution);
+}
+
 void BAASNemu::click(
         int x,
         int y
 )
 {
-    update_resolution();
-    down(x, y);
-    up();
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    down_locked(x, y);
+    up_locked();
 }
 
 void BAASNemu::click(BAASPoint point)
@@ -175,10 +540,14 @@ void BAASNemu::long_click(
         double duration
 )
 {
-    update_resolution();
-    down(x, y);
-    BAASChronoUtil::sleepMS(static_cast<int>(duration * 1000.0));
-    up();
+    HighResWaitTimer timer;
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    down_locked(x, y);
+    if (duration > 0.0) {
+        const auto wait_ns = std::chrono::nanoseconds(static_cast<long long>(duration * 1e9));
+        timer.wait_until(std::chrono::steady_clock::now() + wait_ns);
+    }
+    up_locked();
 }
 
 void BAASNemu::long_click(
@@ -198,113 +567,80 @@ void BAASNemu::swipe(
         double step_duration
 )
 {
-    update_resolution();
-    std::vector<std::pair<int, int>> points;
-    insert_swipe(points, start_x, start_y, end_x, end_y, step_len);
+    const int clamped_step_len = (std::max)(1, step_len);
+    const int dis_sq = squared_distance(start_x, start_y, end_x, end_y);
+    const int step_num = (dis_sq < clamped_step_len * clamped_step_len)
+            ? 1
+            : (std::max)(1, static_cast<int>(std::ceil(
+                    std::sqrt(static_cast<double>(dis_sq)) / static_cast<double>(clamped_step_len))));
+    const double dx = static_cast<double>(end_x - start_x) / static_cast<double>(step_num);
+    const double dy = static_cast<double>(end_y - start_y) / static_cast<double>(step_num);
+    const auto step_ns = step_duration > 0.0
+            ? std::chrono::nanoseconds(static_cast<long long>(step_duration * 1e9))
+            : std::chrono::nanoseconds(0);
 
-    const int sleep_time = static_cast<int>(step_duration * 1000.0);
-    down(start_x, start_y);
-    for (std::size_t i = 1; i < points.size(); ++i) {
-        BAASChronoUtil::sleepMS(sleep_time);
-        down(points[i].first, points[i].second);
+    HighResWaitTimer timer;
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    auto next_deadline = std::chrono::steady_clock::now();
+    down_locked(start_x, start_y);
+    for (int i = 1; i <= step_num; ++i) {
+        if (step_ns.count() > 0) {
+            next_deadline += step_ns;
+            timer.wait_until(next_deadline);
+        }
+        const int px = (i == step_num)
+                ? end_x
+                : (start_x + static_cast<int>(std::lround(static_cast<double>(i) * dx)));
+        const int py = (i == step_num)
+                ? end_y
+                : (start_y + static_cast<int>(std::lround(static_cast<double>(i) * dy)));
+        down_locked(px, py);
     }
-    up();
+    up_locked();
+}
+
+void BAASNemu::down_locked(
+        int x,
+        int y
+) const
+{
+    if (lib_->nemu_input_event_touch_down(connection_id, display_id, x, y) != 0) {
+        throw NemuIpcError("nemu_input_event_touch_down failed");
+    }
 }
 
 void BAASNemu::down(
         int x,
         int y
-) const
+)
 {
-    if (nemu_input_event_touch_down(connection_id, display_id, x, y) > 0) {
-        throw NemuIpcError("nemu_input_event_touch_down failed");
-    }
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    down_locked(x, y);
 }
 
-void BAASNemu::down(BAASPoint point) const
+void BAASNemu::down(BAASPoint point)
 {
     down(point.x, point.y);
 }
 
-void BAASNemu::convertXY(
-        int& x,
-        int& y
-) const
+void BAASNemu::up_locked() const
 {
-    if (resolution.first < resolution.second) {
-        return;
-    }
-    const int temp = x;
-    x = resolution.second - y;
-    y = temp;
-}
-
-void BAASNemu::convertXY(BAASPoint& point) const
-{
-    const int temp = point.x;
-    point.x = resolution.second - point.y;
-    point.y = temp;
-}
-
-void BAASNemu::init_dll()
-{
-    std::vector<std::string> candidate_paths;
-    for (const auto& extra_path : BAASNemu::nemu_possible_dll_path) {
-        const std::string full_path = (std::filesystem::path(mumu_install_path) / extra_path).string();
-        candidate_paths.push_back(full_path);
-        if (!std::filesystem::exists(full_path)) {
-            continue;
-        }
-        hDllInst = LoadLibraryA(full_path.c_str());
-        if (hDllInst != nullptr) {
-            break;
-        }
-        if (logger != nullptr) {
-            logger->BAASError("ipc_dll = " + full_path + " exists but cannot be loaded.");
-        }
-    }
-
-    if (hDllInst == nullptr) {
-        if (logger != nullptr) {
-            logger->BAASError("NemuIpc requires MuMu12 version >= 3.8.13, please check your version.");
-            logger->BAASError(candidate_paths);
-        }
-        throw NemuIpcError(
-                "Nemu dll not found, please check your MuMu Player 12 version and install path in BAAS settings"
-        );
-    }
-
-    nemu_connect = reinterpret_cast<nemuConnect>(GetProcAddress(hDllInst, "nemu_connect"));
-    nemu_disconnect = reinterpret_cast<nemuDisconnect>(GetProcAddress(hDllInst, "nemu_disconnect"));
-    nemu_capture_display = reinterpret_cast<nemuCaptureDisplay>(GetProcAddress(hDllInst, "nemu_capture_display"));
-    nemu_input_text = reinterpret_cast<nemuInputText>(GetProcAddress(hDllInst, "nemu_input_text"));
-    nemu_input_event_touch_down =
-            reinterpret_cast<nemuInputEventTouchDown>(GetProcAddress(hDllInst, "nemu_input_event_touch_down"));
-    nemu_input_event_touch_up =
-            reinterpret_cast<nemuInputEventTouchUp>(GetProcAddress(hDllInst, "nemu_input_event_touch_up"));
-    nemu_input_event_key_down =
-            reinterpret_cast<nemuInputEventKeyDown>(GetProcAddress(hDllInst, "nemu_input_event_key_down"));
-    nemu_input_event_key_up =
-            reinterpret_cast<nemuInputEventKeyUp>(GetProcAddress(hDllInst, "nemu_input_event_key_up"));
-}
-
-void BAASNemu::up() const
-{
-    if (nemu_input_event_touch_up(connection_id, display_id) > 0) {
+    if (lib_->nemu_input_event_touch_up(connection_id, display_id) != 0) {
         throw NemuIpcError("nemu_input_event_touch_up failed");
     }
 }
 
-void BAASNemu::reconnect()
+void BAASNemu::up()
 {
-    disconnect();
-    connect();
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    up_locked();
 }
 
 void BAASNemu::update_resolution()
 {
-    std::pair<int, int> new_resolution;
-    if (get_resolution(connection_id, display_id, new_resolution) > 0) {
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    std::pair<int, int> new_resolution = {0, 0};
+    if (get_resolution_locked(connection_id, display_id, new_resolution) != 0) {
         if (logger != nullptr) {
             logger->BAASError("Nemu get display resolution failed.");
         }
@@ -319,34 +655,106 @@ void BAASNemu::update_resolution()
             );
         }
         resolution = new_resolution;
+        ensure_pixel_capacity_locked(resolution.first, resolution.second);
     }
 }
 
-void BAASNemu::try_release(
-        std::shared_ptr<BAASNemu>& nemu,
-        bool try_disconnect
-)
+std::pair<int, int> BAASNemu::get_screen_resolution() const
 {
-    if (nemu == nullptr) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(connections_mutex);
-    const int connectionId = nemu->connection_id;
-    nemu.reset();
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    return resolution;
+}
 
-    auto it = connections.find(connectionId);
-    if (it == connections.end()) {
-        return;
+void BAASNemu::init_dll()
+{
+    const std::filesystem::path base_dir(w_mumu_install_path_);
+    std::vector<std::filesystem::path> candidates;
+    candidates.reserve(nemu_possible_dll_path.size() + 4);
+    for (const auto& rel : nemu_possible_dll_path) {
+        candidates.push_back(base_dir / rel);
     }
-    if (try_disconnect && it->second.use_count() == 1) {
-        std::shared_ptr<BAASNemu> owned = std::move(it->second);
-        connections.erase(it);
-        if (owned != nullptr) {
-            owned->disconnect_locked();
+
+    // Also scan nx_device/<ver>/shell/sdk/external_renderer_ipc.dll for newer MuMu Android versions.
+    const std::filesystem::path nx_device_dir = base_dir / L"nx_device";
+    std::error_code ec;
+    if (std::filesystem::exists(nx_device_dir, ec) && std::filesystem::is_directory(nx_device_dir, ec)) {
+        std::vector<std::filesystem::path> dynamic_candidates;
+        for (const auto& entry : std::filesystem::directory_iterator(nx_device_dir, ec)) {
+            if (!entry.is_directory(ec)) {
+                continue;
+            }
+            const std::filesystem::path dll = entry.path() / L"shell" / L"sdk" / L"external_renderer_ipc.dll";
+            if (std::find(candidates.begin(), candidates.end(), dll) == candidates.end()) {
+                dynamic_candidates.push_back(dll);
+            }
         }
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo("Nemu connection [ " + std::to_string(connectionId) + " ] disconnected.");
+        std::sort(dynamic_candidates.begin(), dynamic_candidates.end(), std::greater<std::filesystem::path>());
+        for (auto& p : dynamic_candidates) {
+            candidates.push_back(std::move(p));
         }
+    }
+
+    std::vector<std::string> tried_paths;
+    tried_paths.reserve(candidates.size());
+    for (const auto& dll_path : candidates) {
+        const std::wstring w_full = dll_path.wstring();
+        tried_paths.push_back(wstring_to_utf8(w_full));
+        if (!std::filesystem::exists(dll_path, ec)) {
+            continue;
+        }
+        HMODULE loaded = LoadLibraryExW(
+                w_full.c_str(),
+                nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        );
+        if (loaded == nullptr) {
+            loaded = LoadLibraryW(w_full.c_str());
+        }
+        if (loaded != nullptr) {
+            lib_->handle = loaded;
+            break;
+        }
+        if (logger != nullptr) {
+            logger->BAASError(
+                    "ipc_dll = " + wstring_to_utf8(w_full) +
+                    " exists but cannot be loaded (GetLastError=" + std::to_string(GetLastError()) + ")."
+            );
+        }
+    }
+
+    if (lib_->handle == nullptr) {
+        if (logger != nullptr) {
+            logger->BAASError("NemuIpc requires MuMu12 version >= 3.8.13, please check your version.");
+            logger->BAASError(tried_paths);
+        }
+        throw NemuIpcError(
+                "Nemu dll not found, please check your MuMu Player 12/15 version and install path in BAAS settings"
+        );
+    }
+
+    lib_->nemu_connect = reinterpret_cast<nemuConnect>(GetProcAddress(lib_->handle, "nemu_connect"));
+    lib_->nemu_disconnect = reinterpret_cast<nemuDisconnect>(GetProcAddress(lib_->handle, "nemu_disconnect"));
+    lib_->nemu_capture_display =
+            reinterpret_cast<nemuCaptureDisplay>(GetProcAddress(lib_->handle, "nemu_capture_display"));
+    lib_->nemu_input_text = reinterpret_cast<nemuInputText>(GetProcAddress(lib_->handle, "nemu_input_text"));
+    lib_->nemu_input_event_touch_down =
+            reinterpret_cast<nemuInputEventTouchDown>(GetProcAddress(lib_->handle, "nemu_input_event_touch_down"));
+    lib_->nemu_input_event_touch_up =
+            reinterpret_cast<nemuInputEventTouchUp>(GetProcAddress(lib_->handle, "nemu_input_event_touch_up"));
+    lib_->nemu_input_event_key_down =
+            reinterpret_cast<nemuInputEventKeyDown>(GetProcAddress(lib_->handle, "nemu_input_event_key_down"));
+    lib_->nemu_input_event_key_up =
+            reinterpret_cast<nemuInputEventKeyUp>(GetProcAddress(lib_->handle, "nemu_input_event_key_up"));
+
+    if (lib_->nemu_connect == nullptr ||
+        lib_->nemu_disconnect == nullptr ||
+        lib_->nemu_capture_display == nullptr ||
+        lib_->nemu_input_event_touch_down == nullptr ||
+        lib_->nemu_input_event_touch_up == nullptr) {
+        if (logger != nullptr) {
+            logger->BAASError("Nemu ipc dll is missing required exported symbols.");
+        }
+        throw NemuIpcError("Nemu ipc dll is missing required exported symbols");
     }
 }
 

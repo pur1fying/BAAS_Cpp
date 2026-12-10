@@ -97,8 +97,14 @@ void BAASImageResource::set(
         const BAASImage& res
 )
 {
+    BAASImage prepared = res;
+    if (!prepared.image.empty() && !prepared.has_non_black_cache) {
+        BAASImageUtil::gen_not_black_region_mask(prepared.image, prepared.non_black_mask);
+        prepared.non_black_mean_rgb = BAASImageUtil::get_region_not_black_mean_rgb(prepared.image);
+        prepared.has_non_black_cache = true;
+    }
     std::unique_lock<std::shared_mutex> lock(resource_mutex);
-    images[get_resource_pointer(server, language, group, name)] = res;
+    images[get_resource_pointer(server, language, group, name)] = std::move(prepared);
 }
 
 bool BAASImageResource::remove(const std::string& key)
@@ -314,6 +320,9 @@ int BAASImageResource::load_from_json_root(
             continue;
         }
         image.mean_rgb = BAASImageUtil::get_mean_rgb(image.image);
+        BAASImageUtil::gen_not_black_region_mask(image.image, image.non_black_mask);
+        image.non_black_mean_rgb = BAASImageUtil::get_region_not_black_mean_rgb(image.image);
+        image.has_non_black_cache = true;
         ++successfully_loaded_cnt;
         {
             std::unique_lock<std::shared_mutex> lock(resource_mutex);
