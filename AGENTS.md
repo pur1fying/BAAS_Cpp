@@ -21,8 +21,8 @@
 
 | 文档（`../baas-tauri/docs/content/docs/zh/reference/`） | 核心内容 |
 | --- | --- |
-| `cpp-architecture.mdx` | **必读**：`BAAS_Cpp` 四层单向 CMake DAG、Execution Context 模式（`FeatureContext` / `ProcedureContext` / `BattleSnapshot`）、无状态算子、RAII 与并发红线 |
-| `performance.mdx` | C++ 算法与微基准测试规范（锁 CPU/内存频率、绑物理核、冷/热缓存对照、Google Benchmark 与默认 SIMD / 热路径向量化规范） |
+| `cpp-architecture.mdx` | **必读**：`BAAS_Cpp` 四层单向 CMake DAG、Execution Context 模式（`FeatureContext` / `ProcedureContext` / `BattleSnapshot`）、统一图像帧存储标准（`ScreenshotFrame` / `FramePool`）、无状态算子、RAII 与并发红线 |
+| `performance.mdx` | **必读**：每一项效率改造强制改造前后（Before vs. After）锁工况对比门禁（锁 CPU/DDR/GPU 及相关计算设备工况、绑物理核、冷/热缓存、Google Benchmark 与默认 SIMD 规范） |
 | `auto-fight-dev.mdx` | 自动战斗状态机模型、识别数据更新器队列、截图后端与 OCR 机制 |
 | `updater-internals.mdx` | `baas-updater` 对 `BAAS_Cpp_prebuild` / Mirror 酱同步、进程回收与 Android `.so` 边界 |
 | `development.mdx` | `baas-tauri` 文档站构建（`bun run build`）、`meta.json` 注册与中英文 1:1 同步规范 |
@@ -43,8 +43,16 @@
 3. **并发与跨线程生命周期**：
    - 停止标志统一用 `std::atomic<bool>`；`condition_variable::wait` 必须携带显式谓词。
    - `AutoFight` 状态拆分为只读 `BattleCatalog`、单轮只读 `UpdaterRoundRequest` 与仅主线程可写的 `BattleSnapshot`；跨线程结果经 `SafeQueue` 汇合，状态转移或退出本轮前须由 RAII 守卫排空在途任务，严禁在更新线程池内嵌套引擎子线程池。
-4. **SIMD 默认启用与热路径向量化**：
-   - 默认保持 SIMD 开启（`cv::useOptimized() == true`、ORT CPU SIMD、`BAAS::simdutf`），后续可向量化热路径（像素/RGB 滤波与差分、模板匹配点积、OCR/YOLO 前后处理、批量 NMS 等）须优先使用向量化原语、`opencv2/core/hal/intrin.hpp` 或独立编译单元的运行时分发 intrinsics（保留标量回退，禁对发行包全局加 `-march=native` / `/arch:AVX512`；Layer 0 `WorkflowCore` 保持 ISA 无关），并附带标量等价单测与锁频 Google Benchmark 对比证明。
+4. **效率改造强制前后对比门禁与 SIMD 热路径向量化**：
+   - **每一项效率/性能优化改造**（无论涉及 SIMD、内存池/去 `clone`、减少 IPC、缓存预计算、解码复用还是并发/数据结构改造）合入前，都**必须**通过正确性等价单测，并在**同一锁定的 CPU（禁睿频锁基频、绑物理核）、DDR（固定速率/通道/分频）及相关计算设备（GPU/NPU/模拟器渲染模式与帧率上限）工况**下完成**改造前（Before）vs 改造后（After）**效率对比测试（纯 C++ 路径走 Google Benchmark + `run_windows_benchmark.ps1` 分测 Hot/Cold Cache 并经 `compare.py` 验证统计显著性，留档原始 JSON 与环境元数据；跨进程/设备路径同工况实测 p50/p95/mean），禁止凭直觉或未锁频跑分宣称提速。
+   - 默认保持 SIMD 开启（`cv::useOptimized() == true`、ORT CPU SIMD、`BAAS::simdutf`），可向量化热路径（像素/RGB 滤波与差分、模板匹配点积、OCR/YOLO 前后处理、批量 NMS 等）须优先使用向量化原语、`opencv2/core/hal/intrin.hpp` 或独立编译单元的运行时分发 intrinsics（保留标量回退，禁对发行包全局加 `-march=native` / `/arch:AVX512`；Layer 0 `WorkflowCore` 保持 ISA 无关）。
+5. **统一图像帧存储与使用标准（`ScreenshotFrame` / `FramePool`，方案 B）**：
+   - 全仓截图统一为 **不可变 `ScreenshotFrame`**（Layer 1 `BAAS::Util`，不污染 Layer 0 `WorkflowCore`），像素格式强制为行连续、top-down、`CV_8UC3` **BGR**；发布后严禁任何生产者或消费者就地修改像素，跨模块/跨线程共享一律拷贝 `ScreenshotFrame` 句柄（O(1) 原子引用计数，严禁整帧 `.clone()`）。
+   - 所有截图后端（`Nemu` / `LDOpenGL` / `Scrcpy` / `Adb`）禁止持有中转 `cv::Mat image` 或调用 `.clone()` 隔离，统一从 `FramePool` 申请独占缓冲槽写入原生帧并发布为不可变 `ScreenshotFrame`（引用归零自动回池，稳态零 `malloc/free`）；`Nemu` 须在单趟融合核内直接完成自底向上 RGBA→BGR 转换与垂直翻转并写入独占槽。
+   - **双视图按需消费（保留原图 + 懒生成 1280）**：`ScreenshotFrame` 始终保留原生分辨率 `native()`，并经 `std::call_once` 线程安全懒生成长边 `1280` 的 `canonical_1280()`（原生已为 1280 时零拷贝同址直返，否则每帧至多缩放一次并池化复用）：
+     - `BAAS::ocr*`、`BossHealthUpdater`、`BattleTimeUpdater`、`SkillCostUpdater`、`JudgePointRGBRangeFeature` 及调试原图导出使用 **`native()` / `crop_native_from_1280()`**；
+     - `MatchTemplateFeature`、`FilterRGBMatchTemplateFeature`、`CostUpdater`、`SkillNameUpdater`、`ObjectPositionUpdater`（YOLO，确保检测框与 `BAASControl` 的 1280 逻辑坐标一致）使用 **`canonical_1280()` / `crop_canonical_1280()`**；
+     - `Procedure` 严禁直接访问图像，仅经 `ProcedureContext` 驱动；局部零拷贝 ROI 视图严禁脱离所属 `ScreenshotFrame` 生命周期保存或跨线程传递；`FeatureCache` 保持显式缓存失效契约（`set_frame()` 不隐式清空缓存）。
 
 ---
 
