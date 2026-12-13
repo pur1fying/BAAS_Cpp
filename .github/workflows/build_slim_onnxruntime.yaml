@@ -7,33 +7,36 @@ on:
         description: 'Upstream microsoft/onnxruntime git tag'
         required: true
         type: string
-        default: 'v1.22.1'
+        default: 'v1.32.0'
       package_version:
-        description: 'BAAS slim package version (e.g. 1.22.1-slim1)'
+        description: 'BAAS slim package version (e.g. 1.32.0-slim1)'
         required: true
         type: string
-        default: '1.22.1-slim1'
+        default: '1.32.0-slim1'
       cuda_architectures:
         description: 'CMake CUDA architectures (SASS + PTX)'
         required: true
         type: string
         default: '61-real;75-real;86-real;89'
-      publish_release:
-        description: 'Publish prebuilt archives to a GitHub pre-release'
+      rescan_models:
+        description: 'Rescan active models in resource/static.json with ORT_ENABLE_ALL optimization probing'
         required: true
         type: boolean
         default: true
-  push:
-    branches:
-      - pur1fy_dev
-    paths:
-      - 'deploy/conan/recipes/baas-onnxruntime/required_operators.config'
-      - 'deploy/conan/scripts/setup_windows_cuda_sysroot.py'
-      - 'deploy/conan/scripts/verify_and_package_slim_ort.py'
-      - '.github/workflows/build_slim_onnxruntime.yaml'
+      publish_release:
+        description: 'Publish prebuilt archives and SHA256SUMS.txt to a GitHub pre-release'
+        required: true
+        type: boolean
+        default: true
+      open_recipe_pr:
+        description: 'Open a PR syncing baas-onnxruntime recipe, profile, and required_operators.config'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,21 +44,28 @@ concurrency:
 
 env:
   PYTHON_VERSION: '3.12'
-  DEFAULT_ORT_TAG: 'v1.22.1'
-  DEFAULT_PKG_VER: '1.22.1-slim1'
+  DEFAULT_ORT_TAG: 'v1.32.0'
+  DEFAULT_PKG_VER: '1.32.0-slim1'
   DEFAULT_CUDA_ARCHS: '61-real;75-real;86-real;89'
 
 jobs:
   plan:
-    name: Resolve Slim ORT Build Metadata
+    name: Resolve Slim ORT Metadata & Scan Model Operators
     runs-on: ubuntu-24.04
     outputs:
       ort_tag: ${{ steps.meta.outputs.ort_tag }}
       package_version: ${{ steps.meta.outputs.package_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       cuda_architectures: ${{ steps.meta.outputs.cuda_architectures }}
+      rescan_models: ${{ steps.meta.outputs.rescan_models }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
+      open_recipe_pr: ${{ steps.meta.outputs.open_recipe_pr }}
     steps:
+      - name: Checkout BAAS_Cpp
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Compute Metadata
         id: meta
         shell: bash
@@ -63,17 +73,72 @@ jobs:
           ORT_TAG="${{ inputs.ort_tag || env.DEFAULT_ORT_TAG }}"
           PKG_VER="${{ inputs.package_version || env.DEFAULT_PKG_VER }}"
           CUDA_ARCHS="${{ inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHS }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            PUBLISH="${{ inputs.publish_release }}"
-          else
-            PUBLISH="true"
-          fi
+          RESCAN="${{ inputs.rescan_models }}"
+          PUBLISH="${{ inputs.publish_release }}"
+          OPEN_PR="${{ inputs.open_recipe_pr }}"
           echo "ort_tag=${ORT_TAG}" >> "$GITHUB_OUTPUT"
           echo "package_version=${PKG_VER}" >> "$GITHUB_OUTPUT"
           echo "release_tag=prebuilt-ort-${PKG_VER}" >> "$GITHUB_OUTPUT"
           echo "cuda_architectures=${CUDA_ARCHS}" >> "$GITHUB_OUTPUT"
+          echo "rescan_models=${RESCAN}" >> "$GITHUB_OUTPUT"
           echo "publish_release=${PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ort_tag=${ORT_TAG} package_version=${PKG_VER} release_tag=prebuilt-ort-${PKG_VER} cuda_architectures=${CUDA_ARCHS} publish=${PUBLISH}"
+          echo "open_recipe_pr=${OPEN_PR}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ort_tag=${ORT_TAG} package_version=${PKG_VER} release_tag=prebuilt-ort-${PKG_VER} cuda_architectures=${CUDA_ARCHS} rescan_models=${RESCAN} publish=${PUBLISH} open_recipe_pr=${OPEN_PR}"
+
+      - name: Setup Python
+        if: ${{ steps.meta.outputs.rescan_models == 'true' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Model Scanner Dependencies
+        if: ${{ steps.meta.outputs.rescan_models == 'true' }}
+        run: |
+          python -m pip install --upgrade pip
+          ORT_PY_VER="${{ steps.meta.outputs.ort_tag }}"
+          ORT_PY_VER="${ORT_PY_VER#v}"
+          python -m pip install "onnxruntime==${ORT_PY_VER}" pyyaml || python -m pip install onnxruntime pyyaml
+
+      - name: Cache Locked OCR & YOLO Models
+        if: ${{ steps.meta.outputs.rescan_models == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/baas-resource-downloads
+          key: baas-res-dl-desktop-linux-${{ hashFiles('resources.lock.json') }}
+
+      - name: Fetch Active Models & Generate required_operators.config
+        if: ${{ steps.meta.outputs.rescan_models == 'true' }}
+        run: |
+          python scripts/fetch_resources.py \
+            --lock resources.lock.json \
+            --output-root build/scan-models \
+            --download-root build/baas-resource-downloads \
+            --resource ocr_models \
+            --resource yolo_models
+          python deploy/conan/scripts/generate_ort_ops_config.py \
+            --models-dir build/scan-models/ocr_models \
+            --models-dir build/scan-models/yolo_models \
+            --static-json resource/static.json \
+            --probe-optimized \
+            --output dist/ops/required_operators.config
+
+      - name: Use Checked-In required_operators.config
+        if: ${{ steps.meta.outputs.rescan_models != 'true' }}
+        run: |
+          mkdir -p dist/ops
+          cp deploy/conan/recipes/baas-onnxruntime/required_operators.config dist/ops/required_operators.config
+
+      - name: Print Effective Operator Config
+        run: |
+          cat dist/ops/required_operators.config
+
+      - name: Upload Effective Operator Config
+        uses: actions/upload-artifact@v4
+        with:
+          name: slim-ort-ops-config
+          path: dist/ops/required_operators.config
+          retention-days: 7
+          if-no-files-found: error
 
   build-windows-x64:
     name: Build Slim ORT (Windows x64 CPU)
@@ -118,6 +183,12 @@ jobs:
             --resource ocr_models `
             --resource yolo_models
 
+      - name: Download Effective Operator Config
+        uses: actions/download-artifact@v4
+        with:
+          name: slim-ort-ops-config
+          path: build/ops
+
       - name: Checkout Upstream ONNX Runtime
         shell: pwsh
         run: |
@@ -126,7 +197,7 @@ jobs:
       - name: Build Reduced-Ops ONNX Runtime (Windows CPU)
         shell: pwsh
         run: |
-          $opsConfig = (Resolve-Path "deploy/conan/recipes/baas-onnxruntime/required_operators.config").Path
+          $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
             --config Release `
@@ -149,6 +220,7 @@ jobs:
             --ort-src C:\ort-src `
             --build-out C:\ort-build\Release `
             --models-root build/smoke-models `
+            --static-json resource/static.json `
             --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-windows-x64" `
             --output-dir dist/ort
 
@@ -215,6 +287,12 @@ jobs:
             --resource ocr_models `
             --resource yolo_models
 
+      - name: Download Effective Operator Config
+        uses: actions/download-artifact@v4
+        with:
+          name: slim-ort-ops-config
+          path: build/ops
+
       - name: Checkout Upstream ONNX Runtime
         shell: pwsh
         run: |
@@ -223,7 +301,7 @@ jobs:
       - name: Build Reduced-Ops ONNX Runtime (Windows CUDA)
         shell: pwsh
         run: |
-          $opsConfig = (Resolve-Path "deploy/conan/recipes/baas-onnxruntime/required_operators.config").Path
+          $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
             --config Release `
@@ -256,6 +334,7 @@ jobs:
             --ort-src C:\ort-src `
             --build-out C:\ort-build\Release `
             --models-root build/smoke-models `
+            --static-json resource/static.json `
             --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-windows-x64-cuda" `
             --output-dir dist/ort
 
@@ -312,6 +391,12 @@ jobs:
             --resource ocr_models \
             --resource yolo_models
 
+      - name: Download Effective Operator Config
+        uses: actions/download-artifact@v4
+        with:
+          name: slim-ort-ops-config
+          path: build/ops
+
       - name: Checkout Upstream ONNX Runtime
         run: |
           git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
@@ -321,7 +406,7 @@ jobs:
           CC: gcc-13
           CXX: g++-13
         run: |
-          OPS_CONFIG="$(realpath deploy/conan/recipes/baas-onnxruntime/required_operators.config)"
+          OPS_CONFIG="$(realpath build/ops/required_operators.config)"
           python ort-src/tools/ci_build/build.py \
             --build_dir ort-build \
             --config Release \
@@ -346,6 +431,7 @@ jobs:
             --ort-src ort-src \
             --build-out ort-build/Release \
             --models-root build/smoke-models \
+            --static-json resource/static.json \
             --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-linux-x64" \
             --output-dir dist/ort
 
@@ -397,13 +483,19 @@ jobs:
             --resource ocr_models \
             --resource yolo_models
 
+      - name: Download Effective Operator Config
+        uses: actions/download-artifact@v4
+        with:
+          name: slim-ort-ops-config
+          path: build/ops
+
       - name: Checkout Upstream ONNX Runtime
         run: |
           git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
 
       - name: Build Reduced-Ops ONNX Runtime (macOS arm64 CPU)
         run: |
-          OPS_CONFIG="$(python -c 'import os; print(os.path.abspath("deploy/conan/recipes/baas-onnxruntime/required_operators.config"))')"
+          OPS_CONFIG="$(python -c 'import os; print(os.path.abspath("build/ops/required_operators.config"))')"
           python ort-src/tools/ci_build/build.py \
             --build_dir ort-build \
             --config Release \
@@ -430,6 +522,7 @@ jobs:
             --ort-src ort-src \
             --build-out ort-build/Release \
             --models-root build/smoke-models \
+            --static-json resource/static.json \
             --package-name "baas-onnxruntime-${{ needs.plan.outputs.package_version }}-macos-arm64" \
             --output-dir dist/ort
 
@@ -454,22 +547,42 @@ jobs:
       - name: Checkout BAAS_Cpp
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
-      - name: Download All Slim ORT Archives
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Packaging Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyyaml
+
+      - name: Download All Slim ORT Artifacts
         uses: actions/download-artifact@v4
         with:
           path: raw-artifacts
 
-      - name: Assemble Release Assets & Print Conan Metadata
+      - name: Assemble Release Assets & Generate Conan Metadata
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp raw-artifacts/slim-ort-*/* release-assets/
-          cp deploy/conan/recipes/baas-onnxruntime/required_operators.config release-assets/
+          cp raw-artifacts/slim-ort-windows-x64/* release-assets/
+          cp raw-artifacts/slim-ort-windows-x64-cuda/* release-assets/
+          cp raw-artifacts/slim-ort-linux-x64/* release-assets/
+          cp raw-artifacts/slim-ort-macos-arm64/* release-assets/
+          cp raw-artifacts/slim-ort-ops-config/required_operators.config release-assets/
           (cd release-assets && sha256sum baas-onnxruntime-* required_operators.config > SHA256SUMS.txt)
+          python deploy/conan/scripts/update_ort_recipe_from_release.py \
+            --package-version "${{ needs.plan.outputs.package_version }}" \
+            --release-tag "${{ needs.plan.outputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --sha256sums release-assets/SHA256SUMS.txt \
+            --only-version-file "release-assets/baas-onnxruntime-${{ needs.plan.outputs.package_version }}.yml"
           ls -lh release-assets
           cat release-assets/SHA256SUMS.txt
+          cat "release-assets/baas-onnxruntime-${{ needs.plan.outputs.package_version }}.yml"
 
       - name: Publish Slim ORT GitHub Pre-Release
         if: ${{ needs.plan.outputs.publish_release == 'true' }}
@@ -480,8 +593,47 @@ jobs:
           prerelease: true
           make_latest: false
           body: |
-            Reduced-operator ONNX Runtime prebuilt binaries compiled from upstream `${{ needs.plan.outputs.ort_tag }}` using `deploy/conan/recipes/baas-onnxruntime/required_operators.config` and verified against all shipped BAAS OCR and YOLO `.onnx` models under `ORT_ENABLE_ALL`.
+            Reduced-operator ONNX Runtime prebuilt binaries compiled from upstream `${{ needs.plan.outputs.ort_tag }}` and verified against all active BAAS OCR and YOLO `.onnx` models declared in `resource/static.json` under `ORT_ENABLE_ALL`.
 
+            - Model rescan (`ORT_ENABLE_ALL` optimization probing): `${{ needs.plan.outputs.rescan_models }}`
             - CUDA architectures: `${{ needs.plan.outputs.cuda_architectures }}` (native SASS for GTX 10 / RTX 20 / 30 / 40 + `compute_89` PTX forward compatibility)
-            - Consumed by `deploy/conan/recipes/baas-onnxruntime/versions/${{ needs.plan.outputs.package_version }}.yml`
+            - Sync recipe locally:
+              `python deploy/conan/scripts/update_ort_recipe_from_release.py --package-version ${{ needs.plan.outputs.package_version }} --release-tag ${{ needs.plan.outputs.release_tag }}`
           files: release-assets/*
+
+      - name: Open Recipe Sync PR
+        if: ${{ needs.plan.outputs.publish_release == 'true' && needs.plan.outputs.open_recipe_pr == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PKG_VER="${{ needs.plan.outputs.package_version }}"
+          REL_TAG="${{ needs.plan.outputs.release_tag }}"
+          PR_BRANCH="chore/ort-slim-${PKG_VER}"
+          BASE_BRANCH="${{ github.ref_name }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${PR_BRANCH}"
+          python deploy/conan/scripts/update_ort_recipe_from_release.py \
+            --package-version "${PKG_VER}" \
+            --release-tag "${REL_TAG}" \
+            --repo "${{ github.repository }}" \
+            --sha256sums release-assets/SHA256SUMS.txt \
+            --ops-config release-assets/required_operators.config
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "Recipe files are already up to date; skipping PR creation."
+            exit 0
+          fi
+          git add deploy/conan/recipes/baas-onnxruntime deploy/conan/profiles/dependency-versions-default
+          git commit -m "chore(conan): switch default baas-onnxruntime to ${PKG_VER}"
+          git push --force-with-lease origin "HEAD:${PR_BRANCH}"
+          EXISTING_PR="$(gh pr list --head "${PR_BRANCH}" --base "${BASE_BRANCH}" --json number --jq '.[0].number // empty')"
+          if [ -z "${EXISTING_PR}" ]; then
+            gh pr create \
+              --base "${BASE_BRANCH}" \
+              --head "${PR_BRANCH}" \
+              --title "chore(conan): update slim baas-onnxruntime to ${PKG_VER}" \
+              --body "Automated recipe sync from pre-release \`${REL_TAG}\` (upstream \`${{ needs.plan.outputs.ort_tag }}\`, rescan_models=\`${{ needs.plan.outputs.rescan_models }}\`)."
+          else
+            echo "Updated existing PR #${EXISTING_PR} for ${PR_BRANCH}."
+          fi

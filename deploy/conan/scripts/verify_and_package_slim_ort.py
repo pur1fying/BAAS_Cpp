@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,10 @@ PUBLIC_HEADERS = (
     "include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h",
     "include/onnxruntime/core/providers/cpu/cpu_provider_factory.h",
     "include/onnxruntime/core/framework/provider_options.h",
+)
+
+OPTIONAL_PUBLIC_HEADER_DIRS = (
+    "include/onnxruntime/core/session",
 )
 
 SMOKE_TEST_CPP = r"""
@@ -71,22 +76,34 @@ std::vector<int64_t> make_smoke_shape(const std::string& filename, const std::ve
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: verify_slim_ort <models_root>\n";
+        std::cerr << "usage: verify_slim_ort <models_root_or_onnx_file>...\n";
         return 2;
     }
 
-    const fs::path root(argv[1]);
     std::vector<fs::path> models;
-    for (const auto& entry : fs::recursive_directory_iterator(root)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".onnx") {
-            models.push_back(entry.path());
+    for (int argi = 1; argi < argc; ++argi) {
+        const fs::path target(argv[argi]);
+        if (fs::is_regular_file(target)) {
+            if (target.extension() == ".onnx") {
+                models.push_back(target);
+            }
+        } else if (fs::is_directory(target)) {
+            for (const auto& entry : fs::recursive_directory_iterator(target)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".onnx") {
+                    models.push_back(entry.path());
+                }
+            }
+        } else {
+            std::cerr << "error: model target does not exist: " << target << std::endl;
+            return 2;
         }
     }
     if (models.empty()) {
-        std::cerr << "error: no .onnx models found under " << root << std::endl;
+        std::cerr << "error: no .onnx models found from provided arguments" << std::endl;
         return 2;
     }
     std::sort(models.begin(), models.end());
+    models.erase(std::unique(models.begin(), models.end()), models.end());
 
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "verify_slim_ort");
     Ort::AllocatorWithDefaultOptions allocator;
@@ -115,8 +132,12 @@ int main(int argc, char** argv) {
             std::vector<Ort::Value> in_tensors;
             std::vector<std::vector<float>> fp32_buffers;
             std::vector<std::vector<Ort::Float16_t>> fp16_buffers;
+            std::vector<std::vector<uint8_t>> u8_buffers;
+            std::vector<std::vector<int8_t>> i8_buffers;
             fp32_buffers.reserve(in_count);
             fp16_buffers.reserve(in_count);
+            u8_buffers.reserve(in_count);
+            i8_buffers.reserve(in_count);
 
             for (size_t i = 0; i < in_count; ++i) {
                 in_ptrs.push_back(session.GetInputNameAllocated(i, allocator));
@@ -138,6 +159,14 @@ int main(int argc, char** argv) {
                     fp16_buffers.emplace_back(count, Ort::Float16_t::FromBits(static_cast<uint16_t>(0x3400)));
                     in_tensors.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
                         mem_info, fp16_buffers.back().data(), count, shape.data(), shape.size()));
+                } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+                    u8_buffers.emplace_back(count, static_cast<uint8_t>(64));
+                    in_tensors.push_back(Ort::Value::CreateTensor<uint8_t>(
+                        mem_info, u8_buffers.back().data(), count, shape.data(), shape.size()));
+                } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) {
+                    i8_buffers.emplace_back(count, static_cast<int8_t>(16));
+                    in_tensors.push_back(Ort::Value::CreateTensor<int8_t>(
+                        mem_info, i8_buffers.back().data(), count, shape.data(), shape.size()));
                 } else {
                     std::cerr << "error: unsupported smoke input dtype " << elem_type << " in " << fname << std::endl;
                     return 3;
@@ -190,6 +219,19 @@ def _copy_headers(ort_src: Path, include_dir: Path) -> None:
         if not src.is_file():
             raise FileNotFoundError(f"missing ONNX Runtime public header: {src}")
         shutil.copy2(src, include_dir / src.name)
+    # Copy additional session headers/includes introduced in newer ORT versions
+    # (e.g. onnxruntime_error_code.h, onnxruntime_ep_c_api.h, *.inc in v1.32+).
+    for rel_dir in OPTIONAL_PUBLIC_HEADER_DIRS:
+        src_dir = ort_src / rel_dir
+        if not src_dir.is_dir():
+            continue
+        for item in sorted(src_dir.iterdir()):
+            if item.is_file() and item.suffix in {".h", ".inc"}:
+                if "training" in item.name.lower():
+                    continue
+                dst = include_dir / item.name
+                if not dst.exists():
+                    shutil.copy2(item, dst)
 
 
 def _stage_windows(build_out: Path, lib_dir: Path, is_cuda: bool) -> None:
@@ -260,7 +302,43 @@ def _stage_macos(build_out: Path, lib_dir: Path) -> None:
         os.symlink(id_name, link_path)
 
 
-def _run_smoke_test(platform: str, pkg_root: Path, models_root: Path, work_dir: Path) -> None:
+def _load_active_model_names(static_json: Path) -> set[str]:
+    data = json.loads(static_json.read_text(encoding="utf-8"))
+    active: set[str] = set()
+    for entry in data.get("ocr_model_name", {}).values():
+        if isinstance(entry, dict):
+            for key in ("det", "rec"):
+                name = str(entry.get(key) or "").strip()
+                if name.endswith(".onnx"):
+                    active.add(name)
+    yolo_models = data.get("BAAS", {}).get("auto_fight", {}).get("yolo", {}).get("models", {})
+    if isinstance(yolo_models, dict):
+        for name in yolo_models.keys():
+            if str(name).endswith(".onnx"):
+                active.add(str(name))
+    if not active:
+        raise RuntimeError(f"no active .onnx model names discovered in {static_json}")
+    return active
+
+
+def _resolve_smoke_targets(models_root: Path, static_json: Path | None) -> list[str]:
+    if static_json is None:
+        return [str(models_root)]
+    active_names = _load_active_model_names(static_json.resolve())
+    matched = sorted(
+        p for p in models_root.rglob("*.onnx") if p.is_file() and p.name in active_names
+    )
+    found_names = {p.name for p in matched}
+    missing = sorted(active_names - found_names)
+    if missing:
+        raise FileNotFoundError(
+            "active models referenced by static.json were not found under --models-root: "
+            + ", ".join(missing)
+        )
+    return [str(p) for p in matched]
+
+
+def _run_smoke_test(platform: str, pkg_root: Path, smoke_targets: list[str], work_dir: Path) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     cpp_path = work_dir / "verify_slim_ort.cpp"
     cpp_path.write_text(SMOKE_TEST_CPP, encoding="utf-8", newline="\n")
@@ -284,7 +362,7 @@ def _run_smoke_test(platform: str, pkg_root: Path, models_root: Path, work_dir: 
             check=True,
         )
         shutil.copy2(lib_dir / "onnxruntime.dll", work_dir / "onnxruntime.dll")
-        subprocess.run([str(exe_path), str(models_root)], cwd=str(work_dir), check=True)
+        subprocess.run([str(exe_path), *smoke_targets], cwd=str(work_dir), check=True)
         if platform == "windows-x64-cuda":
             cuda_dll = lib_dir / "onnxruntime_providers_cuda.dll"
             print("=== dumpbin /headers onnxruntime_providers_cuda.dll (section summary) ===")
@@ -309,7 +387,7 @@ def _run_smoke_test(platform: str, pkg_root: Path, models_root: Path, work_dir: 
             cwd=str(work_dir),
             check=True,
         )
-        subprocess.run([str(exe_path), str(models_root)], cwd=str(work_dir), check=True)
+        subprocess.run([str(exe_path), *smoke_targets], cwd=str(work_dir), check=True)
     elif platform == "macos-arm64":
         exe_path = work_dir / "verify_slim_ort"
         subprocess.run(
@@ -327,7 +405,7 @@ def _run_smoke_test(platform: str, pkg_root: Path, models_root: Path, work_dir: 
             cwd=str(work_dir),
             check=True,
         )
-        subprocess.run([str(exe_path), str(models_root)], cwd=str(work_dir), check=True)
+        subprocess.run([str(exe_path), *smoke_targets], cwd=str(work_dir), check=True)
 
 
 def _create_archive(platform: str, pkg_root: Path, out_archive: Path) -> None:
@@ -354,6 +432,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ort-src", type=Path, required=True)
     parser.add_argument("--build-out", type=Path, required=True)
     parser.add_argument("--models-root", type=Path, required=True)
+    parser.add_argument(
+        "--static-json",
+        type=Path,
+        default=None,
+        help="Optional resource/static.json to verify only active shipped models.",
+    )
     parser.add_argument("--package-name", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser.parse_args()
@@ -374,7 +458,8 @@ def main() -> int:
     elif args.platform == "macos-arm64":
         _stage_macos(args.build_out.resolve(), stage_root / "lib")
 
-    _run_smoke_test(args.platform, stage_root, args.models_root.resolve(), out_dir / "smoke")
+    smoke_targets = _resolve_smoke_targets(args.models_root.resolve(), args.static_json)
+    _run_smoke_test(args.platform, stage_root, smoke_targets, out_dir / "smoke")
 
     ext = ".zip" if args.platform.startswith("windows-") else ".tar.gz"
     archive_path = out_dir / f"{args.package_name}{ext}"

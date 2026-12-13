@@ -111,7 +111,61 @@ def parse_args() -> argparse.Namespace:
         help="Target staging or prebuild git directory.",
     )
     parser.add_argument("--commit", default="", help="Source BAAS_Cpp git commit SHA.")
+    parser.add_argument(
+        "--static-json",
+        type=Path,
+        default=None,
+        help="Path to static.json defining active OCR models; defaults to <baas-bin>/resource/static.json.",
+    )
     return parser.parse_args()
+
+
+def _resolve_static_json(baas_bin: Path, explicit_path: Path | None) -> Path:
+    if explicit_path is not None:
+        resolved = explicit_path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"explicit static.json does not exist: {explicit_path}")
+        return resolved
+
+    candidates = [
+        baas_bin.resolve() / "resource" / "static.json",
+        Path(__file__).resolve().parents[3] / "resource" / "static.json",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "could not locate resource/static.json (checked "
+        + ", ".join(str(p) for p in candidates)
+        + ")"
+    )
+
+
+def _load_active_ocr_allowlist(static_json: Path) -> tuple[list[str], set[str]]:
+    data = json.loads(static_json.read_text(encoding="utf-8"))
+    ocr_models = data.get("ocr_model_name", {})
+    if not isinstance(ocr_models, dict) or not ocr_models:
+        raise RuntimeError(f"no active ocr_model_name entries found in {static_json}")
+
+    active_languages: list[str] = []
+    allowed_files: set[str] = set()
+    for lang in sorted(ocr_models.keys()):
+        entry = ocr_models[lang]
+        if not isinstance(entry, dict):
+            continue
+        active_languages.append(str(lang))
+        det_filename = str(entry.get("det") or "").strip()
+        if det_filename:
+            allowed_files.add(det_filename)
+        for field in ("rec", "dict"):
+            filename = str(entry.get(field) or "").strip()
+            if not filename:
+                raise RuntimeError(f"missing OCR '{field}' filename for language '{lang}' in {static_json}")
+            allowed_files.add(filename)
+
+    if not active_languages or not allowed_files:
+        raise RuntimeError(f"empty OCR allowlist derived from {static_json}")
+    return active_languages, allowed_files
 
 
 def _is_shared_library(path: Path) -> bool:
@@ -196,7 +250,12 @@ def _clear_destination_preserving_git(dest: Path) -> None:
             shutil.rmtree(child)
 
 
-def _copy_tree_sanitized(src_root: Path, dst_root: Path, platform: str) -> None:
+def _copy_tree_sanitized(
+    src_root: Path,
+    dst_root: Path,
+    platform: str,
+    allowed_ocr_files: set[str],
+) -> None:
     resolved_src_root = src_root.resolve()
     if not resolved_src_root.is_dir():
         raise FileNotFoundError(f"source bin directory does not exist: {src_root}")
@@ -204,12 +263,16 @@ def _copy_tree_sanitized(src_root: Path, dst_root: Path, platform: str) -> None:
     for current_dir, dirnames, filenames in os.walk(resolved_src_root, followlinks=False):
         current_path = Path(current_dir)
         rel_dir = current_path.relative_to(resolved_src_root)
+        in_ocr_models = len(rel_dir.parts) >= 2 and rel_dir.parts[:2] == ("resource", "ocr_models")
 
         # Prune forbidden directories and reject directory symlinks in-place.
         kept_dirs: list[str] = []
         for dname in dirnames:
             candidate = current_path / dname
             if dname.lower() in FORBIDDEN_DIR_NAMES or dname == ".git":
+                continue
+            if in_ocr_models:
+                # Only allow flat allowlisted OCR model/dictionary files under resource/ocr_models/.
                 continue
             if candidate.is_symlink():
                 raise ValueError(f"refusing directory symbolic link in build output: {candidate}")
@@ -223,6 +286,9 @@ def _copy_tree_sanitized(src_root: Path, dst_root: Path, platform: str) -> None:
             src_file = current_path / fname
             if _should_skip_file(src_file, platform):
                 continue
+            if in_ocr_models:
+                if len(rel_dir.parts) != 2 or fname not in allowed_ocr_files:
+                    continue
             if src_file.is_symlink():
                 resolved_target = src_file.resolve()
                 if not resolved_target.is_file():
@@ -280,7 +346,13 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
-def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tuple[int, int, dict]:
+def _verify_and_write_metadata(
+    dest: Path,
+    platform: str,
+    commit_sha: str,
+    active_ocr_languages: list[str],
+    allowed_ocr_files: set[str],
+) -> tuple[int, int, dict]:
     file_count = 0
     total_size_bytes = 0
 
@@ -325,6 +397,25 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tu
         if not rdir.is_dir():
             raise RuntimeError(f"Desktop package missing required resource directory: {rdir}")
 
+    ocr_dir = dest / "resource" / "ocr_models"
+    staged_ocr_files = {
+        p.relative_to(ocr_dir).as_posix()
+        for p in ocr_dir.rglob("*")
+        if p.is_file()
+    }
+    missing_ocr = sorted(allowed_ocr_files - staged_ocr_files)
+    if missing_ocr:
+        raise RuntimeError(
+            "Desktop package missing active OCR files declared in static.json: "
+            + ", ".join(missing_ocr)
+        )
+    extra_ocr = sorted(staged_ocr_files - allowed_ocr_files)
+    if extra_ocr:
+        raise RuntimeError(
+            "Desktop package contains unreferenced OCR files not declared in static.json: "
+            + ", ".join(extra_ocr)
+        )
+
     shared_libraries = {
         child.name: {
             "size_bytes": child.stat().st_size,
@@ -347,6 +438,8 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tu
             for binary in required_binaries
         },
         "shared_libraries": shared_libraries,
+        "ocr_languages": active_ocr_languages,
+        "ocr_model_files": sorted(allowed_ocr_files),
     }
     (dest / "baas-prebuild-manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -359,15 +452,24 @@ def _verify_and_write_metadata(dest: Path, platform: str, commit_sha: str) -> tu
 def main() -> int:
     args = parse_args()
     dest = args.dest.resolve()
+    static_json = _resolve_static_json(args.baas_bin, args.static_json)
+    active_ocr_languages, allowed_ocr_files = _load_active_ocr_allowlist(static_json)
     _clear_destination_preserving_git(dest)
-    _copy_tree_sanitized(args.baas_bin, dest, args.platform)
+    _copy_tree_sanitized(args.baas_bin, dest, args.platform, allowed_ocr_files)
     _prune_empty_dirs(dest)
-    file_count, total_size_bytes, manifest = _verify_and_write_metadata(dest, args.platform, args.commit)
+    file_count, total_size_bytes, manifest = _verify_and_write_metadata(
+        dest,
+        args.platform,
+        args.commit,
+        active_ocr_languages,
+        allowed_ocr_files,
+    )
     total_mib = total_size_bytes / (1024 * 1024)
     print(
         f"Staged verified single-binary package for {args.platform} at {dest} "
         f"({file_count} files, {total_mib:.2f} MiB)"
     )
+    print(f"  ocr_lang {', '.join(active_ocr_languages)} ({len(allowed_ocr_files)} files)")
     for name, info in manifest["binaries"].items():
         print(f"  binary   {name}: {info['size_bytes'] / (1024 * 1024):.2f} MiB ({info['size_bytes']} B)")
     for name, info in manifest["shared_libraries"].items():

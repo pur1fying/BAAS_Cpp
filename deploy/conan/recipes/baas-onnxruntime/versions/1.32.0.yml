@@ -1,0 +1,36 @@
+sources:
+  "1.32.0":
+    windows-x86_64:
+      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip"
+      sha256: "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"
+      archive_type: "zip"
+      strip_root: true
+    windows-x86_64-cuda:
+      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-gpu_cuda12-1.32.0.zip"
+      sha256: "11b2ee6bc3c25b559503ec52eca14515d6e38dc4c532cc3017644b0f01d83a39"
+      archive_type: "zip"
+      strip_root: true
+    linux-x86_64:
+      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
+      sha256: "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
+      archive_type: "tgz"
+      strip_root: true
+    macos-armv8:
+      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz"
+      sha256: "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"
+      archive_type: "tgz"
+      strip_root: true
+    android:
+      url: "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.32.0/onnxruntime-android-1.32.0.aar"
+      sha256: "8e8dbb412ed4939675a157702f0c1e3621b436a645af7f7244536ac20bfad628"
+      archive_type: "aar"
+staging:
+  copy:
+    - from: "include"
+      to: "include"
+    - from: "include"
+      to: "include/onnxruntime"
+    - from: "lib/*.lib"
+      to: "lib"
+    - from: "lib/*.dll"
+      to: "bin"

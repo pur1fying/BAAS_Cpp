@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Generate ONNX Runtime reduced-operator build config from shipped BAAS .onnx models.
 
-Uses a zero-dependency ONNX Protobuf wire reader so any Python 3.10+ environment can
-regenerate `deploy/conan/recipes/baas-onnxruntime/required_operators.config` whenever
-OCR or YOLO models are added or upgraded.
+Features:
+- Zero-dependency pure-Python ONNX Protobuf wire scanner (no `onnx` package required).
+- Optional `--static-json` filtering so only active models referenced by `resource/static.json`
+  are scanned (excluding unshipped languages/legacy models).
+- Optional `--probe-optimized` mode using full `onnxruntime` (Python) to run `ORT_ENABLE_ALL`
+  graph optimization on every model and scan BOTH raw and post-optimization graphs, automatically
+  capturing fused, decomposed, layout, and quantized operators for any future model.
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
+import json
 from pathlib import Path
 import sys
+import tempfile
 from typing import Iterator
 
 # ONNX TensorProto.DataType enum -> C++ scalar type names used by ORT type reduction.
@@ -32,15 +38,24 @@ ONNX_DTYPE_TO_ORT_CPP: dict[int, str] = {
     16: "BFloat16",
 }
 
-# Operators inserted at runtime by ORT_ENABLE_ALL graph optimizers, layout transformers
-# (x86 NCHWc / ARM64 NHWC), and the CUDA Execution Provider (host/device copies).
-MANDATORY_RUNTIME_OPS: dict[tuple[str, int], set[str]] = {
+# Cross-platform EP essentials that a single-host x86_64 CPU probe cannot observe directly:
+# - CUDA host/device tensor copies (`MemcpyFromHost`/`MemcpyToHost`)
+# - ARM64 FP16 NHWC layout kernels (`com.ms.internal.nhwc`)
+# - Baseline x86 NCHWc & common ORT_ENABLE_ALL fusions when running without `--probe-optimized`
+MANDATORY_CROSS_PLATFORM_OPS: dict[tuple[str, int], set[str]] = {
     ("ai.onnx", 1): {"MemcpyFromHost", "MemcpyToHost"},
+    ("ai.onnx", 17): {"LayerNormalization"},
+    ("com.ms.internal.nhwc", 1): {"GlobalAveragePool"},
+    ("com.ms.internal.nhwc", 11): {"AveragePool"},
+    ("com.ms.internal.nhwc", 12): {"MaxPool"},
+    ("com.microsoft", 1): {"NhwcFusedConv"},
+}
+
+FALLBACK_CPU_OPTIMIZER_OPS: dict[tuple[str, int], set[str]] = {
     ("ai.onnx", 11): {"Gemm"},
     ("ai.onnx", 12): {"Gather", "LayerNormalization"},
-    ("ai.onnx", 17): {"LayerNormalization"},
     ("ai.onnx", 19): {"Exp", "ReduceMax", "ReduceSum"},
-    ("com.microsoft", 1): {"FusedConv", "FusedMatMul", "NhwcFusedConv", "QuickGelu"},
+    ("com.microsoft", 1): {"FusedConv", "FusedMatMul", "QuickGelu"},
     ("com.microsoft.nchwc", 1): {
         "AveragePool",
         "Conv",
@@ -49,9 +64,6 @@ MANDATORY_RUNTIME_OPS: dict[tuple[str, int], set[str]] = {
         "ReorderInput",
         "ReorderOutput",
     },
-    ("com.ms.internal.nhwc", 1): {"GlobalAveragePool"},
-    ("com.ms.internal.nhwc", 11): {"AveragePool"},
-    ("com.ms.internal.nhwc", 12): {"MaxPool"},
 }
 
 # Small safety floor of scalar types always permitted alongside scanned model dtypes.
@@ -208,13 +220,59 @@ def scan_onnx_model(path: Path) -> tuple[dict[tuple[str, int], set[str]], set[st
     return ops_by_domain, dtypes
 
 
+def load_active_model_names(static_json: Path) -> set[str]:
+    data = json.loads(static_json.read_text(encoding="utf-8"))
+    active: set[str] = set()
+    for entry in data.get("ocr_model_name", {}).values():
+        if isinstance(entry, dict):
+            for key in ("det", "rec"):
+                name = str(entry.get(key) or "").strip()
+                if name.endswith(".onnx"):
+                    active.add(name)
+    yolo_models = data.get("BAAS", {}).get("auto_fight", {}).get("yolo", {}).get("models", {})
+    if isinstance(yolo_models, dict):
+        for name in yolo_models.keys():
+            if str(name).endswith(".onnx"):
+                active.add(str(name))
+    return active
+
+
+def probe_optimized_graphs(
+    model_files: list[Path],
+    combined_ops: dict[tuple[str, int], set[str]],
+    discovered_dtypes: set[str],
+) -> int:
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:
+        raise RuntimeError(
+            "--probe-optimized requires the `onnxruntime` Python package "
+            "(install via `pip install onnxruntime`)."
+        ) from exc
+
+    probed = 0
+    with tempfile.TemporaryDirectory(prefix="baas_ort_probe_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, model_path in enumerate(model_files):
+            opt_path = tmp_root / f"{idx:03d}_{model_path.name}"
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.optimized_model_filepath = str(opt_path)
+            opts.log_severity_level = 3
+            _ = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+            if not opt_path.is_file():
+                raise RuntimeError(f"ORT_ENABLE_ALL probe did not write optimized model for {model_path.name}")
+            opt_ops, opt_dtypes = scan_onnx_model(opt_path)
+            discovered_dtypes |= opt_dtypes
+            for key, ops in opt_ops.items():
+                combined_ops[key] |= ops
+            probed += 1
+    return probed
+
+
 def parse_args() -> argparse.Namespace:
-    default_out = (
-        Path(__file__).resolve().parents[1]
-        / "recipes"
-        / "baas-onnxruntime"
-        / "required_operators.config"
-    )
+    repo_root = Path(__file__).resolve().parents[3]
+    default_out = repo_root / "deploy" / "conan" / "recipes" / "baas-onnxruntime" / "required_operators.config"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--models-dir",
@@ -222,6 +280,17 @@ def parse_args() -> argparse.Namespace:
         action="append",
         required=True,
         help="Directory to scan recursively for .onnx models (repeatable).",
+    )
+    parser.add_argument(
+        "--static-json",
+        type=Path,
+        default=None,
+        help="Optional resource/static.json to filter scanned models to active shipped entries.",
+    )
+    parser.add_argument(
+        "--probe-optimized",
+        action="store_true",
+        help="Run full Python onnxruntime ORT_ENABLE_ALL optimization on each model and scan optimized graphs too.",
     )
     parser.add_argument(
         "--output",
@@ -234,20 +303,43 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Omit !globally_allowed_types line.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit non-zero if the generated config differs from --output instead of overwriting.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    active_names: set[str] | None = None
+    if args.static_json is not None:
+        active_names = load_active_model_names(args.static_json.resolve())
+        if not active_names:
+            raise RuntimeError(f"No .onnx model names discovered in {args.static_json}")
+
     model_files: list[Path] = []
     for directory in args.models_dir:
         resolved = directory.resolve()
         if not resolved.is_dir():
             raise FileNotFoundError(f"models directory does not exist: {directory}")
-        model_files.extend(sorted(resolved.rglob("*.onnx")))
+        for candidate in sorted(resolved.rglob("*.onnx")):
+            if active_names is not None and candidate.name not in active_names:
+                continue
+            model_files.append(candidate)
 
     if not model_files:
-        raise RuntimeError("No .onnx model files found under provided --models-dir paths.")
+        raise RuntimeError("No matching .onnx model files found under provided --models-dir paths.")
+
+    if active_names is not None:
+        found_names = {p.name for p in model_files}
+        missing = sorted(active_names - found_names)
+        if missing:
+            raise FileNotFoundError(
+                "Active models referenced by static.json were not found under --models-dir: "
+                + ", ".join(missing)
+            )
 
     combined_ops: dict[tuple[str, int], set[str]] = collections.defaultdict(set)
     discovered_dtypes: set[str] = set()
@@ -257,7 +349,14 @@ def main() -> int:
         for key, ops in ops_by_domain.items():
             combined_ops[key] |= ops
 
-    for key, ops in MANDATORY_RUNTIME_OPS.items():
+    probed_count = 0
+    if args.probe_optimized:
+        probed_count = probe_optimized_graphs(model_files, combined_ops, discovered_dtypes)
+    else:
+        for key, ops in FALLBACK_CPU_OPTIMIZER_OPS.items():
+            combined_ops[key] |= ops
+
+    for key, ops in MANDATORY_CROSS_PLATFORM_OPS.items():
         combined_ops[key] |= ops
 
     allowed_types = sorted(BASE_ALLOWED_TYPES | discovered_dtypes)
@@ -265,7 +364,7 @@ def main() -> int:
     lines: list[str] = [
         "# Auto-generated by deploy/conan/scripts/generate_ort_ops_config.py",
         "# Regenerate whenever OCR or YOLO .onnx models are added or upgraded,",
-        "# then trigger `.github/workflows/build_slim_onnxruntime.yaml` to publish a new prebuilt ORT release.",
+        "# or run `.github/workflows/build_slim_onnxruntime.yaml` with rescan_models=true.",
         "#",
         f"# Scanned ONNX models ({len(model_files)}):",
     ]
@@ -281,12 +380,29 @@ def main() -> int:
         if ops:
             lines.append(f"{domain};{opset};{','.join(sorted(ops))}")
 
+    rendered = "\n".join(lines) + "\n"
+
+    if args.check:
+        if not args.output.is_file():
+            print(f"error: expected config does not exist: {args.output}", file=sys.stderr)
+            return 1
+        existing = args.output.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if existing != rendered:
+            print(
+                f"error: {args.output} is out of date with current models; "
+                "re-run generate_ort_ops_config.py or trigger build_slim_onnxruntime.yaml.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"OK: {args.output} matches all {len(model_files)} scanned models.")
+        return 0
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    args.output.write_text(rendered, encoding="utf-8", newline="\r\n" if sys.platform == "win32" else "\n")
 
     unique_ops = sorted({op for ops in combined_ops.values() for op in ops})
     print(f"Wrote {args.output}")
-    print(f"  models scanned : {len(model_files)}")
+    print(f"  models scanned : {len(model_files)} (probe_optimized={probed_count})")
     print(f"  unique ops     : {len(unique_ops)}")
     print(f"  allowed types  : {', '.join(allowed_types)}")
     return 0
