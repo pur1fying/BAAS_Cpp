@@ -1,7 +1,9 @@
 #ifndef BAAS_CPP_OCR_DBNET_H_
 #define BAAS_CPP_OCR_DBNET_H_
 
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
@@ -29,6 +31,13 @@ public:
 
     void set_cpu_memory_arena(bool state);
 
+    void ensure_initialized() const;
+
+    [[nodiscard]] bool is_initialized() const noexcept
+    {
+        return initialized_.load(std::memory_order_acquire);
+    }
+
     void initModel();
 
     void initModel(const std::filesystem::path& path);
@@ -49,7 +58,9 @@ public:
 private:
     std::filesystem::path modelPath;
     OrtRunConfig run_config_;
-    OrtSessionRunner runner_;
+    mutable std::mutex init_mutex_;
+    mutable std::atomic<bool> initialized_{false};
+    mutable OrtSessionRunner runner_;
 
     const float meanValues[3] = {0.485f * 255.0f, 0.456f * 255.0f, 0.406f * 255.0f};
     const float normValues[3] = {1.0f / 0.229f / 255.0f, 1.0f / 0.224f / 255.0f, 1.0f / 0.225f / 255.0f};

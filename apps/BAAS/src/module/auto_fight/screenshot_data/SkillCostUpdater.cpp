@@ -14,10 +14,12 @@ BAAS_NAMESPACE_BEGIN
 SkillCostUpdater::SkillCostUpdater(
         BAASLogger* logger,
         const std::vector<OcrRegion>& regions,
-        const std::string& model
+        const std::string& model,
+        float score_threshold
 )
     : BaseDataUpdater(logger),
-      ocr_model_name(model)
+      ocr_model_name(model),
+      score_threshold_(score_threshold)
 {
     for (const auto& region : regions) {
         skill_cost_ocr_region.emplace_back(region[0], region[1], region[2], region[3]);
@@ -73,7 +75,7 @@ UpdaterResult SkillCostUpdater::update(const UpdaterRoundRequest& req)
         filtered_text.clear();
 
         for (std::size_t j = 0; j < ocr_result.text.size(); ++j) {
-            if (j < ocr_result.charScores.size() && ocr_result.charScores[j] < 0.3f) {
+            if (j < ocr_result.charScores.size() && ocr_result.charScores[j] < score_threshold_) {
                 continue;
             }
             filtered_text.push_back(ocr_result.text[j]);

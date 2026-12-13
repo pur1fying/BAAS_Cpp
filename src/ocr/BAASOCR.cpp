@@ -127,6 +127,16 @@ bool BAASOCR::language_inited(const std::string& language) const
     return ocr_map_.find(language) != ocr_map_.end();
 }
 
+bool BAASOCR::det_model_loaded(const std::string& language) const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto it = ocr_map_.find(language);
+    if (it == ocr_map_.end() || it->second == nullptr) {
+        return false;
+    }
+    return it->second->is_db_net_loaded();
+}
+
 int BAASOCR::init_single_locked(
         const std::string& language,
         int gpu_id,
@@ -149,17 +159,19 @@ int BAASOCR::init_single_locked(
         return 0;
     }
 
+    if (static_config == nullptr) {
+        return 0;
+    }
+
     const std::string key = "/ocr_model_name/" + language + "/";
     const std::string det = static_config->getString(key + "det", "");
-    const std::string cls = static_config->getString(key + "cls", "");
     const std::string rec = static_config->getString(key + "rec", "");
     const std::string dict = static_config->getString(key + "dict", "");
 
     if (BAASGlobalLogger != nullptr) {
         BAASGlobalLogger->sub_title("OCR Init");
         BAASGlobalLogger->BAASInfo("language: " + language);
-        BAASGlobalLogger->BAASInfo("Det     : " + det);
-        BAASGlobalLogger->BAASInfo("Cls     : " + cls);
+        BAASGlobalLogger->BAASInfo("Det     : " + (det.empty() ? std::string("<none / only_rec>") : det));
         BAASGlobalLogger->BAASInfo("Rec     : " + rec);
         BAASGlobalLogger->BAASInfo("Key     : " + dict);
         BAASGlobalLogger->BAASInfo("GPU ID      : " + std::to_string(gpu_id));
@@ -167,33 +179,28 @@ int BAASOCR::init_single_locked(
         BAASGlobalLogger->BAASInfo("Memory Pool : " + std::to_string(enable_cpu_memory_arena));
     }
 
-    const std::filesystem::path det_full = BAAS_OCR_MODEL_DIR / det;
-    const std::filesystem::path cls_full = BAAS_OCR_MODEL_DIR / cls;
+    std::shared_ptr<DbNet> db_net;
+    if (!det.empty()) {
+        const std::filesystem::path det_full = BAAS_OCR_MODEL_DIR / det;
+        // Register and configure DbNet lazily; the ONNX session loads on first detection call.
+        auto [cached_db, db_created] = db_cache_.get_or_create(det_full.string(), [&]() {
+            auto net = std::make_shared<DbNet>();
+            net->configure(det_full, gpu_id, num_thread, enable_cpu_memory_arena);
+            return net;
+        });
+        db_net = std::move(cached_db);
+        if (BAASGlobalLogger != nullptr) {
+            if (db_created) {
+                BAASGlobalLogger->BAASInfo("Det Registered (lazy load)");
+            } else {
+                BAASGlobalLogger->BAASInfo("Det Already Registered");
+            }
+        }
+    }
+
     const std::filesystem::path rec_full = BAAS_OCR_MODEL_DIR / rec;
     const std::filesystem::path dict_full = BAAS_OCR_MODEL_DIR / dict;
     const std::string rec_joined = CrnnNet::model_key_joined_path(rec_full, dict_full);
-
-    auto [db_net, db_created] = db_cache_.get_or_create(det_full.string(), [&]() {
-        auto net = std::make_shared<DbNet>();
-        net->configure(det_full, gpu_id, num_thread, enable_cpu_memory_arena);
-        return net;
-    });
-    if (db_created) {
-        pending.db_nets.push_back(db_net);
-    } else if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Det Already Inited");
-    }
-
-    auto [angle_net, angle_created] = angle_cache_.get_or_create(cls_full.string(), [&]() {
-        auto net = std::make_shared<AngleNet>();
-        net->configure(cls_full, gpu_id, num_thread, enable_cpu_memory_arena);
-        return net;
-    });
-    if (angle_created) {
-        pending.angle_nets.push_back(angle_net);
-    } else if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Cls Already Inited");
-    }
 
     auto [crnn_net, crnn_created] = crnn_cache_.get_or_create(rec_joined, [&]() {
         auto net = std::make_shared<CrnnNet>();
@@ -207,16 +214,18 @@ int BAASOCR::init_single_locked(
     }
 
     if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("DBNet    : " + det);
-        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(db_net.use_count()));
-        BAASGlobalLogger->BAASInfo("AngleNet : " + cls);
-        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(angle_net.use_count()));
+        if (db_net != nullptr) {
+            BAASGlobalLogger->BAASInfo("DBNet    : " + det);
+            BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(db_net.use_count()));
+        } else {
+            BAASGlobalLogger->BAASInfo("DBNet    : <disabled>");
+        }
         BAASGlobalLogger->BAASInfo("CrnnNet  : " + rec);
         BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(crnn_net.use_count()));
     }
 
     auto ocr_lite = std::make_unique<OcrLite>();
-    ocr_lite->set_nets(std::move(db_net), std::move(angle_net), std::move(crnn_net));
+    ocr_lite->set_nets(std::move(db_net), std::move(crnn_net));
     ocr_map_[language] = std::move(ocr_lite);
     return 1;
 }
@@ -262,25 +271,7 @@ std::vector<int> BAASOCR::init(
     try {
         if (thread_pool_enabled_ && pool_ != nullptr) {
             std::vector<std::future<void>> tasks;
-            tasks.reserve(
-                    pending.db_nets.size() + pending.angle_nets.size() + pending.crnn_nets.size()
-            );
-            for (const auto& net : pending.db_nets) {
-                std::weak_ptr<DbNet> weak_net = net;
-                tasks.push_back(pool_->submit([weak_net]() {
-                    if (auto locked = weak_net.lock()) {
-                        locked->initModel();
-                    }
-                }));
-            }
-            for (const auto& net : pending.angle_nets) {
-                std::weak_ptr<AngleNet> weak_net = net;
-                tasks.push_back(pool_->submit([weak_net]() {
-                    if (auto locked = weak_net.lock()) {
-                        locked->initModel();
-                    }
-                }));
-            }
+            tasks.reserve(pending.crnn_nets.size());
             for (const auto& net : pending.crnn_nets) {
                 std::weak_ptr<CrnnNet> weak_net = net;
                 tasks.push_back(pool_->submit([weak_net]() {
@@ -303,12 +294,6 @@ std::vector<int> BAASOCR::init(
                 std::rethrow_exception(first_error);
             }
         } else {
-            for (const auto& net : pending.db_nets) {
-                net->initModel();
-            }
-            for (const auto& net : pending.angle_nets) {
-                net->initModel();
-            }
             for (const auto& net : pending.crnn_nets) {
                 net->initModel();
             }
@@ -317,11 +302,8 @@ std::vector<int> BAASOCR::init(
         for (const auto& lang : newly_added_languages) {
             ocr_map_.erase(lang);
         }
-        pending.db_nets.clear();
-        pending.angle_nets.clear();
         pending.crnn_nets.clear();
         db_cache_.try_release_all();
-        angle_cache_.try_release_all();
         crnn_cache_.try_release_all();
         throw;
     }
@@ -344,7 +326,6 @@ bool BAASOCR::release_single_locked(const std::string& language)
     }
 
     const std::string db_key = it->second->db_model_key();
-    const std::string angle_key = it->second->angle_model_key();
     const std::string crnn_key = it->second->crnn_model_key();
 
     it->second->release_nets();
@@ -352,9 +333,6 @@ bool BAASOCR::release_single_locked(const std::string& language)
 
     if (!db_key.empty()) {
         db_cache_.try_release(db_key);
-    }
-    if (!angle_key.empty()) {
-        angle_cache_.try_release(angle_key);
     }
     if (!crnn_key.empty()) {
         crnn_cache_.try_release(crnn_key);
@@ -391,7 +369,6 @@ void BAASOCR::release_all_locked()
     }
     ocr_map_.clear();
     db_cache_.try_release_all();
-    angle_cache_.try_release_all();
     crnn_cache_.try_release_all();
 }
 

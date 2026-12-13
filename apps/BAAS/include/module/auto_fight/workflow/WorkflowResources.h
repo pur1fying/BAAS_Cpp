@@ -30,6 +30,7 @@ struct WorkflowResources {
     std::vector<std::string> ocr_models;
     std::vector<OcrRegion> skill_cost_regions;
     std::string skill_cost_ocr_model;
+    float skill_cost_score_threshold = 0.3f;
     RecognitionConfig boss_health;
     std::vector<OcrRegion> time_regions;
     std::string time_ocr_model;

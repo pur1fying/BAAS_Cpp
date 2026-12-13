@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "BAASExceptions.h"
 #include "ocr/OcrUtils.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -46,16 +47,6 @@ std::vector<TextBox> run_db_net(
     return db_net->getTextBoxes(src, scale, box_score_thresh, box_thresh, un_clip_ratio);
 }
 
-std::vector<Angle> run_angle_net(
-        const AngleNet* angle_net,
-        std::vector<cv::Mat> part_images,
-        bool do_angle,
-        bool most_angle
-)
-{
-    return angle_net->getAngles(part_images, do_angle, most_angle);
-}
-
 std::vector<TextLine> run_crnn_lines_with_candidates(
         const CrnnNet* crnn_net,
         std::vector<cv::Mat> part_images,
@@ -94,30 +85,32 @@ TextLine run_crnn_single(
 
 void OcrLite::set_nets(
         std::shared_ptr<DbNet> db_net,
-        std::shared_ptr<AngleNet> angle_net,
         std::shared_ptr<CrnnNet> crnn_net
 )
 {
     dbNet = std::move(db_net);
-    angleNet = std::move(angle_net);
     crnnNet = std::move(crnn_net);
 }
 
 void OcrLite::release_nets() noexcept
 {
     dbNet.reset();
-    angleNet.reset();
     crnnNet.reset();
+}
+
+bool OcrLite::has_db_net() const noexcept
+{
+    return dbNet != nullptr;
+}
+
+bool OcrLite::is_db_net_loaded() const noexcept
+{
+    return dbNet != nullptr && dbNet->is_initialized();
 }
 
 std::string OcrLite::db_model_key() const
 {
     return dbNet ? dbNet->getModelPath().string() : std::string();
-}
-
-std::string OcrLite::angle_model_key() const
-{
-    return angleNet ? angleNet->getModelPath().string() : std::string();
 }
 
 std::string OcrLite::crnn_model_key() const
@@ -192,6 +185,9 @@ void OcrLite::get_text_boxes(
         std::vector<TextBox>& result
 ) const
 {
+    if (dbNet == nullptr) {
+        throw RuntimeError("OCR profile has no DbNet configured (only_rec mode)");
+    }
     cv::Mat originSrc = img;
     const int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
     int resize = (maxSideLen <= 0 || maxSideLen > originMaxSide) ? originMaxSide : maxSideLen;
@@ -214,8 +210,8 @@ OcrResult OcrLite::detect(
         float box_score_thresh,
         float box_thresh,
         float un_clip_ratio,
-        bool do_angle,
-        bool most_angle,
+        [[maybe_unused]] bool do_angle,
+        [[maybe_unused]] bool most_angle,
         const std::vector<std::string>& candidates,
         ThreadPool* pool
 ) const
@@ -234,8 +230,6 @@ OcrResult OcrLite::detect(
             box_score_thresh,
             box_thresh,
             un_clip_ratio,
-            do_angle,
-            most_angle,
             candidates,
             pool
     );
@@ -248,6 +242,9 @@ void OcrLite::ocr_for_single_line(
         ThreadPool* pool
 ) const
 {
+    if (crnnNet == nullptr) {
+        throw RuntimeError("OCR profile has no CrnnNet configured");
+    }
     const double startCrnnTime = getCurrentTime();
     if (candidates.empty()) {
         if (pool != nullptr) {
@@ -287,12 +284,16 @@ OcrResult OcrLite::detect_padded(
         float box_score_thresh,
         float box_thresh,
         float un_clip_ratio,
-        bool do_angle,
-        bool most_angle,
         const std::vector<std::string>& candidates,
         ThreadPool* pool
 ) const
 {
+    if (dbNet == nullptr) {
+        throw RuntimeError("OCR profile has no DbNet configured (only_rec mode)");
+    }
+    if (crnnNet == nullptr) {
+        throw RuntimeError("OCR profile has no CrnnNet configured");
+    }
     const double startTime = getCurrentTime();
     std::vector<TextBox> textBoxes;
     if (pool != nullptr) {
@@ -311,25 +312,6 @@ OcrResult OcrLite::detect_padded(
 
     const double dbNetTime = getCurrentTime() - startTime;
     std::vector<cv::Mat> partImages = getPartImages(src, textBoxes);
-
-    std::vector<Angle> angles;
-    if (pool != nullptr) {
-        angles = pool->submit(
-                run_angle_net,
-                angleNet.get(),
-                partImages,
-                do_angle,
-                most_angle
-        ).get();
-    } else {
-        angles = angleNet->getAngles(partImages, do_angle, most_angle);
-    }
-
-    for (std::size_t i = 0; i < partImages.size(); ++i) {
-        if (angles[i].index == 1) {
-            partImages.at(i) = matRotateClockWise180(partImages[i]);
-        }
-    }
 
     std::vector<TextLine> textLines;
     if (!candidates.empty()) {
@@ -376,12 +358,13 @@ OcrResult OcrLite::detect_padded(
                 (std::max)(textBoxes[i].boxPoint[3].x - pad, 0),
                 (std::min)(textBoxes[i].boxPoint[3].y - pad, src.rows - 1)
         );
+        // AngleNet has been removed; populate default upright metadata for JSON protocol compatibility.
         textBlocks.push_back(TextBlock{
                 std::move(boxPoint),
                 textBoxes[i].score,
-                angles[i].index,
-                angles[i].score,
-                angles[i].time,
+                0,
+                1.0f,
+                0.0,
                 textLines[i].text,
                 textLines[i].charScores,
                 textLines[i].time

@@ -15,7 +15,8 @@ public:
     SkillCostUpdater(
             BAASLogger* logger,
             const std::vector<OcrRegion>& regions,
-            const std::string& model
+            const std::string& model,
+            float score_threshold = 0.3f
     );
 
     UpdaterResult update(const UpdaterRoundRequest& req) override;
@@ -28,6 +29,7 @@ public:
 
 private:
     std::string ocr_model_name;
+    float score_threshold_ = 0.3f;
     std::vector<BAASRectangle> skill_cost_ocr_region;
 };
 

@@ -9,11 +9,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,10 +25,13 @@
 #include "BAASGlobals.h"
 #include "BAASLogger.h"
 #include "ThreadPool.h"
+#include "config/BAASStaticConfig.h"
 
 using baas::BAAS_Yolo_v8;
 using baas::BAASOCR;
 using baas::BAASLogger;
+using baas::BAASStaticConfig;
+using baas::DbNet;
 using baas::LoggerMode;
 using baas::OcrResult;
 using baas::OrtRunConfig;
@@ -35,6 +40,8 @@ using baas::PathError;
 using baas::RuntimeError;
 using baas::SharedModelCache;
 using baas::TextBlock;
+using baas::TextBox;
+using baas::TextLine;
 using baas::ValueError;
 using baas::yolo_d;
 using baas::yolo_model_type;
@@ -375,9 +382,373 @@ void test_ort_and_yolo_safety()
     }
 }
 
+class ScopedTempDir {
+public:
+    ScopedTempDir()
+    {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        root_ = std::filesystem::temp_directory_path() / ("baas_ocr_yolo_test_" + std::to_string(stamp));
+        std::filesystem::create_directories(root_);
+    }
+
+    ~ScopedTempDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(root_, ec);
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept
+    {
+        return root_;
+    }
+
+private:
+    std::filesystem::path root_;
+};
+
+std::filesystem::path find_ocr_models_dir(const char* argv0)
+{
+    std::vector<std::filesystem::path> roots;
+    roots.push_back(std::filesystem::current_path());
+    if (argv0 != nullptr && *argv0 != '\0') {
+        std::error_code ec;
+        const auto exe_path = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && exe_path.has_parent_path()) {
+            roots.push_back(exe_path.parent_path());
+        }
+    }
+
+    const std::vector<std::filesystem::path> rel_candidates = {
+            std::filesystem::path("bin") / "resource" / "ocr_models",
+            std::filesystem::path("baas-resources") / "resource" / "ocr_models",
+            std::filesystem::path("resource") / "ocr_models"
+    };
+
+    for (const auto& start : roots) {
+        std::filesystem::path cur = start;
+        for (int depth = 0; depth < 6; ++depth) {
+            for (const auto& rel : rel_candidates) {
+                const auto candidate = cur / rel;
+                if (std::filesystem::exists(candidate / "PP-OCRv6_tiny_det_infer.onnx") &&
+                    std::filesystem::exists(candidate / "PP-OCRv6_small_rec_infer.onnx") &&
+                    std::filesystem::exists(candidate / "dict_ppocr_v6_small.txt") &&
+                    std::filesystem::exists(candidate / "PP-OCRv6_small_rec_digits_infer.onnx") &&
+                    std::filesystem::exists(candidate / "dict_auto_fight_digits.txt")) {
+                    return candidate;
+                }
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) {
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return {};
+}
+
+cv::Mat make_single_line_image()
+{
+    cv::Mat img(48, 220, CV_8UC3, cv::Scalar(255, 255, 255));
+    cv::putText(
+            img,
+            "BAAS 2026",
+            cv::Point(12, 34),
+            cv::FONT_HERSHEY_SIMPLEX,
+            1.0,
+            cv::Scalar(0, 0, 0),
+            2,
+            cv::LINE_AA
+    );
+    return img;
+}
+
+cv::Mat make_document_image()
+{
+    cv::Mat img(160, 440, CV_8UC3, cv::Scalar(255, 255, 255));
+    cv::putText(
+            img,
+            "BLUE ARCHIVE 12345",
+            cv::Point(28, 96),
+            cv::FONT_HERSHEY_SIMPLEX,
+            1.0,
+            cv::Scalar(0, 0, 0),
+            2,
+            cv::LINE_AA
+    );
+    return img;
+}
+
+void configure_ocr_test_environment(
+        const std::filesystem::path& temp_root,
+        const std::filesystem::path& ocr_models_dir
+)
+{
+    const auto res_dir = temp_root / "resource";
+    std::filesystem::create_directories(res_dir);
+
+    const nlohmann::json test_static = {
+            {"ocr_model_name", {
+                    {"en-us", {
+                            {"det", "PP-OCRv6_tiny_det_infer.onnx"},
+                            {"rec", "PP-OCRv6_small_rec_infer.onnx"},
+                            {"dict", "dict_ppocr_v6_small.txt"}
+                    }},
+                    {"en-us-only-rec", {
+                            {"rec", "PP-OCRv6_small_rec_infer.onnx"},
+                            {"dict", "dict_ppocr_v6_small.txt"}
+                    }},
+                    {"en-us-empty-det", {
+                            {"det", ""},
+                            {"rec", "PP-OCRv6_small_rec_infer.onnx"},
+                            {"dict", "dict_ppocr_v6_small.txt"}
+                    }},
+                    {"auto_fight_digits", {
+                            {"rec", "PP-OCRv6_small_rec_digits_infer.onnx"},
+                            {"dict", "dict_auto_fight_digits.txt"}
+                    }}
+            }}
+    };
+
+    std::ofstream ofs(res_dir / "static.json", std::ios::binary);
+    require_true(ofs.is_open(), "failed to write temporary static.json for OCR tests");
+    ofs << test_static.dump(2);
+    ofs.close();
+
+    baas::init_path(temp_root);
+    baas::static_config = BAASStaticConfig::getStaticConfig();
+    baas::BAAS_OCR_MODEL_DIR = ocr_models_dir;
+}
+
+void test_lazy_dbnet_not_loaded_on_init_or_single_line()
+{
+    BAASOCR engine;
+    engine.update_valid_languages();
+    require_true(engine.is_valid_language("en-us"), "en-us must be a valid OCR language");
+
+    const std::vector<int> ret = engine.init({"en-us"}, -1, 2, false);
+    require_true(ret.size() == 1 && ret[0] == 1, "BAASOCR::init({en-us}) must return [1]");
+    require_true(engine.language_inited("en-us"), "en-us must be marked initialized");
+    require_true(
+            !engine.det_model_loaded("en-us"),
+            "DbNet must remain unloaded immediately after BAASOCR::init"
+    );
+
+    const cv::Mat line_img = make_single_line_image();
+    TextLine line_res;
+    engine.ocr_for_single_line("en-us", line_img, line_res);
+    require_true(!line_res.text.empty(), "ocr_for_single_line must recognize synthetic English text");
+    require_true(
+            !engine.det_model_loaded("en-us"),
+            "DbNet must remain unloaded after ocr_for_single_line"
+    );
+
+    engine.shutdown();
+}
+
+void test_lazy_dbnet_first_detection_and_concurrent_load(const std::filesystem::path& ocr_models_dir)
+{
+    // Verify DbNet configure() reset and exception-safe retry before concurrent BAASOCR check.
+    {
+        DbNet direct_db;
+        direct_db.configure(ocr_models_dir / "missing_det_model.onnx", -1, 2, false);
+        require_true(!direct_db.is_initialized(), "fresh configured DbNet must not be initialized");
+
+        bool threw_missing = false;
+        try {
+            direct_db.ensure_initialized();
+        } catch (const PathError&) {
+            threw_missing = true;
+        }
+        require_true(threw_missing, "ensure_initialized on missing DbNet path must throw PathError");
+        require_true(
+                !direct_db.is_initialized(),
+                "failed DbNet load must leave initialized flag false for retry"
+        );
+
+        direct_db.configure(ocr_models_dir / "PP-OCRv6_tiny_det_infer.onnx", -1, 2, false);
+        direct_db.ensure_initialized();
+        require_true(direct_db.is_initialized(), "DbNet retry with valid model path must succeed");
+
+        direct_db.configure(ocr_models_dir / "PP-OCRv6_tiny_det_infer.onnx", -1, 2, false);
+        require_true(!direct_db.is_initialized(), "DbNet::configure must reset initialized state");
+    }
+
+    BAASOCR engine;
+    engine.update_valid_languages();
+    const std::vector<int> ret = engine.init({"en-us"}, -1, 2, false);
+    require_true(ret.size() == 1 && ret[0] == 1, "BAASOCR::init({en-us}) must succeed");
+    require_true(!engine.det_model_loaded("en-us"), "DbNet must start unloaded before detection");
+
+    const cv::Mat doc_img = make_document_image();
+    constexpr int kWorkerCount = 6;
+    std::atomic<int> ready_count{0};
+    std::atomic<bool> start_flag{false};
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkerCount);
+
+    for (int i = 0; i < kWorkerCount; ++i) {
+        workers.emplace_back([&, i]() {
+            ready_count.fetch_add(1, std::memory_order_release);
+            while (!start_flag.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            try {
+                if (i % 2 == 0) {
+                    std::vector<TextBox> boxes;
+                    engine.get_text_boxes("en-us", doc_img, boxes);
+                    require_true(!boxes.empty(), "concurrent get_text_boxes must detect text boxes");
+                } else {
+                    OcrResult ocr_res;
+                    engine.ocr("en-us", doc_img, ocr_res);
+                    require_true(!ocr_res.textBlocks.empty(), "concurrent ocr must return text blocks");
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!first_error) {
+                    first_error = std::current_exception();
+                }
+            }
+        });
+    }
+
+    while (ready_count.load(std::memory_order_acquire) < kWorkerCount) {
+        std::this_thread::yield();
+    }
+    start_flag.store(true, std::memory_order_release);
+
+    for (auto& w : workers) {
+        w.join();
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+
+    require_true(
+            engine.det_model_loaded("en-us"),
+            "DbNet must report loaded after first concurrent get_text_boxes/ocr calls"
+    );
+    require_true(engine.release("en-us"), "releasing en-us must return true");
+    require_true(!engine.det_model_loaded("en-us"), "released language must report det_model_loaded=false");
+    engine.shutdown();
+}
+
+void test_only_rec_profile_and_runtime_guards()
+{
+    BAASOCR engine;
+    engine.update_valid_languages();
+
+    const std::vector<std::string> profiles = {"en-us-only-rec", "en-us-empty-det", "auto_fight_digits"};
+    const std::vector<int> ret = engine.init(profiles, -1, 2, false);
+    require_true(
+            ret.size() == 3 && ret[0] == 1 && ret[1] == 1 && ret[2] == 1,
+            "only_rec profiles must initialize cleanly"
+    );
+
+    const cv::Mat line_img = make_single_line_image();
+    cv::Mat digits_img(48, 160, CV_8UC3, cv::Scalar(255, 255, 255));
+    cv::putText(
+            digits_img,
+            "12345",
+            cv::Point(16, 36),
+            cv::FONT_HERSHEY_SIMPLEX,
+            1.1,
+            cv::Scalar(0, 0, 0),
+            2,
+            cv::LINE_AA
+    );
+    const cv::Mat doc_img = make_document_image();
+
+    for (const auto& lang : profiles) {
+        require_true(engine.language_inited(lang), lang + " must be initialized");
+        require_true(!engine.det_model_loaded(lang), lang + " must never load DbNet");
+
+        TextLine line_res;
+        const bool is_digits = (lang == "auto_fight_digits");
+        engine.ocr_for_single_line(
+                lang,
+                is_digits ? digits_img : line_img,
+                line_res,
+                "",
+                nullptr,
+                is_digits ? "0123456789" : ""
+        );
+        if (is_digits) {
+            require_true(
+                    line_res.text == "12345",
+                    "auto_fight_digits must accurately recognize synthetic digits, got: " + line_res.text
+            );
+        } else {
+            require_true(!line_res.text.empty(), lang + " ocr_for_single_line must recognize text");
+        }
+        require_true(!engine.det_model_loaded(lang), lang + " det_model_loaded must stay false");
+
+        bool threw_ocr = false;
+        try {
+            OcrResult ocr_res;
+            engine.ocr(lang, doc_img, ocr_res);
+        } catch (const RuntimeError&) {
+            threw_ocr = true;
+        }
+        require_true(threw_ocr, lang + " ocr() must throw RuntimeError in only_rec mode");
+
+        bool threw_boxes = false;
+        try {
+            std::vector<TextBox> boxes;
+            engine.get_text_boxes(lang, doc_img, boxes);
+        } catch (const RuntimeError&) {
+            threw_boxes = true;
+        }
+        require_true(threw_boxes, lang + " get_text_boxes() must throw RuntimeError in only_rec mode");
+    }
+
+    engine.shutdown();
+}
+
+void test_real_ocr_json_angle_net_compatibility()
+{
+    BAASOCR engine;
+    engine.update_valid_languages();
+    const std::vector<int> ret = engine.init({"en-us"}, -1, 2, false);
+    require_true(ret.size() == 1 && ret[0] == 1, "en-us init must succeed");
+
+    const cv::Mat doc_img = make_document_image();
+    OcrResult res;
+    engine.ocr("en-us", doc_img, res);
+    require_true(engine.det_model_loaded("en-us"), "DbNet must be loaded after real ocr()");
+    require_true(!res.textBlocks.empty(), "real ocr() must produce at least one TextBlock");
+
+    for (const auto& blk : res.textBlocks) {
+        require_true(blk.angleIndex == 0, "default upright angleIndex must be 0");
+        require_true(blk.angleScore == 1.0f, "default upright angleScore must be 1.0f");
+        require_true(blk.angleTime == 0.0, "default upright angleTime must be 0.0");
+    }
+
+    nlohmann::json j_out;
+    BAASOCR::ocrResult2json(res, j_out, 0b111);
+    require_true(
+            j_out.contains("text_list") && j_out["text_list"].is_array() && !j_out["text_list"].empty(),
+            "ocrResult2json(0b111) must contain non-empty text_list"
+    );
+    for (const auto& item : j_out["text_list"]) {
+        require_true(item.contains("angle_net"), "text_list entry must include angle_net when bit 0b001 is set");
+        require_true(item["angle_net"]["index"].get<int>() == 0, "angle_net.index must be 0");
+        require_true(item["angle_net"]["score"].get<double>() == 1.0, "angle_net.score must be 1.0");
+        require_true(item["angle_net"]["time"].get<double>() == 0.0, "angle_net.time must be 0");
+        require_true(item.contains("char_scores"), "text_list entry must include char_scores");
+        require_true(item.contains("position"), "text_list entry must include position");
+    }
+
+    engine.shutdown();
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     BAASLogger::set_global_mode(LoggerMode::NULL_SINK);
     baas::BAASGlobalLogger = baas::GlobalLogger::getGlobalLogger();
@@ -387,6 +758,17 @@ int main()
     test_utf8_unique_characters();
     test_ocr_instance_thread_safety_and_json();
     test_ort_and_yolo_safety();
+
+    const std::filesystem::path ocr_models_dir = find_ocr_models_dir(argc > 0 ? argv[0] : nullptr);
+    require_true(!ocr_models_dir.empty(), "failed to locate resource/ocr_models for lazy DbNet tests");
+
+    ScopedTempDir temp_dir;
+    configure_ocr_test_environment(temp_dir.path(), ocr_models_dir);
+
+    test_lazy_dbnet_not_loaded_on_init_or_single_line();
+    test_lazy_dbnet_first_detection_and_concurrent_load(ocr_models_dir);
+    test_only_rec_profile_and_runtime_guards();
+    test_real_ocr_json_angle_net_compatibility();
 
     std::cout << "OcrYoloTest PASSED all checks." << std::endl;
     return 0;

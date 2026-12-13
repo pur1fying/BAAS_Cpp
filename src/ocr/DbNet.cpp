@@ -94,6 +94,9 @@ void DbNet::configure(
         bool enable_cpu_memory_arena
 )
 {
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    runner_.reset();
+    initialized_.store(false, std::memory_order_release);
     modelPath = model_path;
     run_config_.gpu_id = gpu_id;
     run_config_.num_thread = num_thread;
@@ -102,28 +105,49 @@ void DbNet::configure(
 
 void DbNet::set_gpu_id(int gpu_id)
 {
+    std::lock_guard<std::mutex> lock(init_mutex_);
     run_config_.gpu_id = gpu_id;
 }
 
 void DbNet::set_num_thread(int num_thread)
 {
+    std::lock_guard<std::mutex> lock(init_mutex_);
     run_config_.num_thread = num_thread;
 }
 
 void DbNet::set_cpu_memory_arena(bool state)
 {
+    std::lock_guard<std::mutex> lock(init_mutex_);
     run_config_.enable_cpu_memory_arena = state;
+}
+
+void DbNet::ensure_initialized() const
+{
+    if (initialized_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    if (initialized_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Load the ONNX session on first detection call; if loading throws, initialized_ stays false for retry.
+    runner_.load_session(modelPath, run_config_);
+    initialized_.store(true, std::memory_order_release);
 }
 
 void DbNet::initModel()
 {
-    initModel(modelPath);
+    ensure_initialized();
 }
 
 void DbNet::initModel(const std::filesystem::path& path)
 {
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    runner_.reset();
+    initialized_.store(false, std::memory_order_release);
     modelPath = path;
-    runner_.load_session(path, run_config_);
+    runner_.load_session(modelPath, run_config_);
+    initialized_.store(true, std::memory_order_release);
 }
 
 std::vector<TextBox> DbNet::getTextBoxes(
@@ -134,6 +158,8 @@ std::vector<TextBox> DbNet::getTextBoxes(
         float unClipRatio
 ) const
 {
+    ensure_initialized();
+
     cv::Mat srcResize;
     cv::resize(src, srcResize, cv::Size(s.dstWidth, s.dstHeight));
     std::vector<float> inputTensorValues = substractMeanNormalize(srcResize, meanValues, normValues);

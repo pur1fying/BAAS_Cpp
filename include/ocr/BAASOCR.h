@@ -14,7 +14,6 @@
 
 #include "BAASLogger.h"
 #include "ThreadPool.h"
-#include "ocr/AngleNet.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
 #include "ocr/OcrLite.h"
@@ -46,6 +45,8 @@ public:
     [[nodiscard]] bool is_valid_language(const std::string& language) const;
 
     [[nodiscard]] bool language_inited(const std::string& language) const;
+
+    [[nodiscard]] bool det_model_loaded(const std::string& language) const;
 
     std::vector<int> init(
             const std::vector<std::string>& languages,
@@ -98,8 +99,6 @@ public:
 
 private:
     struct PendingModelBatch {
-        std::vector<std::shared_ptr<DbNet>> db_nets;
-        std::vector<std::shared_ptr<AngleNet>> angle_nets;
         std::vector<std::shared_ptr<CrnnNet>> crnn_nets;
     };
 
@@ -121,7 +120,6 @@ private:
     std::vector<std::string> valid_languages_;
     std::map<std::string, std::unique_ptr<OcrLite>> ocr_map_;
     SharedModelCache<DbNet> db_cache_;
-    SharedModelCache<AngleNet> angle_cache_;
     SharedModelCache<CrnnNet> crnn_cache_;
     std::unique_ptr<ThreadPool> pool_;
     bool thread_pool_enabled_ = false;

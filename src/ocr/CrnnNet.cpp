@@ -266,8 +266,6 @@ std::vector<TextLine> CrnnNet::getTextLines(
     const auto size = partImg.size();
     std::vector<TextLine> textLines(size);
     for (std::size_t i = 0; i < size; ++i) {
-        cv::flip(partImg[i], partImg[i], 1);
-        cv::flip(partImg[i], partImg[i], 1);
         const double startCrnnTime = getCurrentTime();
         TextLine textLine = getTextLine(partImg[i]);
         textLine.time = getCurrentTime() - startCrnnTime;
@@ -286,8 +284,6 @@ std::vector<TextLine> CrnnNet::getTextLines(
     std::vector<std::size_t> enabledIndexes;
     getTextIndexes(candidates, enabledIndexes);
     for (std::size_t i = 0; i < size; ++i) {
-        cv::flip(partImg[i], partImg[i], 1);
-        cv::flip(partImg[i], partImg[i], 1);
         const double startCrnnTime = getCurrentTime();
         TextLine textLine = getTextLine(partImg[i], enabledIndexes);
         textLine.time = getCurrentTime() - startCrnnTime;

@@ -62,6 +62,7 @@ def main():
         assert '"Missing"' not in before
         assert '"second", "first"' in before, "Class line order must be retained"
         assert '{"JP.ja-jp", {' in before
+        assert '.skill_cost_score_threshold = 0.3f,' in before, "Default skill_cost_score_threshold must be 0.3f"
         module.generate(static_path, images, models, output)
         assert output.read_text(encoding="utf-8") == before, "Generation must be deterministic"
         for metadata in (static_path, index_path):
@@ -79,6 +80,7 @@ def main():
 
         # Shared image groups populate all 5 server/language profiles and merge localized overrides.
         static["server_language_choice"]["Global"] = ["en-us", "zh-tw", "ko-kr"]
+        static["BAAS"]["auto_fight"]["Skill"]["slot"]["cost_ocr"]["score_threshold"] = 0.95
         static_path.write_text(json.dumps(static), encoding="utf-8")
         shared_profile = images / "shared"
         (shared_profile / "image_info").mkdir(parents=True)
@@ -92,6 +94,7 @@ def main():
         for expected_profile in ("CN.zh-cn", "JP.ja-jp", "Global.en-us", "Global.zh-tw", "Global.ko-kr"):
             assert f'"{expected_profile}"' in with_shared, expected_profile
         assert with_shared.count('{"Ako", {{"active"}, {}}}') == 5
+        assert '.skill_cost_score_threshold = 0.95f,' in with_shared, "Explicit cost_ocr.score_threshold must propagate"
     # Frozen behavioral evidence stays untouched, including its recorded digest.
     for folder in ("base_oracle", "condition_base_oracle", "workflow_base_oracle"):
         for provenance in (root / "tests/auto_fight_workflow" / folder).glob("*.provenance.json"):

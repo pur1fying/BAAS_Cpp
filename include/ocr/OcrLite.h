@@ -11,7 +11,6 @@
 
 #include "BAASLogger.h"
 #include "ThreadPool.h"
-#include "ocr/AngleNet.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
 #include "ocr/OcrStruct.h"
@@ -25,15 +24,16 @@ public:
 
     void set_nets(
             std::shared_ptr<DbNet> db_net,
-            std::shared_ptr<AngleNet> angle_net,
             std::shared_ptr<CrnnNet> crnn_net
     );
 
     void release_nets() noexcept;
 
-    [[nodiscard]] std::string db_model_key() const;
+    [[nodiscard]] bool has_db_net() const noexcept;
 
-    [[nodiscard]] std::string angle_model_key() const;
+    [[nodiscard]] bool is_db_net_loaded() const noexcept;
+
+    [[nodiscard]] std::string db_model_key() const;
 
     [[nodiscard]] std::string crnn_model_key() const;
 
@@ -94,10 +94,10 @@ public:
     float boxScoreThresh = 0.5f;
     float boxThresh = 0.3f;
     const float unClipRatio = 1.6f;
-    const bool doAngle = true;
-    const int flagDoAngle = 1;
-    const bool mostAngle = true;
-    const int flagMostAngle = 1;
+    const bool doAngle = false;
+    const int flagDoAngle = 0;
+    const bool mostAngle = false;
+    const int flagMostAngle = 0;
 
 private:
     [[nodiscard]] std::vector<cv::Mat> getPartImages(
@@ -112,14 +112,11 @@ private:
             float box_score_thresh,
             float box_thresh,
             float un_clip_ratio,
-            bool do_angle,
-            bool most_angle,
             const std::vector<std::string>& candidates,
             ThreadPool* pool
     ) const;
 
     std::shared_ptr<DbNet> dbNet;
-    std::shared_ptr<AngleNet> angleNet;
     std::shared_ptr<CrnnNet> crnnNet;
 };
 

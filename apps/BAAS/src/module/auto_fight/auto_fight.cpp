@@ -212,7 +212,8 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     updaters_.push_back(std::make_unique<SkillCostUpdater>(
             logger,
             workflow_resources().skill_cost_regions,
-            workflow_resources().skill_cost_ocr_model));
+            workflow_resources().skill_cost_ocr_model,
+            workflow_resources().skill_cost_score_threshold));
     d_updater_map["skill_cost"] = 1ULL << 3;
 
     // BIT [ 4 ]: acceleration phase

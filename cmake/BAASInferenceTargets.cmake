@@ -36,7 +36,6 @@ endif()
 add_library(
         BAAS_ocr_engine
         STATIC
-        "${BAAS_PROJECT_PATH}/src/ocr/AngleNet.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/BAASOCR.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/CrnnNet.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr/DbNet.cpp"

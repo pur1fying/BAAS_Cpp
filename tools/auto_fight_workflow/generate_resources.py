@@ -140,6 +140,7 @@ def generate(static_path, image_root, model_root, output):
         f'        .ocr_models = {sequence(sorted(static["ocr_model_name"]))},',
         '        .skill_cost_regions = {' + ', '.join(rectangle(r) for r in fight['Skill']['slot']['cost_ocr']['regions']) + '},',
         f'        .skill_cost_ocr_model = {quoted(fight["Skill"]["slot"]["cost_ocr"]["model_name"])},',
+        f'        .skill_cost_score_threshold = {float(fight["Skill"]["slot"]["cost_ocr"].get("score_threshold", 0.3)):.6g}f,',
         '        .boss_health = {',
         f'            .current_region = {rectangle(health["current_ocr_region"])},',
         f'            .max_region = {rectangle(health["max_ocr_region"])},',
