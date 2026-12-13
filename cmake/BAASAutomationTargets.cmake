@@ -49,6 +49,7 @@ set(
         "${BAAS_PROJECT_PATH}/src/device/control/BaseControl.cpp"
         "${BAAS_PROJECT_PATH}/src/device/control/NemuControl.cpp"
         "${BAAS_PROJECT_PATH}/src/device/screenshot/AdbScreenshot.cpp"
+        "${BAAS_PROJECT_PATH}/src/device/screenshot/BAASPacedFrameStream.cpp"
         "${BAAS_PROJECT_PATH}/src/device/screenshot/BAASScreenshot.cpp"
         "${BAAS_PROJECT_PATH}/src/device/screenshot/BaseScreenshot.cpp"
         "${BAAS_PROJECT_PATH}/src/device/screenshot/LDOpenGLScreenshot.cpp"
@@ -122,18 +123,20 @@ if(TARGET_OS_NAME STREQUAL "Windows")
 endif()
 
 # Layer 3: BAAS session host owning Config, Connection, Screenshot, Control, and FeatureCache.
-add_library(
-        BAAS_runtime
-        STATIC
-        "${BAAS_PROJECT_PATH}/src/BAAS.cpp"
-)
-add_library(BAAS::Runtime ALIAS BAAS_runtime)
-_baas_apply_common_compile_options(BAAS_runtime)
-target_link_libraries(
-        BAAS_runtime
-        PUBLIC
-        BAAS::Device
-        BAAS::Feature
-        BAAS::Procedure
-        BAAS::OcrEngine
-)
+if(TARGET BAAS::OcrEngine)
+    add_library(
+            BAAS_runtime
+            STATIC
+            "${BAAS_PROJECT_PATH}/src/BAAS.cpp"
+    )
+    add_library(BAAS::Runtime ALIAS BAAS_runtime)
+    _baas_apply_common_compile_options(BAAS_runtime)
+    target_link_libraries(
+            BAAS_runtime
+            PUBLIC
+            BAAS::Device
+            BAAS::Feature
+            BAAS::Procedure
+            BAAS::OcrEngine
+    )
+endif()

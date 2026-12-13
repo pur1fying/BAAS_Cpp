@@ -138,6 +138,17 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-benchmarks/generators/conan_toolchain.cmake"
       }
+    },
+    {
+      "name": "conan-windows-msvc-release-tools",
+      "displayName": "Conan Windows MSVC Release Battle Tools",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/conan-windows-msvc-release-tools",
+      "cacheVariables": {
+        "BUILD_BAAS_TOOLS": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-baas/generators/conan_toolchain.cmake"
+      }
     }
   ],
   "buildPresets": [
@@ -188,6 +199,11 @@
       "name": "conan-windows-msvc-release-benchmarks",
       "configurePreset": "conan-windows-msvc-release-benchmarks",
       "targets": ["baas_skill_name_benchmark", "baas_nemu_convert_benchmark"]
+    },
+    {
+      "name": "conan-windows-msvc-release-tools",
+      "configurePreset": "conan-windows-msvc-release-tools",
+      "targets": ["baas_screenshot_bench", "baas_battle_collector"]
     }
   ],
   "testPresets": [

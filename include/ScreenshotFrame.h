@@ -35,6 +35,10 @@ public:
 
     [[nodiscard]] std::size_t idle_count() const;
 
+    [[nodiscard]] std::size_t max_idle() const;
+
+    void set_max_idle(std::size_t max_idle_buffers);
+
     void clear();
 
 private:

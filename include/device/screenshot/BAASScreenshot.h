@@ -76,6 +76,10 @@ public:
         return *canonical_pool_;
     }
 
+    void set_native_pool_capacity(std::size_t max_idle_buffers);
+
+    void set_canonical_pool_capacity(std::size_t max_idle_buffers);
+
 private:
     std::unique_ptr<BaseScreenshot> screenshot_instance;
     std::string screenshot_method;

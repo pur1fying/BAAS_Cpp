@@ -133,6 +133,21 @@ std::size_t FramePool::idle_count() const
     return state_->idle.size();
 }
 
+std::size_t FramePool::max_idle() const
+{
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->max_idle;
+}
+
+void FramePool::set_max_idle(std::size_t max_idle_buffers)
+{
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->max_idle = (std::max)(std::size_t(1), max_idle_buffers);
+    if (state_->idle.size() > state_->max_idle) {
+        state_->idle.resize(state_->max_idle);
+    }
+}
+
 void FramePool::clear()
 {
     std::lock_guard<std::mutex> lock(state_->mutex);

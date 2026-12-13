@@ -21,6 +21,7 @@
 #include "device/NemuPixelConvert.h"
 #include "device/utils.h"
 #include "utils/BAASStringUtil.h"
+#include "utils/BAASWaitTimer.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -64,57 +65,6 @@ using nemuInputEventKeyUp = int (*)(
         int,
         int
 );
-
-class HighResWaitTimer {
-public:
-    HighResWaitTimer() noexcept
-    {
-#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-        timer_ = CreateWaitableTimerExW(
-                nullptr,
-                nullptr,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS
-        );
-#endif
-    }
-
-    ~HighResWaitTimer() noexcept
-    {
-        if (timer_ != nullptr) {
-            CloseHandle(timer_);
-            timer_ = nullptr;
-        }
-    }
-
-    HighResWaitTimer(const HighResWaitTimer&) = delete;
-    HighResWaitTimer& operator=(const HighResWaitTimer&) = delete;
-
-    void wait_until(std::chrono::steady_clock::time_point deadline) const
-    {
-        const auto now = std::chrono::steady_clock::now();
-        if (deadline <= now) {
-            return;
-        }
-        if (timer_ == nullptr) {
-            std::this_thread::sleep_until(deadline);
-            return;
-        }
-        const auto remaining_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        const LONGLONG ticks_100ns = (std::max)(LONGLONG(1), static_cast<LONGLONG>(remaining_ns / 100LL));
-        LARGE_INTEGER due_time;
-        due_time.QuadPart = -ticks_100ns;
-        if (SetWaitableTimer(timer_, &due_time, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(timer_, INFINITE);
-            return;
-        }
-        std::this_thread::sleep_until(deadline);
-    }
-
-private:
-    HANDLE timer_ = nullptr;
-};
 
 [[nodiscard]] std::wstring utf8_to_wstring(const std::string& input)
 {
@@ -540,7 +490,7 @@ void BAASNemu::long_click(
         double duration
 )
 {
-    HighResWaitTimer timer;
+    BAASWaitTimer timer;
     std::lock_guard<std::mutex> lock(ipc_mtx_);
     down_locked(x, y);
     if (duration > 0.0) {
@@ -579,7 +529,7 @@ void BAASNemu::swipe(
             ? std::chrono::nanoseconds(static_cast<long long>(step_duration * 1e9))
             : std::chrono::nanoseconds(0);
 
-    HighResWaitTimer timer;
+    BAASWaitTimer timer;
     std::lock_guard<std::mutex> lock(ipc_mtx_);
     auto next_deadline = std::chrono::steady_clock::now();
     down_locked(start_x, start_y);

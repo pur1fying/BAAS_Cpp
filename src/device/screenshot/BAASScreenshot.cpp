@@ -131,6 +131,18 @@ void BAASScreenshot::set_interval(double value) noexcept
     }
 }
 
+void BAASScreenshot::set_native_pool_capacity(std::size_t max_idle_buffers)
+{
+    native_pool_.set_max_idle(max_idle_buffers);
+}
+
+void BAASScreenshot::set_canonical_pool_capacity(std::size_t max_idle_buffers)
+{
+    if (canonical_pool_ != nullptr) {
+        canonical_pool_->set_max_idle(max_idle_buffers);
+    }
+}
+
 void BAASScreenshot::exit()
 {
     if (screenshot_instance != nullptr && !exited_) {

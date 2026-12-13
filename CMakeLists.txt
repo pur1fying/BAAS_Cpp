@@ -76,6 +76,7 @@ option(BUILD_BAAS_OCR                    "Build the OCR server app"             
 option(BUILD_TESTING                     "Build BAAS CTest unit tests"                              OFF)
 option(BUILD_BAAS_BENCHMARKS             "Build Google Benchmark suites"                            OFF)
 option(BUILD_BAAS_NMS_BENCHMARK          "Build BAAS vs OpenCV dnn NMS Google Benchmark executable" OFF)
+option(BUILD_BAAS_TOOLS                  "Build standalone battle recording and screenshot CLI tools" OFF)
 option(BUILD_BAAS_DEV_TOOLS              "Build developer image extraction utilities in BAAS_APP"   OFF)
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan"  OFF)
 option(BAAS_BUILD_WASM                   "Build Contract C WASM authoring module"                   OFF)
@@ -125,6 +126,10 @@ if(BUILD_TESTING)
     baas_request_dependencies(opencv nlohmann_json spdlog simdutf onnxruntime)
 endif()
 
+if(BUILD_BAAS_TOOLS)
+    baas_request_dependencies(opencv nlohmann_json spdlog simdutf)
+endif()
+
 if(TARGET_OS_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM AND NOT BUILD_APP_BAAS AND NOT BUILD_BAAS_OCR)
     if(BAAS_WORKFLOW_JSON_INCLUDE_DIR)
         add_library(BAAS_workflow_json INTERFACE)
@@ -158,7 +163,7 @@ else()
     baas_load_requested_dependencies()
 endif()
 
-if(BUILD_TESTING AND NOT TARGET BAAS::FFmpeg)
+if((BUILD_TESTING OR BUILD_BAAS_TOOLS) AND NOT TARGET BAAS::FFmpeg)
     find_package(baas-ffmpeg CONFIG QUIET)
 endif()
 
@@ -167,17 +172,21 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/NmsBenchmark.cmake")
 
-if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS)
+if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS OR BUILD_BAAS_TOOLS)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInfraTargets.cmake")
+endif()
+
+if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInferenceTargets.cmake")
 endif()
 
-if(BUILD_APP_BAAS OR ((BUILD_TESTING OR BUILD_BAAS_BENCHMARKS) AND NOT TARGET_OS_NAME STREQUAL "Android"))
+if(BUILD_APP_BAAS OR ((BUILD_TESTING OR BUILD_BAAS_BENCHMARKS OR BUILD_BAAS_TOOLS) AND NOT TARGET_OS_NAME STREQUAL "Android"))
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAutomationTargets.cmake")
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/SkillNameBenchmark.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/NemuConvertBenchmark.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/BattleTools.cmake")
 
 if(BUILD_APP_BAAS OR BAAS_BUILD_WASM)
     include("${CMAKE_CURRENT_LIST_DIR}/apps/BAAS/cmake/AutoFightWorkflow.cmake")
@@ -203,6 +212,7 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_subdirectory(tests/feature)
     add_subdirectory(tests/procedure)
     add_subdirectory(tests/stage3)
+    add_subdirectory(tests/recorder)
 endif()
 
 baas_install_required_runtime_resources()
