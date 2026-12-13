@@ -48,7 +48,9 @@ MANDATORY_CROSS_PLATFORM_OPS: dict[tuple[str, int], set[str]] = {
     ("com.ms.internal.nhwc", 1): {"GlobalAveragePool"},
     ("com.ms.internal.nhwc", 11): {"AveragePool"},
     ("com.ms.internal.nhwc", 12): {"MaxPool"},
-    ("com.microsoft", 1): {"NhwcFusedConv"},
+    # Include non-NCHWc ARM64 ConvActivationFusion (`FusedConv`) and `FusedMatMul`
+    # alongside `NhwcFusedConv`, since x86_64 CPU probing uses NCHWc instead.
+    ("com.microsoft", 1): {"FusedConv", "FusedMatMul", "NhwcFusedConv"},
 }
 
 FALLBACK_CPU_OPTIMIZER_OPS: dict[tuple[str, int], set[str]] = {

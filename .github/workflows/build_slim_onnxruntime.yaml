@@ -197,6 +197,8 @@ jobs:
       - name: Build Reduced-Ops ONNX Runtime (Windows CPU)
         shell: pwsh
         run: |
+          $gitPatch = (Resolve-Path "C:\Program Files\Git\usr\bin\patch.exe").Path -replace '\\', '/'
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike '*Strawberry*') }) -join ';'
           $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
@@ -210,7 +212,9 @@ jobs:
             --compile_no_warning_as_error `
             --cmake_generator Ninja `
             --skip_submodule_sync `
-            --cmake_extra_defines "onnxruntime_BUILD_UNIT_TESTS=OFF"
+            --cmake_extra_defines `
+              "onnxruntime_BUILD_UNIT_TESTS=OFF" `
+              "Patch_EXECUTABLE=$gitPatch"
 
       - name: Smoke Test & Package Slim ORT
         shell: pwsh
@@ -301,6 +305,8 @@ jobs:
       - name: Build Reduced-Ops ONNX Runtime (Windows CUDA)
         shell: pwsh
         run: |
+          $gitPatch = (Resolve-Path "C:\Program Files\Git\usr\bin\patch.exe").Path -replace '\\', '/'
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike '*Strawberry*') }) -join ';'
           $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
@@ -322,6 +328,7 @@ jobs:
             --skip_submodule_sync `
             --cmake_extra_defines `
               "onnxruntime_BUILD_UNIT_TESTS=OFF" `
+              "Patch_EXECUTABLE=$gitPatch" `
               "CMAKE_CUDA_COMPILER=C:/baas-cuda/bin/nvcc.exe" `
               "CMAKE_CUDA_ARCHITECTURES=${{ needs.plan.outputs.cuda_architectures }}" `
               "CUDAToolkit_ROOT=C:/baas-cuda"
