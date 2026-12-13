@@ -240,7 +240,7 @@ jobs:
     name: Build Slim ORT (Windows x64 CUDA)
     needs: plan
     runs-on: windows-2022
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Checkout BAAS_Cpp
         uses: actions/checkout@v4
@@ -328,6 +328,15 @@ jobs:
             --skip_submodule_sync `
             --cmake_extra_defines `
               "onnxruntime_BUILD_UNIT_TESTS=OFF" `
+              "onnxruntime_DISABLE_GENERATION_OPS=ON" `
+              "onnxruntime_USE_FLASH_ATTENTION=OFF" `
+              "onnxruntime_USE_MEMORY_EFFICIENT_ATTENTION=OFF" `
+              "onnxruntime_USE_TRT_FUSED_ATTENTION=OFF" `
+              "onnxruntime_USE_FP4_QMOE=OFF" `
+              "onnxruntime_USE_FPA_INTB_GEMM=OFF" `
+              "onnxruntime_USE_INT4_KV_CACHE=OFF" `
+              "onnxruntime_USE_FP8_KV_CACHE=OFF" `
+              "onnxruntime_CUDA_FATBIN_COMPRESS_SIZE=ON" `
               "Patch_EXECUTABLE=$gitPatch" `
               "CMAKE_CUDA_COMPILER=C:/baas-cuda/bin/nvcc.exe" `
               "CMAKE_CUDA_ARCHITECTURES=${{ needs.plan.outputs.cuda_architectures }}" `
