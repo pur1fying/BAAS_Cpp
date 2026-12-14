@@ -33,6 +33,11 @@ on:
         required: true
         type: boolean
         default: false
+      force_rebuild:
+        description: 'Bypass cached platform prebuilt archives and force a full rebuild'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -47,6 +52,11 @@ env:
   DEFAULT_ORT_TAG: 'v1.32.0'
   DEFAULT_PKG_VER: '1.32.0-slim1'
   DEFAULT_CUDA_ARCHS: '61-real;75-real;86-real;89'
+  CUDA_VERSION: '12.8.1'
+  CUDNN_VERSION: '9.8.0'
+  CCACHE_COMPILERCHECK: 'content'
+  CCACHE_SLOPPINESS: 'pch_defines,time_macros,include_file_mtime,include_file_ctime'
+  CCACHE_NOHASHDIR: 'true'
 
 jobs:
   plan:
@@ -57,9 +67,12 @@ jobs:
       package_version: ${{ steps.meta.outputs.package_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       cuda_architectures: ${{ steps.meta.outputs.cuda_architectures }}
+      cuda_archs_key: ${{ steps.meta.outputs.cuda_archs_key }}
       rescan_models: ${{ steps.meta.outputs.rescan_models }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
       open_recipe_pr: ${{ steps.meta.outputs.open_recipe_pr }}
+      force_rebuild: ${{ steps.meta.outputs.force_rebuild }}
+      ops_hash: ${{ steps.ops.outputs.ops_hash }}
     steps:
       - name: Checkout BAAS_Cpp
         uses: actions/checkout@v4
@@ -73,17 +86,21 @@ jobs:
           ORT_TAG="${{ inputs.ort_tag || env.DEFAULT_ORT_TAG }}"
           PKG_VER="${{ inputs.package_version || env.DEFAULT_PKG_VER }}"
           CUDA_ARCHS="${{ inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHS }}"
+          CUDA_ARCHS_KEY="$(printf '%s' "${CUDA_ARCHS}" | tr '; ' '__' | tr -cd 'A-Za-z0-9_.-')"
           RESCAN="${{ inputs.rescan_models }}"
           PUBLISH="${{ inputs.publish_release }}"
           OPEN_PR="${{ inputs.open_recipe_pr }}"
+          FORCE_REBUILD="${{ inputs.force_rebuild == true }}"
           echo "ort_tag=${ORT_TAG}" >> "$GITHUB_OUTPUT"
           echo "package_version=${PKG_VER}" >> "$GITHUB_OUTPUT"
           echo "release_tag=prebuilt-ort-${PKG_VER}" >> "$GITHUB_OUTPUT"
           echo "cuda_architectures=${CUDA_ARCHS}" >> "$GITHUB_OUTPUT"
+          echo "cuda_archs_key=${CUDA_ARCHS_KEY}" >> "$GITHUB_OUTPUT"
           echo "rescan_models=${RESCAN}" >> "$GITHUB_OUTPUT"
           echo "publish_release=${PUBLISH}" >> "$GITHUB_OUTPUT"
           echo "open_recipe_pr=${OPEN_PR}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ort_tag=${ORT_TAG} package_version=${PKG_VER} release_tag=prebuilt-ort-${PKG_VER} cuda_architectures=${CUDA_ARCHS} rescan_models=${RESCAN} publish=${PUBLISH} open_recipe_pr=${OPEN_PR}"
+          echo "force_rebuild=${FORCE_REBUILD}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ort_tag=${ORT_TAG} package_version=${PKG_VER} release_tag=prebuilt-ort-${PKG_VER} cuda_architectures=${CUDA_ARCHS} rescan_models=${RESCAN} publish=${PUBLISH} open_recipe_pr=${OPEN_PR} force_rebuild=${FORCE_REBUILD}"
 
       - name: Setup Python
         if: ${{ steps.meta.outputs.rescan_models == 'true' }}
@@ -129,7 +146,11 @@ jobs:
           cp deploy/conan/recipes/baas-onnxruntime/required_operators.config dist/ops/required_operators.config
 
       - name: Print Effective Operator Config
+        id: ops
         run: |
+          OPS_HASH="$(sha256sum dist/ops/required_operators.config | awk '{print substr($1, 1, 16)}')"
+          echo "ops_hash=${OPS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "Effective required_operators.config SHA-256 prefix: ${OPS_HASH}"
           cat dist/ops/required_operators.config
 
       - name: Upload Effective Operator Config
@@ -151,29 +172,61 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Restore Cached Slim ORT Archive (Windows x64 CPU)
+        id: pkg-cache
+        if: ${{ needs.plan.outputs.force_rebuild != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: dist/ort
+          key: slim-ort-pkg-r1-win-x64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.package_version }}-${{ needs.plan.outputs.ops_hash }}-${{ hashFiles('deploy/conan/scripts/verify_and_package_slim_ort.py', 'resources.lock.json', 'resource/static.json') }}
+
+      - name: Report Archive Cache Hit (Windows x64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          Write-Host "Exact Slim ORT archive cache hit; skipping upstream ORT compilation."
+          Get-ChildItem dist/ort
+
       - name: Setup Python
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Setup MSVC x64 Developer Environment
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: TheMrMilchmann/setup-msvc-dev@v3
         with:
           arch: x64
 
+      - name: Setup ccache (Windows x64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: ccache
+          install: binary
+          max-size: 400M
+          key: slim-ort-win-x64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.ops_hash }}
+          restore-keys: |
+            slim-ort-win-x64-${{ needs.plan.outputs.ort_tag }}
+            slim-ort-win-x64
+
       - name: Install Build Python Dependencies
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           python -m pip install ninja flatbuffers numpy packaging pyyaml
 
       - name: Cache Locked OCR & YOLO Models
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/build/baas-resource-downloads
           key: baas-res-dl-win-${{ hashFiles('resources.lock.json') }}
 
       - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python scripts/fetch_resources.py `
@@ -184,21 +237,25 @@ jobs:
             --resource yolo_models
 
       - name: Download Effective Operator Config
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: slim-ort-ops-config
           path: build/ops
 
       - name: Checkout Upstream ONNX Runtime
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           git clone --depth 1 --branch ${{ needs.plan.outputs.ort_tag }} https://github.com/microsoft/onnxruntime.git C:\ort-src
 
       - name: Build Reduced-Ops ONNX Runtime (Windows CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $gitPatch = (Resolve-Path "C:\Program Files\Git\usr\bin\patch.exe").Path -replace '\\', '/'
           $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike '*Strawberry*') }) -join ';'
+          ccache --version
           $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
@@ -210,6 +267,8 @@ jobs:
             --include_ops_by_config "$opsConfig" `
             --enable_reduced_operator_type_support `
             --compile_no_warning_as_error `
+            --use_cache `
+            --cache_tool ccache `
             --cmake_generator Ninja `
             --skip_submodule_sync `
             --cmake_extra_defines `
@@ -217,6 +276,7 @@ jobs:
               "Patch_EXECUTABLE=$gitPatch"
 
       - name: Smoke Test & Package Slim ORT
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python deploy/conan/scripts/verify_and_package_slim_ort.py `
@@ -247,41 +307,84 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Restore Cached Slim ORT Archive (Windows x64 CUDA)
+        id: pkg-cache
+        if: ${{ needs.plan.outputs.force_rebuild != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: dist/ort
+          key: slim-ort-pkg-r1-win-x64-cuda-${{ env.CUDA_VERSION }}-${{ env.CUDNN_VERSION }}-${{ needs.plan.outputs.cuda_archs_key }}-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.package_version }}-${{ needs.plan.outputs.ops_hash }}-${{ hashFiles('deploy/conan/scripts/verify_and_package_slim_ort.py', 'deploy/conan/scripts/setup_windows_cuda_sysroot.py', 'resources.lock.json', 'resource/static.json') }}
+
+      - name: Report Archive Cache Hit (Windows x64 CUDA)
+        if: steps.pkg-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          Write-Host "Exact Slim ORT CUDA archive cache hit; skipping CUDA sysroot and upstream ORT compilation."
+          Get-ChildItem dist/ort
+
       - name: Setup Python
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Setup MSVC x64 Developer Environment
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: TheMrMilchmann/setup-msvc-dev@v3
         with:
           arch: x64
 
       - name: Install Build Python Dependencies
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           python -m pip install ninja flatbuffers numpy packaging pyyaml
 
+      - name: Cache Minimal CUDA + cuDNN Sysroot
+        id: cuda-sysroot-cache
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\baas-cuda
+            C:\baas-cudnn
+          key: baas-cuda-sysroot-v1-${{ env.CUDA_VERSION }}-${{ env.CUDNN_VERSION }}-${{ hashFiles('deploy/conan/scripts/setup_windows_cuda_sysroot.py') }}
+
       - name: Assemble Minimal CUDA 12.8.1 + cuDNN 9.8.0 Sysroot
+        if: steps.pkg-cache.outputs.cache-hit != 'true' && steps.cuda-sysroot-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python deploy/conan/scripts/setup_windows_cuda_sysroot.py `
-            --cuda-version 12.8.1 `
-            --cudnn-version 9.8.0 `
+            --cuda-version ${{ env.CUDA_VERSION }} `
+            --cudnn-version ${{ env.CUDNN_VERSION }} `
             --cuda-root C:\baas-cuda `
             --cudnn-root C:\baas-cudnn `
             --tmp-dir C:\baas-cuda-tmp
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue C:\baas-cuda-tmp
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}}
 
+      - name: Setup ccache (Windows x64 CUDA)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: ccache
+          install: binary
+          max-size: 700M
+          key: slim-ort-win-x64-cuda-${{ env.CUDA_VERSION }}-${{ needs.plan.outputs.cuda_archs_key }}-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.ops_hash }}
+          restore-keys: |
+            slim-ort-win-x64-cuda-${{ env.CUDA_VERSION }}-${{ needs.plan.outputs.ort_tag }}
+            slim-ort-win-x64-cuda-${{ env.CUDA_VERSION }}
+
       - name: Cache Locked OCR & YOLO Models
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/build/baas-resource-downloads
           key: baas-res-dl-win-${{ hashFiles('resources.lock.json') }}
 
       - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python scripts/fetch_resources.py `
@@ -292,21 +395,25 @@ jobs:
             --resource yolo_models
 
       - name: Download Effective Operator Config
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: slim-ort-ops-config
           path: build/ops
 
       - name: Checkout Upstream ONNX Runtime
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           git clone --depth 1 --branch ${{ needs.plan.outputs.ort_tag }} https://github.com/microsoft/onnxruntime.git C:\ort-src
 
       - name: Build Reduced-Ops ONNX Runtime (Windows CUDA)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $gitPatch = (Resolve-Path "C:\Program Files\Git\usr\bin\patch.exe").Path -replace '\\', '/'
           $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notlike '*Strawberry*') }) -join ';'
+          ccache --version
           $opsConfig = (Resolve-Path "build/ops/required_operators.config").Path
           python C:\ort-src\tools\ci_build\build.py `
             --build_dir C:\ort-build `
@@ -324,6 +431,8 @@ jobs:
             --include_ops_by_config "$opsConfig" `
             --enable_reduced_operator_type_support `
             --compile_no_warning_as_error `
+            --use_cache `
+            --cache_tool ccache `
             --cmake_generator Ninja `
             --skip_submodule_sync `
             --cmake_extra_defines `
@@ -343,6 +452,7 @@ jobs:
               "CUDAToolkit_ROOT=C:/baas-cuda"
 
       - name: Smoke Test & Package Slim ORT (CUDA)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           python deploy/conan/scripts/verify_and_package_slim_ort.py `
@@ -373,7 +483,22 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Restore Cached Slim ORT Archive (Linux x64 CPU)
+        id: pkg-cache
+        if: ${{ needs.plan.outputs.force_rebuild != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: dist/ort
+          key: slim-ort-pkg-r1-linux-x64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.package_version }}-${{ needs.plan.outputs.ops_hash }}-${{ hashFiles('deploy/conan/scripts/verify_and_package_slim_ort.py', 'resources.lock.json', 'resource/static.json') }}
+
+      - name: Report Archive Cache Hit (Linux x64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit == 'true'
+        run: |
+          echo "Exact Slim ORT archive cache hit; skipping upstream ORT compilation."
+          ls -lh dist/ort
+
       - name: Install Toolchain
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -382,23 +507,39 @@ jobs:
             gcc-13 \
             ninja-build
 
+      - name: Setup ccache (Linux x64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: ccache
+          install: binary
+          max-size: 400M
+          key: slim-ort-linux-x64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.ops_hash }}
+          restore-keys: |
+            slim-ort-linux-x64-${{ needs.plan.outputs.ort_tag }}
+            slim-ort-linux-x64
+
       - name: Setup Python
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install Build Python Dependencies
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install flatbuffers numpy packaging pyyaml
 
       - name: Cache Locked OCR & YOLO Models
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/build/baas-resource-downloads
           key: baas-res-dl-desktop-linux-${{ hashFiles('resources.lock.json') }}
 
       - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python scripts/fetch_resources.py \
             --lock resources.lock.json \
@@ -408,20 +549,24 @@ jobs:
             --resource yolo_models
 
       - name: Download Effective Operator Config
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: slim-ort-ops-config
           path: build/ops
 
       - name: Checkout Upstream ONNX Runtime
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
 
       - name: Build Reduced-Ops ONNX Runtime (Linux x64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         env:
           CC: gcc-13
           CXX: g++-13
         run: |
+          ccache --version
           OPS_CONFIG="$(realpath build/ops/required_operators.config)"
           python ort-src/tools/ci_build/build.py \
             --build_dir ort-build \
@@ -433,6 +578,8 @@ jobs:
             --include_ops_by_config "${OPS_CONFIG}" \
             --enable_reduced_operator_type_support \
             --compile_no_warning_as_error \
+            --use_cache \
+            --cache_tool ccache \
             --cmake_generator Ninja \
             --skip_submodule_sync \
             --cmake_extra_defines \
@@ -441,6 +588,7 @@ jobs:
               "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
 
       - name: Smoke Test & Package Slim ORT (Linux x64)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python deploy/conan/scripts/verify_and_package_slim_ort.py \
             --platform linux-x64 \
@@ -470,27 +618,58 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Restore Cached Slim ORT Archive (macOS arm64 CPU)
+        id: pkg-cache
+        if: ${{ needs.plan.outputs.force_rebuild != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: dist/ort
+          key: slim-ort-pkg-r1-macos-arm64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.package_version }}-${{ needs.plan.outputs.ops_hash }}-${{ hashFiles('deploy/conan/scripts/verify_and_package_slim_ort.py', 'resources.lock.json', 'resource/static.json') }}
+
+      - name: Report Archive Cache Hit (macOS arm64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit == 'true'
+        run: |
+          echo "Exact Slim ORT archive cache hit; skipping upstream ORT compilation."
+          ls -lh dist/ort
+
       - name: Install Ninja
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           brew install ninja
 
+      - name: Setup ccache (macOS arm64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: ccache
+          install: binary
+          max-size: 400M
+          key: slim-ort-macos-arm64-${{ needs.plan.outputs.ort_tag }}-${{ needs.plan.outputs.ops_hash }}
+          restore-keys: |
+            slim-ort-macos-arm64-${{ needs.plan.outputs.ort_tag }}
+            slim-ort-macos-arm64
+
       - name: Setup Python
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install Build Python Dependencies
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install flatbuffers numpy packaging pyyaml
 
       - name: Cache Locked OCR & YOLO Models
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/build/baas-resource-downloads
           key: baas-res-dl-macos-${{ hashFiles('resources.lock.json') }}
 
       - name: Fetch Locked OCR & YOLO Models for Smoke Verification
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python scripts/fetch_resources.py \
             --lock resources.lock.json \
@@ -500,17 +679,21 @@ jobs:
             --resource yolo_models
 
       - name: Download Effective Operator Config
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: slim-ort-ops-config
           path: build/ops
 
       - name: Checkout Upstream ONNX Runtime
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "${{ needs.plan.outputs.ort_tag }}" https://github.com/microsoft/onnxruntime.git ort-src
 
       - name: Build Reduced-Ops ONNX Runtime (macOS arm64 CPU)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
+          ccache --version
           OPS_CONFIG="$(python -c 'import os; print(os.path.abspath("build/ops/required_operators.config"))')"
           python ort-src/tools/ci_build/build.py \
             --build_dir ort-build \
@@ -523,6 +706,8 @@ jobs:
             --include_ops_by_config "${OPS_CONFIG}" \
             --enable_reduced_operator_type_support \
             --compile_no_warning_as_error \
+            --use_cache \
+            --cache_tool ccache \
             --cmake_generator Ninja \
             --skip_submodule_sync \
             --cmake_extra_defines \
@@ -532,6 +717,7 @@ jobs:
               "CMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
 
       - name: Smoke Test & Package Slim ORT (macOS arm64)
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
         run: |
           python deploy/conan/scripts/verify_and_package_slim_ort.py \
             --platform macos-arm64 \
