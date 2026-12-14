@@ -200,7 +200,7 @@ def main() -> int:
     conanfile_text = conanfile_path.read_text(encoding="utf-8")
     updated_conanfile, count = re.subn(
         r'^(\s*version\s*=\s*)["\'][^"\']+["\']',
-        rf'\1"{args.package_version}"',
+        lambda m: f'{m.group(1)}"{args.package_version}"',
         conanfile_text,
         count=1,
         flags=re.MULTILINE,
@@ -212,7 +212,7 @@ def main() -> int:
     profile_text = profile_path.read_text(encoding="utf-8")
     updated_profile, pcount = re.subn(
         r"^(user\.baas\.dependencies:onnxruntime_version=).*$",
-        rf"\1{args.package_version}",
+        lambda m: f"{m.group(1)}{args.package_version}",
         profile_text,
         count=1,
         flags=re.MULTILINE,

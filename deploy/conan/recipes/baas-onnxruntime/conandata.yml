@@ -1,24 +1,24 @@
 sources:
-  "1.32.0":
+  "1.32.0-slim1":
     windows-x86_64:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip"
-      sha256: "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.32.0-slim1/baas-onnxruntime-1.32.0-slim1-windows-x64.zip"
+      sha256: "5981bf82c9c7f27bba3114bd28525e6ac8582af8b886ff76ac7905fb6c43ef01"
       archive_type: "zip"
       strip_root: true
     windows-x86_64-cuda:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-gpu_cuda12-1.32.0.zip"
-      sha256: "11b2ee6bc3c25b559503ec52eca14515d6e38dc4c532cc3017644b0f01d83a39"
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.32.0-slim1/baas-onnxruntime-1.32.0-slim1-windows-x64-cuda.zip"
+      sha256: "f88ade7c6fef4a1154f547a19e9e4a4db40c00ad40163717157ead155883e2a9"
       archive_type: "zip"
       strip_root: true
     linux-x86_64:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz"
-      sha256: "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
-      archive_type: "tgz"
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.32.0-slim1/baas-onnxruntime-1.32.0-slim1-linux-x64.tar.gz"
+      sha256: "87fe46193cfa8acd9c5b76ad8501c4fa664007b69d40ba62e025267bcfb08905"
+      archive_type: "tar.gz"
       strip_root: true
     macos-armv8:
-      url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz"
-      sha256: "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"
-      archive_type: "tgz"
+      url: "https://github.com/pur1fying/BAAS_Cpp/releases/download/prebuilt-ort-1.32.0-slim1/baas-onnxruntime-1.32.0-slim1-macos-arm64.tar.gz"
+      sha256: "f4a11561417846da4ef901f03d727e7cc98772dd27226e5c81388dc7363a77e1"
+      archive_type: "tar.gz"
       strip_root: true
     android:
       url: "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.32.0/onnxruntime-android-1.32.0.aar"
