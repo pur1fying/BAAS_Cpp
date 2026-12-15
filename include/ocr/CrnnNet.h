@@ -9,6 +9,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include "RuntimePaths.h"
 #include "inference/OrtSessionRunner.h"
 #include "ocr/OcrStruct.h"
 
@@ -24,7 +25,7 @@ public:
             const std::filesystem::path& keys_path
     )
     {
-        return model_path.string() + " | " + keys_path.string();
+        return path_to_utf8(model_path) + " | " + path_to_utf8(keys_path);
     }
 
     void configure(

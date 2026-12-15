@@ -10,17 +10,23 @@ BAAS_NAMESPACE_BEGIN
 
 BAASGlobalSetting* global_setting = nullptr;
 
-BAASGlobalSetting* BAASGlobalSetting::globalSetting = nullptr;
+std::unique_ptr<BAASGlobalSetting> BAASGlobalSetting::globalSetting;
 
 BAASGlobalSetting* BAASGlobalSetting::getGlobalSetting()
 {
     if (globalSetting == nullptr) {
-        globalSetting = new BAASGlobalSetting();
+        globalSetting = std::make_unique<BAASGlobalSetting>(Key{});
     }
-    return globalSetting;
+    return globalSetting.get();
 }
 
-BAASGlobalSetting::BAASGlobalSetting()
+void BAASGlobalSetting::reset() noexcept
+{
+    global_setting = nullptr;
+    globalSetting.reset();
+}
+
+BAASGlobalSetting::BAASGlobalSetting(Key)
     : BAASConfig(
               BAAS_CONFIG_DIR / "global_setting.json",
               BAASGlobalLogger

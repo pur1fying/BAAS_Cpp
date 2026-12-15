@@ -6,25 +6,26 @@
 #include <string>
 #include <vector>
 
-#include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 SkillCostUpdater::SkillCostUpdater(
         BAASLogger* logger,
+        IOcrBackend& backend,
         const std::vector<OcrRegion>& regions,
         const std::string& model,
         float score_threshold
 )
     : BaseDataUpdater(logger),
+      backend_(backend),
       ocr_model_name(model),
       score_threshold_(score_threshold)
 {
     for (const auto& region : regions) {
         skill_cost_ocr_region.emplace_back(region[0], region[1], region[2], region[3]);
     }
-    BAASOCR::shared().init({ocr_model_name});
+    backend_.init_languages({ocr_model_name});
 }
 
 void SkillCostUpdater::display_data(const BattleSnapshot& snapshot) const
@@ -64,14 +65,7 @@ UpdaterResult SkillCostUpdater::update(const UpdaterRoundRequest& req)
         }
 
         const cv::Mat cropped_image = req.frame.crop_native_from_1280(skill_cost_ocr_region[i]);
-        BAASOCR::shared().ocr_for_single_line(
-                ocr_model_name,
-                cropped_image,
-                ocr_result,
-                "",
-                nullptr,
-                "0123456789"
-        );
+        ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
         filtered_text.clear();
 
         for (std::size_t j = 0; j < ocr_result.text.size(); ++j) {

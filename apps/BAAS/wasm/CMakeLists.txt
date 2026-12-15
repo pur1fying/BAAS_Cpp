@@ -11,18 +11,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-if(NOT DEFINED GIT_COMMIT_HASH OR "${GIT_COMMIT_HASH}" STREQUAL "")
-    execute_process(
-            COMMAND git rev-parse HEAD
-            WORKING_DIRECTORY "${BAAS_PROJECT_PATH}"
-            OUTPUT_VARIABLE GIT_COMMIT_HASH
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-    )
-    if("${GIT_COMMIT_HASH}" STREQUAL "")
-        set(GIT_COMMIT_HASH "unknown")
-    endif()
-endif()
+include("${BAAS_PROJECT_PATH}/cmake/BAASVersion.cmake")
+baas_source_identity()
 
 set(BAAS_BUILD_WASM ON CACHE BOOL "Build Contract C WASM authoring module" FORCE)
 option(BUILD_TESTING "Build WASM / Authoring tests" OFF)

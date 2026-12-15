@@ -79,6 +79,8 @@ public:
 
     void emit_run_completed(const std::string& state_id);
 
+    void emit_missing_yolo(const std::string& message);
+
     void emit_run_failed(
             const std::string& state_id,
             const std::string& message

@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
@@ -36,6 +37,24 @@
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+bool needs_object_positions(const WorkflowModel& workflow)
+{
+    if (workflow.formation.front && !workflow.formation.front->empty()) {
+        return true;
+    }
+    for (const auto& entry : workflow.actions) {
+        if (!entry.second) {
+            continue;
+        }
+        for (const auto& step : entry.second->steps) {
+            if (step && step->type == ActionType::SKILL && step->target_op != SkillTargetOp::FIXED) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 class BaasSessionActionContext final : public BattleActionContext {
 public:
@@ -201,7 +220,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     d_updater_map["cost"] = 1ULL << 0;
 
     // BIT [ 1 ]: boss health
-    updaters_.push_back(std::make_unique<BossHealthUpdater>(logger, *workflow.boss_health));
+    updaters_.push_back(std::make_unique<BossHealthUpdater>(logger, baas->ocr_backend(), *workflow.boss_health));
     d_updater_map["boss_health"] = 1ULL << 1;
 
     // BIT [ 2 ]: skill name
@@ -211,6 +230,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     // BIT [ 3 ]: skill cost
     updaters_.push_back(std::make_unique<SkillCostUpdater>(
             logger,
+            baas->ocr_backend(),
             workflow_resources().skill_cost_regions,
             workflow_resources().skill_cost_ocr_model,
             workflow_resources().skill_cost_score_threshold));
@@ -225,15 +245,21 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     d_updater_map["auto_state"] = 1ULL << 5;
 
     // BIT [ 6 ]: object position
-    updaters_.push_back(std::make_unique<ObjectPositionUpdater>(
-            logger, config, *workflow.yolo, catalog_, snapshot_));
-    d_updater_map["object_position"] = 1ULL << 6;
+    if (needs_object_positions(workflow)) {
+        updaters_.push_back(std::make_unique<ObjectPositionUpdater>(
+                logger, config, *workflow.yolo, catalog_, snapshot_));
+        d_updater_map["object_position"] = 1ULL << 6;
+    } else {
+        // Preserve the bit-7 battle timer even without the bit-6 detector.
+        updaters_.emplace_back();
+    }
 
     // BIT [ 7 ]: battle left time
-    updaters_.push_back(std::make_unique<BattleTimeUpdater>(logger, *workflow.battle_time));
+    updaters_.push_back(std::make_unique<BattleTimeUpdater>(logger, baas->ocr_backend(), *workflow.battle_time));
     d_updater_map["battle_time"] = 1ULL << 7;
 
-    round_flags_.reset_for_round(static_cast<std::size_t>(catalog_.slot_count));
+    const auto initial_mask = updaters_[6] ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK : 0ULL;
+    round_flags_.reset_for_round(static_cast<std::size_t>(catalog_.slot_count), initial_mask);
 }
 
 std::shared_ptr<UpdaterRoundRequest> AutoFight::_build_round_request(
@@ -265,7 +291,7 @@ std::vector<std::uint8_t> AutoFight::_collect_sorted_updater_indices(const Updat
     std::vector<std::uint8_t> indices;
     indices.reserve(updaters_.size());
     for (std::size_t i = 0; i < updaters_.size(); ++i) {
-        if ((1ULL << i) & flags.updater_mask) {
+        if (updaters_[i] && ((1ULL << i) & flags.updater_mask)) {
             indices.push_back(static_cast<std::uint8_t>(i));
         }
     }
@@ -310,7 +336,7 @@ void AutoFight::update_data()
 void AutoFight::display_screenshot_extracted_data()
 {
     for (std::size_t i = 0; i < updaters_.size(); ++i) {
-        if ((1ULL << i) & round_flags_.updater_mask) {
+        if (updaters_[i] && ((1ULL << i) & round_flags_.updater_mask)) {
             updaters_[i]->display_data(snapshot_);
         }
     }
@@ -371,12 +397,20 @@ void AutoFight::_load_and_apply_workflow()
     catalog_.language = connection->get_language();
     catalog_.image_resource_prefix = baas->get_image_resource_prefix();
 
-    _init_skills(workflow.formation, true);
-    _init_data_updaters(workflow);
-    _bind_workflow_graph(workflow);
     if (event_sink_) {
         event_sink_->set_workflow_identity(workflow_name, workflow_resources().identity);
     }
+    const auto model = BAAS_YOLO_MODEL_DIR / utf8_to_path(workflow.yolo->model);
+    if (needs_object_positions(workflow) && !std::filesystem::is_regular_file(model)) {
+        const MissingAssetError error(path_to_utf8(model));
+        if (event_sink_) {
+            event_sink_->emit_missing_yolo(error.what());
+        }
+        throw error;
+    }
+    _init_skills(workflow.formation, true);
+    _init_data_updaters(workflow);
+    _bind_workflow_graph(workflow);
 }
 
 void AutoFight::init_workflow_from_model(
@@ -955,7 +989,7 @@ std::optional<bool> AutoFight::_recursive_cond_j(std::uint64_t cond_idx)
 void AutoFight::_state_set_d_update_flags()
 {
     std::fill(_cond_checked.begin(), _cond_checked.end(), false);
-    const std::uint64_t base_mask = (baas != nullptr)
+    const std::uint64_t base_mask = (baas != nullptr && d_updater_map.contains("object_position"))
             ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK
             : 0ULL;
     round_flags_.reset_for_round(static_cast<std::size_t>(catalog_.slot_count), base_mask);

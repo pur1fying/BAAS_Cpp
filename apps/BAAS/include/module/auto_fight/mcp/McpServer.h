@@ -21,7 +21,10 @@ struct McpCliOptions {
     std::filesystem::path workspace_dir;
     std::string host = "127.0.0.1";
     int port = 0;
+    int parent_pid = 0;
     bool show_help = false;
+    bool require_auth = false;
+    bool no_auth = false;
 };
 
 [[nodiscard]] bool is_mcp_loopback_host(const std::string& host) noexcept;
@@ -62,7 +65,8 @@ private:
 
 int run_auto_fight_mcp_server(
         const std::vector<std::string>& utf8_args,
-        const std::string& baas_cpp_commit
+        const std::string& baas_cpp_commit,
+        bool legacy
 );
 
 BAAS_NAMESPACE_END

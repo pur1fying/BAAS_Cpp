@@ -307,7 +307,7 @@ int BAASImageResource::load_from_json_root(
         BAASImage image(region, dir);
         std::filesystem::path image_path = group_path / (name + ".png");
         const std::string full_key = key_prefix + group + "." + name;
-        if (!BAASImageUtil::load(image_path.string(), image.image)) {
+        if (!BAASImageUtil::load(image_path, image.image)) {
             if (BAASGlobalLogger != nullptr) {
                 BAASGlobalLogger->BAASError(
                         "Image [ " + full_key + " ] load failed, reason : not exist or broken"

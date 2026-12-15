@@ -8,7 +8,12 @@
 
 BAAS_NAMESPACE_BEGIN
 
+std::string path_to_utf8(const std::filesystem::path& path);
+std::filesystem::path utf8_to_path(const std::string& value);
+
 struct RuntimePaths {
+    static std::filesystem::path resolve_project_dir(const std::filesystem::path& explicit_dir);
+
     std::filesystem::path project_dir;
     std::filesystem::path resource_dir;
     std::filesystem::path config_dir;

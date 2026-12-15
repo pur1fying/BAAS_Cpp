@@ -1,5 +1,7 @@
 #include "ocr/BAASOCR.h"
 
+#include "utils/BAASImageUtil.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -183,7 +185,7 @@ int BAASOCR::init_single_locked(
     if (!det.empty()) {
         const std::filesystem::path det_full = BAAS_OCR_MODEL_DIR / det;
         // Register and configure DbNet lazily; the ONNX session loads on first detection call.
-        auto [cached_db, db_created] = db_cache_.get_or_create(det_full.string(), [&]() {
+        auto [cached_db, db_created] = db_cache_.get_or_create(path_to_utf8(det_full), [&]() {
             auto net = std::make_shared<DbNet>();
             net->configure(det_full, gpu_id, num_thread, enable_cpu_memory_arena);
             return net;
@@ -487,7 +489,7 @@ void BAASOCR::test_ocr()
     if (BAASGlobalLogger != nullptr) {
         BAASGlobalLogger->hr("Test OCR");
     }
-    const std::filesystem::path base_path = BAAS_IMAGE_RESOURCE_DIR / "test_images";
+    const std::filesystem::path base_path = BAAS_OCR_MODEL_DIR / "test_images";
     TextLine result;
     for (const auto& lang : languages) {
         const std::filesystem::path temp = base_path / (lang + ".png");
@@ -498,7 +500,7 @@ void BAASOCR::test_ocr()
             }
             continue;
         }
-        cv::Mat img = cv::imread(temp.string());
+        cv::Mat img = read_bgr_image(temp);
         ocr_for_single_line(lang, img, result, lang, BAASGlobalLogger);
     }
 }

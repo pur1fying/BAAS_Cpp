@@ -5,6 +5,7 @@
 #include <string>
 
 #include "BAASTypes.h"
+#include "ocr_server/IOcrBackend.h"
 #include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 #include "module/auto_fight/workflow/WorkflowModel.h"
 
@@ -14,6 +15,7 @@ class BossHealthUpdater : public BaseDataUpdater {
 public:
     BossHealthUpdater(
             BAASLogger* logger,
+            IOcrBackend& backend,
             const RecognitionConfig& config
     );
 
@@ -26,6 +28,7 @@ public:
     void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
+    IOcrBackend& backend_;
     void _update_all(const ScreenshotFrame& frame, BossHealthUpdateResult& out) const;
 
     std::optional<long long> _update_current_health(const ScreenshotFrame& frame) const;

@@ -58,7 +58,7 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Compute Channel Metadata
         id: meta
@@ -74,7 +74,7 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          import re
+          import subprocess
 
           event = os.environ["EVENT_NAME"]
           ref = os.environ["REF"]
@@ -91,21 +91,22 @@ jobs:
           else:
               channel = "none"
 
+          requested = ref_name if ref.startswith("refs/tags/v") else dispatch_tag
+          release_tag = subprocess.check_output(
+              ["cmake", f"-DBAAS_RELEASE_VERSION={requested}", "-P", "cmake/BAASVersion.cmake"],
+              text=True,
+          ).strip()
+          if channel == "stable" and "-" in release_tag.split("+", 1)[0]:
+              # Never promote a prerelease through the legacy stable publisher.
+              channel = "none"
+          if channel == "stable":
+              tagged = subprocess.check_output(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{release_tag}^{{commit}}"], text=True
+              ).strip()
+              if tagged != os.environ["GITHUB_SHA"]:
+                  raise SystemExit("Stable release tag must point to the checked-out commit")
+
           suffix = "-dev" if channel == "dev" else ""
-
-          ver_text = Path("apps/BAAS/cmake/Version.cmake").read_text(encoding="utf-8")
-          major = re.search(r"BAAS_APP_VERSION_MAJOR\s+(\d+)", ver_text).group(1)
-          minor = re.search(r"BAAS_APP_VERSION_MINOR\s+(\d+)", ver_text).group(1)
-          patch = re.search(r"BAAS_APP_VERSION_PATCH\s+(\d+)", ver_text).group(1)
-          default_tag = f"v{major}.{minor}.{patch}"
-
-          if ref.startswith("refs/tags/v"):
-              release_tag = ref_name
-          elif dispatch_tag:
-              release_tag = dispatch_tag if dispatch_tag.startswith("v") else f"v{dispatch_tag}"
-          else:
-              release_tag = default_tag
-
           out_path = Path(os.environ["GITHUB_OUTPUT"])
           with out_path.open("a", encoding="utf-8") as fh:
               fh.write(f"publish_channel={channel}\n")
@@ -294,6 +295,7 @@ jobs:
         shell: pwsh
         run: |
           cmake --preset ${{ matrix.baas_preset }} `
+            -DBAAS_RELEASE_VERSION="${{ needs.plan.outputs.release_tag }}" `
             -DBUILD_TESTING=ON `
             -DBAAS_BUNDLE_ADB=OFF `
             -DBAAS_RESOURCE_DOWNLOAD_ROOT="$env:GITHUB_WORKSPACE/build/baas-resource-downloads"
@@ -425,6 +427,7 @@ jobs:
       - name: Build & Test BAAS_APP Preset
         run: |
           cmake --preset conan-linux-gcc-release-baas \
+            -DBAAS_RELEASE_VERSION="${{ needs.plan.outputs.release_tag }}" \
             -DBUILD_TESTING=ON \
             -DBAAS_BUNDLE_ADB=OFF \
             -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"
@@ -551,6 +554,7 @@ jobs:
       - name: Build & Test BAAS_APP Preset
         run: |
           cmake --preset conan-macos-appleclang-release-baas \
+            -DBAAS_RELEASE_VERSION="${{ needs.plan.outputs.release_tag }}" \
             -DBUILD_TESTING=ON \
             -DBAAS_BUNDLE_ADB=OFF \
             -DBAAS_RESOURCE_DOWNLOAD_ROOT="${GITHUB_WORKSPACE}/build/baas-resource-downloads"

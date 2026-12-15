@@ -26,7 +26,8 @@ public:
     shm_core(
             const std::string& name,
             std::size_t size,
-            const unsigned char* data = nullptr
+            const unsigned char* data = nullptr,
+            bool exclusive = false
     );
 
     int put_data(

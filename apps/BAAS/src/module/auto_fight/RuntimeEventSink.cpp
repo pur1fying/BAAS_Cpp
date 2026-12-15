@@ -157,6 +157,11 @@ void RuntimeEventSink::emit_run_completed(const std::string& state_id)
     emit("run-completed", {{"state_id", state_id}});
 }
 
+void RuntimeEventSink::emit_missing_yolo(const std::string& message)
+{
+    emit("run-failed", {{"message", message}, {"error_code", "MISSING_ASSET"}, {"asset_id", "yolo-models"}});
+}
+
 void RuntimeEventSink::emit_run_failed(
         const std::string& state_id,
         const std::string& message

@@ -3,6 +3,7 @@
 #define BAAS_CPP_UTILS_BAASIMAGEUTIL_H_
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,8 @@
 #include "utils/BAASImageNms.h"
 
 BAAS_NAMESPACE_BEGIN
+
+cv::Mat read_bgr_image(const std::filesystem::path& file);
 
 struct BAASPoint;
 struct BAASRectangle;
@@ -26,8 +29,8 @@ public:
     static std::pair<int, int> deleteBrokenImage(const std::string &path);
 
     static bool load(
-            const std::string &path,
-            cv::Mat &dst
+            const std::filesystem::path& path,
+            cv::Mat& dst
     );
 
     static bool save(

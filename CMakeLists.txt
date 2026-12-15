@@ -37,12 +37,13 @@ if(TARGET_OS_NAME STREQUAL "Android")
     baas_setup_android_ndk()
 endif()
 
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/Version.cmake")
-project(BAAS VERSION ${BAAS_VERSION})
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASVersion.cmake")
+baas_resolve_version("${BAAS_PROJECT_PATH}")
+project(BAAS VERSION ${BAAS_VERSION_NUMERIC})
 
 # git configuration
 get_git_info(GIT_BRANCH git rev-parse --abbrev-ref HEAD)
-get_git_info(GIT_COMMIT_HASH  git rev-parse HEAD)
+baas_source_identity()
 get_git_info(GIT_COMMIT_AUTHOR git log -1 --format=%an)
 get_git_info(GIT_COMMIT_EMAIL  git log -1 --format=%ae)
 get_git_info(GIT_COMMIT_TITLE  git log -1 --format=%s)
@@ -51,16 +52,6 @@ get_git_info(GIT_COMMIT_DATE   git log -1 --format=%cd --date=iso)
 
 # build time
 string(TIMESTAMP BUILD_TIME "%Y-%m-%d %H:%M:%S (UTC)" UTC)
-
-configure_file(
-        ${CMAKE_CURRENT_LIST_DIR}/cmake/version.h.in
-        BAAS_version.h
-)
-
-configure_file(
-        ${CMAKE_CURRENT_LIST_DIR}/cmake/version.txt.in
-        BAAS_version.txt
-)
 
 BAAS_sub_title_LOG("GIT INFO")
 message(STATUS "Hash        : ${GIT_COMMIT_HASH}")
@@ -167,6 +158,8 @@ if((BUILD_TESTING OR BUILD_BAAS_TOOLS) AND NOT TARGET BAAS::FFmpeg)
     find_package(baas-ffmpeg CONFIG QUIET)
 endif()
 
+baas_configure_version()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
@@ -178,6 +171,10 @@ endif()
 
 if(BUILD_APP_BAAS OR BUILD_BAAS_OCR OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASInferenceTargets.cmake")
+endif()
+
+if(BUILD_APP_BAAS OR BUILD_BAAS_OCR)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/BAASOcrServerTarget.cmake")
 endif()
 
 if(BUILD_APP_BAAS OR ((BUILD_TESTING OR BUILD_BAAS_BENCHMARKS OR BUILD_BAAS_TOOLS) AND NOT TARGET_OS_NAME STREQUAL "Android"))
@@ -202,7 +199,7 @@ if(BUILD_APP_BAAS)
 endif()
 
 # --------------  OCR SERVER  ----------------
-if(BUILD_BAAS_OCR)
+if(BUILD_BAAS_OCR AND TARGET_OS_NAME STREQUAL "Android")
     add_subdirectory(apps/ocr_server)
 endif()
 

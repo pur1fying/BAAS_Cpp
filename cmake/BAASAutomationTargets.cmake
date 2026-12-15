@@ -124,6 +124,10 @@ endif()
 
 # Layer 3: BAAS session host owning Config, Connection, Screenshot, Control, and FeatureCache.
 if(TARGET BAAS::OcrEngine)
+    add_library(BAAS_local_ocr_backend STATIC "${BAAS_PROJECT_PATH}/src/ocr_server/LocalOcrBackend.cpp")
+    add_library(BAAS::LocalOcrBackend ALIAS BAAS_local_ocr_backend)
+    _baas_apply_common_compile_options(BAAS_local_ocr_backend)
+    target_link_libraries(BAAS_local_ocr_backend PUBLIC BAAS::OcrEngine)
     add_library(
             BAAS_runtime
             STATIC
@@ -137,6 +141,6 @@ if(TARGET BAAS::OcrEngine)
             BAAS::Device
             BAAS::Feature
             BAAS::Procedure
-            BAAS::OcrEngine
+            BAAS::LocalOcrBackend
     )
 endif()

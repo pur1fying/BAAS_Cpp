@@ -17,6 +17,7 @@
 #include "feature/FeatureCache.h"
 #include "feature/FeatureContext.h"
 #include "ocr/OcrStruct.h"
+#include "ocr_server/IOcrBackend.h"
 #include "procedure/ProcedureContext.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -37,6 +38,9 @@ public:
     );
 
     ~BAAS();
+
+    void set_ocr_backend(std::unique_ptr<IOcrBackend> backend);
+    IOcrBackend& ocr_backend();
 
     BAAS(const BAAS&) = delete;
     BAAS& operator=(const BAAS&) = delete;
@@ -248,6 +252,7 @@ public:
     );
 
 private:
+    std::unique_ptr<IOcrBackend> ocr_backend_;
     void _init_from_loaded_config();
 
     void ensure_running() const;

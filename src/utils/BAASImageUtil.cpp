@@ -1,5 +1,6 @@
 #include "utils/BAASImageUtil.h"
 
+#include <fstream>
 #include <numbers>
 
 #include <opencv2/imgcodecs.hpp>
@@ -13,6 +14,25 @@ using namespace std;
 using namespace cv;
 
 BAAS_NAMESPACE_BEGIN
+
+cv::Mat read_bgr_image(const std::filesystem::path& file)
+{
+    std::ifstream input(file, std::ios::binary | std::ios::ate);
+    const std::streamoff length = input.tellg();
+    if (length <= 0 || length > 64 * 1024 * 1024) {
+        throw PathError("Invalid image file or size");
+    }
+    input.seekg(0);
+    std::vector<unsigned char> data(static_cast<std::size_t>(length));
+    if (!input.read(reinterpret_cast<char*>(data.data()), length)) {
+        throw PathError("Failed to read image");
+    }
+    auto image = cv::imdecode(data, cv::IMREAD_COLOR);
+    if (image.empty()) {
+        throw ValueError("Invalid image data");
+    }
+    return image;
+}
 
 bool BAASImageUtil::checkImageBroken(const std::string &path)
 {
@@ -54,13 +74,18 @@ pair<int, int> BAASImageUtil::deleteBrokenImage(const std::string &path)
 }
 
 bool BAASImageUtil::load(
-        const std::string &path,
-        cv::Mat &dst
+        const std::filesystem::path& path,
+        cv::Mat& dst
 )
 {
-    if (!filesystem::exists(path)) return false;
-    dst = imread(path);
-    return !dst.empty();
+    try {
+        dst = read_bgr_image(path);
+        return true;
+    } catch (const BAASException&) {
+        return false;
+    } catch (const cv::Exception&) {
+        return false;
+    }
 }
 
 Mat BAASImageUtil::crop(

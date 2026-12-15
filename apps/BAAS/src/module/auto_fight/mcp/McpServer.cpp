@@ -13,12 +13,17 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
+#include <thread>
 #include <iostream>
 #include <string_view>
 #include <utility>
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
+
+#include "BAASLocalHttp.h"
+#include "cli/ProcessControl.h"
+#include "cli/RuntimeInstanceLock.h"
 
 #include "module/auto_fight/authoring/AtomicFile.h"
 #include "module/auto_fight/authoring/AuthoringService.h"
@@ -303,31 +308,6 @@ OrderedJson build_mcp_tools_catalog()
     });
 }
 
-bool is_allowed_http_origin(const std::string& origin) noexcept
-{
-    if (origin.empty()) {
-        return true;
-    }
-    const std::array<std::string_view, 7> prefixes = {
-        "http://127.0.0.1",
-        "http://localhost",
-        "http://[::1]",
-        "https://127.0.0.1",
-        "https://localhost",
-        "https://tauri.localhost",
-        "tauri://localhost",
-    };
-    for (const auto pfx : prefixes) {
-        if (origin.size() >= pfx.size() &&
-            std::string_view(origin.data(), pfx.size()) == pfx) {
-            if (origin.size() == pfx.size() || origin[pfx.size()] == ':' || origin[pfx.size()] == '/') {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 bool is_mcp_loopback_host(const std::string& host) noexcept
@@ -360,6 +340,24 @@ bool parse_mcp_cli_options(
         if (arg == "--help" || arg == "-h") {
             out_options.show_help = true;
             return true;
+        }
+        if (arg == "--parent-pid") {
+            const auto pid = read_val(i, arg);
+            if (!pid) {
+                return false;
+            }
+            const auto end = pid->data() + pid->size();
+            const auto parsed = std::from_chars(pid->data(), end, out_options.parent_pid);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || out_options.parent_pid <= 0) {
+                out_error = "Invalid parent process";
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--require-auth" || arg == "--no-auth") {
+            out_options.require_auth = out_options.require_auth || arg == "--require-auth";
+            out_options.no_auth = out_options.no_auth || arg == "--no-auth";
+            continue;
         }
         if (arg == "--transport") {
             const auto val = read_val(i, arg);
@@ -1009,7 +1007,8 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
 
 int run_auto_fight_mcp_server(
         const std::vector<std::string>& utf8_args,
-        const std::string& baas_cpp_commit
+        const std::string& baas_cpp_commit,
+        bool legacy
 )
 {
     McpCliOptions opts;
@@ -1024,6 +1023,23 @@ int run_auto_fight_mcp_server(
         return 0;
     }
 
+    std::string token;
+    if (opts.transport == "http") {
+        token = ipc_token_from_environment();
+        if (opts.no_auth && (opts.parent_pid || opts.require_auth || !token.empty())) {
+            std::cerr << "Conflicting MCP authentication options\n";
+            return 1;
+        }
+        if (token.empty() && (opts.parent_pid || opts.require_auth || (!legacy && !opts.no_auth))) {
+            std::cerr << "HTTP MCP requires BAAS_IPC_TOKEN\n";
+            return 1;
+        }
+    } else if (opts.no_auth || opts.require_auth) {
+        std::cerr << "Authentication flags require HTTP\n";
+        return 1;
+    }
+
+    ProcessControl control(opts.parent_pid);
     std::string session_err;
     auto session = McpWorkspaceSession::create(opts.workspace_dir, baas_cpp_commit, session_err);
     if (session == nullptr) {
@@ -1031,13 +1047,14 @@ int run_auto_fight_mcp_server(
         return 1;
     }
 
+    RuntimeInstanceLock workspace_lock(opts.workspace_dir / ".baas-mcp");
     if (opts.transport == "stdio") {
 #ifdef _WIN32
         (void)_setmode(_fileno(stdin), _O_BINARY);
         (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
         std::string line;
-        while (std::getline(std::cin, line)) {
+        while (control.next_line(line)) {
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
             }
@@ -1053,6 +1070,7 @@ int run_auto_fight_mcp_server(
         return 0;
     }
 
+    int bound_port = opts.port;
     httplib::Server svr;
     std::mutex session_mutex;
 
@@ -1061,16 +1079,12 @@ int run_auto_fight_mcp_server(
     });
 
     svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
-        if (req.remote_addr != "127.0.0.1" && req.remote_addr != "::1" &&
-            req.remote_addr != "::ffff:127.0.0.1") {
+        if (!local_http_request(req, bound_port)) {
             res.status = 403;
-            res.set_content("{\"error\":\"Loopback clients only\"}", "application/json; charset=utf-8");
             return;
         }
-        const std::string origin = req.get_header_value("Origin");
-        if (!is_allowed_http_origin(origin)) {
-            res.status = 403;
-            res.set_content("{\"error\":\"Origin rejected\"}", "application/json; charset=utf-8");
+        if (!authenticated_request(req, token)) {
+            res.status = 401;
             return;
         }
         if (req.body.size() > MAX_WORKFLOW_FILE_BYTES * 2) {
@@ -1093,7 +1107,6 @@ int run_auto_fight_mcp_server(
     });
 
     const std::string bind_host = (opts.host == "localhost") ? std::string("127.0.0.1") : opts.host;
-    int bound_port = opts.port;
     if (opts.port == 0) {
         bound_port = svr.bind_to_any_port(bind_host);
         if (bound_port <= 0) {
@@ -1107,10 +1120,20 @@ int run_auto_fight_mcp_server(
         }
     }
 
+    std::jthread watcher([&](std::stop_token cancelled) {
+        svr.wait_until_ready();
+        if (svr.is_running()) {
+            control.wait(cancelled);
+            if (!cancelled.stop_requested()) {
+                svr.stop();
+            }
+        }
+    });
     std::cerr << "MCP_HTTP_LISTENING http://" << bind_host << ":" << bound_port << "/mcp\n";
     std::cerr.flush();
-    (void)svr.listen_after_bind();
-    return 0;
+    const bool ok = svr.listen_after_bind();
+    svr.decommission();
+    return ok ? 0 : 1;
 }
 
 BAAS_NAMESPACE_END

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "BAASTypes.h"
+#include "ocr_server/IOcrBackend.h"
 #include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 #include "module/auto_fight/workflow/WorkflowModel.h"
 
@@ -17,6 +18,7 @@ class BattleTimeUpdater : public BaseDataUpdater {
 public:
     BattleTimeUpdater(
             BAASLogger* logger,
+            IOcrBackend& backend,
             const RecognitionConfig& config
     );
 
@@ -29,6 +31,7 @@ public:
     void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
+    IOcrBackend& backend_;
     static std::optional<int> ocr_result_to_int(const std::string& text, std::size_t start, std::size_t end);
 
     static const std::vector<std::string> supported_time_formats;

@@ -145,7 +145,7 @@ void BAASLdopengl::init_dll()
         }
         throw LDOpenGLError("ldopengl64.dll not found");
     }
-    hDllInst = LoadLibraryA(dll_path.string().c_str());
+    hDllInst = LoadLibraryW(dll_path.c_str());
     if (hDllInst == nullptr) {
         if (logger != nullptr) {
             logger->BAASError("dll exists but LoadLibrary failed");

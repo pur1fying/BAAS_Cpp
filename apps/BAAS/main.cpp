@@ -1,16 +1,11 @@
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -18,17 +13,27 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <shellapi.h>
-#else
-#include <cerrno>
-#include <csignal>
-#include <sys/types.h>
 #endif
+
+#include <nlohmann/json.hpp>
 
 #include "BAAS.h"
 #include "BAASExceptions.h"
 #include "BAASLogger.h"
+#include "BAASLocalHttp.h"
+#include "RuntimePaths.h"
+#include "cli/CliParser.h"
+#include "cli/InfoCommand.h"
+#include "cli/OcrCommand.h"
+#include "cli/OcrConnection.h"
+#include "cli/OcrServeCommand.h"
+#include "cli/ProcessControl.h"
+#include "cli/VersionCommand.h"
 #include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/auto_fight.h"
 #include "module/auto_fight/mcp/McpServer.h"
@@ -42,12 +47,6 @@
 #endif
 
 namespace {
-
-std::filesystem::path utf8_to_path(std::string_view utf8)
-{
-    const std::u8string_view u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
-    return std::filesystem::path(u8);
-}
 
 std::vector<std::string> collect_utf8_args(int argc, char** argv)
 {
@@ -75,20 +74,25 @@ std::vector<std::string> collect_utf8_args(int argc, char** argv)
 struct CliOptions {
     std::filesystem::path project_dir;
     std::string run_config = "default_config";
-    bool explicit_run_config = false;
     std::filesystem::path workflow_file;
     std::string workflow_name;
     std::string workflow_id;
     std::string run_id;
     std::string event_stream;
-    std::optional<std::uint64_t> parent_pid;
+    int parent_pid = 0;
     bool skip_enter_fight = false;
-    bool show_help = false;
 };
 
 void print_usage(std::ostream& out)
 {
     out << "Usage: BAAS_APP [options]\n"
+        << "  version [--json]          Show release version (aliases: --version, -V)\n"
+        << "  info [--json]             Inspect runtime and resources\n"
+        << "  ocr serve [--host IP] [--port N] [--runtime-file FILE]\n"
+        << "  ocr run --lang L --image FILE [--single-line] [--json]\n"
+        << "  ocr test [--lang L] [--json]\n"
+        << "  fight [options]           Start one isolated fight\n"
+        << "  check | mcp               Validate a workflow or start the authoring server\n"
         << "  --check                   Exclusive headless workflow validation mode (no device init)\n"
         << "  --mcp                     Exclusive auto-fight MCP authoring server mode (no device init)\n"
         << "  --project-dir <dir>       Override BAAS runtime root directory\n"
@@ -102,113 +106,19 @@ void print_usage(std::ostream& out)
         << "  --skip-enter-fight        Wait for fight HUD directly without formation navigation\n";
 }
 
-CliOptions parse_cli_options(const std::vector<std::string>& args)
+CliOptions fight_options(const baas::CliRequest& request)
 {
     CliOptions opts;
-    auto require_value = [&](std::size_t& idx, const std::string& flag) -> const std::string& {
-        if (idx + 1 >= args.size()) {
-            throw std::invalid_argument("Missing value for argument: " + flag);
-        }
-        return args[++idx];
-    };
-
-    for (std::size_t i = 1; i < args.size(); ++i) {
-        const std::string& arg = args[i];
-        if (arg == "--help" || arg == "-h") {
-            opts.show_help = true;
-        } else if (arg == "--project-dir") {
-            opts.project_dir = utf8_to_path(require_value(i, arg));
-        } else if (arg == "--run-config") {
-            opts.run_config = require_value(i, arg);
-            opts.explicit_run_config = true;
-        } else if (arg == "--workflow-file") {
-            opts.workflow_file = utf8_to_path(require_value(i, arg));
-        } else if (arg == "--workflow-name") {
-            opts.workflow_name = require_value(i, arg);
-        } else if (arg == "--workflow-id") {
-            opts.workflow_id = require_value(i, arg);
-        } else if (arg == "--run-id") {
-            opts.run_id = require_value(i, arg);
-        } else if (arg == "--event-stream") {
-            opts.event_stream = require_value(i, arg);
-        } else if (arg == "--parent-pid") {
-            const std::string& val = require_value(i, arg);
-            std::size_t pos = 0;
-            const unsigned long long parsed = std::stoull(val, &pos);
-            if (pos != val.size() || parsed == 0) {
-                throw std::invalid_argument("Invalid --parent-pid value: " + val);
-            }
-            opts.parent_pid = static_cast<std::uint64_t>(parsed);
-        } else if (arg == "--skip-enter-fight") {
-            opts.skip_enter_fight = true;
-        } else {
-            throw std::invalid_argument("Unknown argument: " + arg);
-        }
-    }
+    opts.project_dir = baas::RuntimePaths::resolve_project_dir(baas::utf8_to_path(request.value("--project-dir")));
+    opts.run_config = request.value("--run-config", "default_config");
+    opts.workflow_file = baas::utf8_to_path(request.value("--workflow-file"));
+    opts.workflow_name = request.value("--workflow-name");
+    opts.workflow_id = request.value("--workflow-id");
+    opts.run_id = request.value("--run-id");
+    opts.event_stream = request.value("--event-stream");
+    opts.parent_pid = request.number("--parent-pid", 0, 1, 2147483647);
+    opts.skip_enter_fight = request.options.contains("--skip-enter-fight");
     return opts;
-}
-
-bool is_process_alive(std::uint64_t pid) noexcept
-{
-#ifdef _WIN32
-    HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (handle == nullptr) {
-        return GetLastError() == ERROR_ACCESS_DENIED;
-    }
-    const DWORD wait_rc = WaitForSingleObject(handle, 0);
-    CloseHandle(handle);
-    return wait_rc == WAIT_TIMEOUT;
-#else
-    if (kill(static_cast<pid_t>(pid), 0) == 0) {
-        return true;
-    }
-    return errno == EPERM;
-#endif
-}
-
-struct SharedStopBridge {
-    std::mutex mutex;
-    baas::BAAS* session = nullptr;
-    std::atomic<bool> stop_requested{false};
-
-    void attach(baas::BAAS* s)
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        session = s;
-        if (stop_requested.load(std::memory_order_acquire) && session != nullptr) {
-            session->stop();
-        }
-    }
-
-    void detach()
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        session = nullptr;
-    }
-
-    void trigger_stop()
-    {
-        stop_requested.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lock(mutex);
-        if (session != nullptr) {
-            session->stop();
-        }
-    }
-};
-
-std::string trim_ascii(std::string_view text)
-{
-    std::size_t first = 0;
-    while (first < text.size() &&
-           (text[first] == ' ' || text[first] == '\t' || text[first] == '\r' || text[first] == '\n')) {
-        ++first;
-    }
-    std::size_t last = text.size();
-    while (last > first &&
-           (text[last - 1] == ' ' || text[last - 1] == '\t' || text[last - 1] == '\r' || text[last - 1] == '\n')) {
-        --last;
-    }
-    return std::string(text.substr(first, last - first));
 }
 
 std::string default_run_id()
@@ -221,7 +131,7 @@ std::string default_run_id()
 
 bool looks_like_json_file_path(const std::string& spec)
 {
-    const std::filesystem::path candidate = utf8_to_path(spec);
+    const std::filesystem::path candidate = baas::utf8_to_path(spec);
     if (std::filesystem::is_regular_file(candidate)) {
         return true;
     }
@@ -237,50 +147,71 @@ int main(int argc, char** argv)
     SetConsoleCP(CP_UTF8);
 #endif
 
+    struct LoggerGuard {
+        ~LoggerGuard()
+        {
+            baas::BAASLogger::shutdown_all();
+        }
+    } logger_guard;
     const std::vector<std::string> utf8_args = collect_utf8_args(argc, argv);
-    if (utf8_args.size() > 1 &&
-        std::find(utf8_args.begin() + 1, utf8_args.end(), "--mcp") != utf8_args.end()) {
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
-        return baas::run_auto_fight_mcp_server(utf8_args, std::string(BAAS_GIT_COMMIT));
-    }
-    if (utf8_args.size() > 1 &&
-        std::find(utf8_args.begin() + 1, utf8_args.end(), "--check") != utf8_args.end()) {
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
-        return baas::run_workflow_check_cli(
-                utf8_args,
-                std::string(BAAS_GIT_COMMIT),
-                "BAAS_APP --check"
-        );
-    }
-
     CliOptions opts;
+    std::unique_ptr<baas::IOcrBackend> remote;
+    baas::CliRequest request;
     try {
-        opts = parse_cli_options(utf8_args);
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        print_usage(std::cerr);
+        baas::consume_ipc_environment();
+        baas::parse_cli(utf8_args, request);
+        using Command = baas::CliCommand;
+        switch (request.command) {
+            case Command::HELP:
+                print_usage(std::cout);
+                return 0;
+            case Command::VERSION:
+                return baas::run_version_command(request.options.contains("--json"));
+            case Command::INFO:
+                return baas::run_info_command(request);
+            case Command::OCR_SERVE:
+                return baas::run_ocr_serve(request);
+            case Command::OCR_RUN:
+            case Command::OCR_TEST:
+                return baas::run_ocr_command(request);
+            case Command::MCP:
+                baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+                return baas::run_auto_fight_mcp_server(request.arguments, BAAS_GIT_COMMIT, request.legacy);
+            case Command::CHECK:
+                baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+                return baas::run_workflow_check_cli(request.arguments, BAAS_GIT_COMMIT, "BAAS_APP --check");
+            case Command::FIGHT:
+                opts = fight_options(request);
+                {
+                    const auto mode = request.value("--log-mode", "stderr");
+                    const auto format = request.value("--log-format", "text");
+                    if ((mode != "stderr" && mode != "file" && mode != "null") ||
+                        (format != "text" && format != "json")) {
+                        throw std::invalid_argument("Invalid logging option");
+                    }
+                    baas::BAASLogger::set_format(format == "json" ? baas::LogFormat::JSONL : baas::LogFormat::TEXT,
+                                                 "fight", opts.run_id);
+                    baas::BAASLogger::set_global_mode(mode == "null" ? baas::LoggerMode::NULL_SINK :
+                            mode == "file" ? baas::LoggerMode::FILE_ONLY : baas::LoggerMode::STDERR_ONLY);
+                }
+                remote = baas::connect_ocr(request);
+                break;
+        }
+    } catch (const std::invalid_argument& error) {
+        std::cerr << error.what() << '\n';
+        if (request.command == baas::CliCommand::MCP || request.command == baas::CliCommand::CHECK) {
+            return 1;
+        }
+        return 2;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
         return 1;
     }
 
-    if (opts.show_help) {
-        print_usage(std::cout);
-        return 0;
-    }
-
-    const bool headless_mode =
-            opts.explicit_run_config ||
-            !opts.workflow_file.empty() ||
-            !opts.event_stream.empty() ||
-            opts.parent_pid.has_value();
-
-    auto stop_bridge = std::make_shared<SharedStopBridge>();
-
+    std::atomic<bool> stop_requested = false;
     try {
-        if (opts.event_stream == "stdout") {
-            baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
-        }
-
-        baas::init_globals(opts.project_dir);
+        baas::ProcessControl control(opts.parent_pid);
+        baas::init_globals(opts.project_dir, !remote);
 
         std::shared_ptr<baas::RuntimeEventSink> event_sink;
         if (!opts.event_stream.empty()) {
@@ -293,7 +224,7 @@ int main(int argc, char** argv)
                 );
             } else {
                 event_sink = baas::RuntimeEventSink::to_file(
-                        utf8_to_path(opts.event_stream),
+                        baas::utf8_to_path(opts.event_stream),
                         opts.workflow_id,
                         baas::workflow_resources().identity,
                         run_id
@@ -301,72 +232,22 @@ int main(int argc, char** argv)
             }
         }
 
-        struct ParentWatchdogGuard {
-            std::mutex mutex;
-            std::condition_variable cv;
-            bool stopping = false;
-            std::thread worker;
-
-            void start(const std::shared_ptr<SharedStopBridge>& bridge, std::uint64_t watched_pid)
-            {
-                worker = std::thread([this, bridge, watched_pid]() {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    while (!stopping) {
-                        if (!is_process_alive(watched_pid)) {
-                            lock.unlock();
-                            bridge->trigger_stop();
-                            return;
-                        }
-                        cv.wait_for(lock, std::chrono::milliseconds(200), [this]() { return stopping; });
-                    }
-                });
-            }
-
-            ~ParentWatchdogGuard()
-            {
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    stopping = true;
-                }
-                cv.notify_all();
-                if (worker.joinable()) {
-                    worker.join();
-                }
-            }
-        } parent_watchdog;
-        if (opts.parent_pid.has_value()) {
-            parent_watchdog.start(stop_bridge, *opts.parent_pid);
-        }
-
-        if (headless_mode) {
-            std::thread([stop_bridge]() {
-                std::string line;
-                while (std::getline(std::cin, line)) {
-                    const std::string cmd = trim_ascii(line);
-                    if (cmd == "stop" || cmd == "{\"cmd\":\"stop\"}") {
-                        stop_bridge->trigger_stop();
-                        return;
-                    }
-                }
-            }).detach();
-        }
-
         std::unique_ptr<baas::BAAS> session;
         if (looks_like_json_file_path(opts.run_config)) {
-            session = std::make_unique<baas::BAAS>(utf8_to_path(opts.run_config), "headless");
+            session = std::make_unique<baas::BAAS>(baas::utf8_to_path(opts.run_config), "headless");
         } else {
             baas::BAAS::check_config(opts.run_config);
             session = std::make_unique<baas::BAAS>(opts.run_config);
         }
 
-        struct SessionBridgeGuard {
-            std::shared_ptr<SharedStopBridge> bridge;
-            ~SessionBridgeGuard()
-            {
-                bridge->detach();
+        session->set_ocr_backend(std::move(remote));
+        std::jthread watcher([&](std::stop_token cancelled) {
+            control.wait(cancelled);
+            if (!cancelled.stop_requested()) {
+                stop_requested = true;
+                session->stop();
             }
-        } guard{stop_bridge};
-        stop_bridge->attach(session.get());
+        });
 
         baas::AutoFight fight(session.get());
         if (event_sink) {
@@ -375,15 +256,20 @@ int main(int argc, char** argv)
         if (!opts.workflow_file.empty()) {
             fight.init_workflow_file(opts.workflow_file);
         } else if (!opts.workflow_name.empty()) {
-            fight.init_workflow(utf8_to_path(opts.workflow_name));
+            fight.init_workflow(baas::utf8_to_path(opts.workflow_name));
         } else {
             fight.init_workflow();
         }
 
         fight.start_state_transition(opts.skip_enter_fight);
         return 0;
+    } catch (const baas::MissingAssetError& error) {
+        std::cerr << nlohmann::json{
+            {"error_code", "MISSING_ASSET"}, {"asset_id", "yolo-models"}, {"message", error.what()}
+        }.dump() << '\n';
+        return 3;
     } catch (const baas::HumanTakeOverError& e) {
-        if (stop_bridge->stop_requested.load(std::memory_order_acquire)) {
+        if (stop_requested.load(std::memory_order_acquire)) {
             return 0;
         }
         if (baas::BAASGlobalLogger != nullptr) {

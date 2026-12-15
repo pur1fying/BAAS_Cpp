@@ -1,6 +1,8 @@
 #ifndef BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_
 #define BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_
 
+#include <memory>
+
 #include <string>
 #include <vector>
 
@@ -9,7 +11,12 @@
 BAAS_NAMESPACE_BEGIN
 
 class BAASStaticConfig : public BAASConfig {
+    struct Key {};
+
 public:
+    explicit BAASStaticConfig(Key);
+    static void reset() noexcept;
+
     static const BAASStaticConfig* getStaticConfig();
 
     [[nodiscard]] inline std::vector<std::string> adb_binary_dirs() const noexcept
@@ -23,9 +30,7 @@ public:
     }
 
 private:
-    BAASStaticConfig();
-
-    static BAASStaticConfig* staticConfig;
+    static std::unique_ptr<BAASStaticConfig> staticConfig;
 };
 
 extern const BAASStaticConfig* static_config;

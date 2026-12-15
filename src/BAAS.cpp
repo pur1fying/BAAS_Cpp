@@ -7,7 +7,7 @@
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "feature/BAASFeature.h"
-#include "ocr/BAASOCR.h"
+#include "ocr_server/LocalOcrBackend.h"
 #include "procedure/BAASProcedure.h"
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASImageUtil.h"
@@ -142,6 +142,19 @@ void BAAS::_init_from_loaded_config()
 }
 
 BAAS::~BAAS() = default;
+
+void BAAS::set_ocr_backend(std::unique_ptr<IOcrBackend> backend)
+{
+    ocr_backend_ = std::move(backend);
+}
+
+IOcrBackend& BAAS::ocr_backend()
+{
+    if (!ocr_backend_) {
+        ocr_backend_ = std::make_unique<LocalOcrBackend>();
+    }
+    return *ocr_backend_;
+}
 
 void BAAS::ensure_running() const
 {
@@ -449,7 +462,10 @@ void BAAS::ocr_for_single_line(
     ensure_running();
     const ScreenshotFrame frame = latest_frame();
     const cv::Mat roi_img = frame.crop_native_from_1280(region);
-    BAASOCR::shared().ocr_for_single_line(language_code, roi_img, result, log_content, logger, candidates);
+    result = ocr_backend().ocr_for_single_line(language_code, roi_img, candidates);
+    if (logger && !log_content.empty()) {
+        logger->BAASInfo("Ocr [ " + log_content + " ] : " + result.text);
+    }
 }
 
 void BAAS::screenshot_cut(
@@ -471,7 +487,7 @@ void BAAS::ocr(
     ensure_running();
     const ScreenshotFrame frame = latest_frame();
     const cv::Mat roi_img = frame.crop_native_from_1280(region);
-    BAASOCR::shared().ocr(language_code, roi_img, result, logger, candidates);
+    result = ocr_backend().ocr(language_code, roi_img, candidates);
 }
 
 void BAAS::check_config(const std::string& config_name)

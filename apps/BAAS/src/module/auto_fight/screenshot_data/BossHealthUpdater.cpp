@@ -3,16 +3,17 @@
 #include <optional>
 #include <string>
 
-#include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 BossHealthUpdater::BossHealthUpdater(
         BAASLogger* logger,
+        IOcrBackend& backend,
         const RecognitionConfig& config
 )
     : BaseDataUpdater(logger),
+      backend_(backend),
       ocr_model_name(config.model),
       ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
       current_ocr_region(config.current_region[0], config.current_region[1],
@@ -20,7 +21,7 @@ BossHealthUpdater::BossHealthUpdater(
       max_ocr_region(config.max_region[0], config.max_region[1],
               config.max_region[2], config.max_region[3])
 {
-    BAASOCR::shared().init({ocr_model_name});
+    backend_.init_languages({ocr_model_name});
 }
 
 UpdaterResult BossHealthUpdater::update(const UpdaterRoundRequest& req)
@@ -76,14 +77,7 @@ std::optional<long long> BossHealthUpdater::_update_current_health(const Screens
 {
     const cv::Mat cropped_image = frame.crop_native_from_1280(current_ocr_region);
     TextLine ocr_result;
-    BAASOCR::shared().ocr_for_single_line(
-            ocr_model_name,
-            cropped_image,
-            ocr_result,
-            "c",
-            logger,
-            "0123456789"
-    );
+    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
     return std::stoll(ocr_result.text);
 }
 
@@ -91,14 +85,7 @@ std::optional<long long> BossHealthUpdater::_update_max_health(const ScreenshotF
 {
     const cv::Mat cropped_image = frame.crop_native_from_1280(max_ocr_region);
     TextLine ocr_result;
-    BAASOCR::shared().ocr_for_single_line(
-            ocr_model_name,
-            cropped_image,
-            ocr_result,
-            "",
-            nullptr,
-            "0123456789"
-    );
+    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
     return std::stoll(ocr_result.text);
 }
 
@@ -108,14 +95,7 @@ void BossHealthUpdater::_update_all(const ScreenshotFrame& frame, BossHealthUpda
     out.update_max = true;
     const cv::Mat cropped_image = frame.crop_native_from_1280(ocr_region);
     TextLine ocr_result;
-    BAASOCR::shared().ocr_for_single_line(
-            ocr_model_name,
-            cropped_image,
-            ocr_result,
-            "",
-            nullptr,
-            "0123456789/"
-    );
+    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789/");
     const std::string& text = ocr_result.text;
     const auto p = text.find('/');
     if (p == std::string::npos) {

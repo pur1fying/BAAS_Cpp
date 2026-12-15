@@ -29,8 +29,14 @@ void gen_hr_msg(
 
 enum class LoggerMode {
     CONSOLE_AND_FILE,
+    FILE_ONLY,
     STDERR_ONLY,
     NULL_SINK
+};
+
+enum class LogFormat {
+    TEXT,
+    JSONL
 };
 
 class BAASLogger {
@@ -48,6 +54,8 @@ public:
     static std::string current_time_string();
 
     static void set_global_mode(LoggerMode mode);
+
+    static void set_format(LogFormat format, const std::string& module, const std::string& run_id);
 
     static LoggerMode get_global_mode() noexcept;
 

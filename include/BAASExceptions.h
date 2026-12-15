@@ -28,6 +28,14 @@ private:
     std::string message_;
 };
 
+class MissingAssetError : public BAASException {
+public:
+    explicit MissingAssetError(const std::string& path)
+        : BAASException("Missing YOLO model: " + path)
+    {
+    }
+};
+
 // Invalid value supplied by user or external input.
 class ValueError : public BAASException {
 public:

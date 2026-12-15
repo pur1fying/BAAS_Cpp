@@ -1,32 +1,57 @@
-//
-// Created by Administrator on 2025/12/21.
-//
+#include "android/exports.h"
 
-#include <utils.h>
-#include <android/exports.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <utility>
 
-#ifdef __ANDROID__
+#include <nlohmann/json.hpp>
 
-OCR_NAMESPACE_BEGIN
+#include "RuntimePaths.h"
+#include "ocr_server/OcrServer.h"
 
-std::thread Android_global_server_thread;
+namespace {
 
-OCR_NAMESPACE_END
+std::mutex lifecycle;
+std::unique_ptr<baas::OcrServer> server;
 
-void start_server(const char* res_dir)
+} // namespace
+
+extern "C" void start_server(const char* res_dir)
 {
-    std::filesystem::path resource_path(res_dir);
-    BAAS_OCR::_init(resource_path);
-    BAAS_OCR::Android_global_server_thread = std::thread(BAAS_OCR::server_thread);
+    try {
+        std::lock_guard lock(lifecycle);
+        if (res_dir == nullptr || server) {
+            return;
+        }
+        baas::OcrServerConfig config;
+        config.project_dir = baas::utf8_to_path(res_dir);
+        std::ifstream input(config.project_dir / "config/global_setting.json");
+        if (!input) {
+            input.open(config.project_dir / "resource/global_setting.json");
+        }
+        const auto settings = nlohmann::json::parse(input);
+        const auto& endpoint = settings.at("ocr").at("server");
+        config.host = endpoint.value("host", "127.0.0.1");
+        config.port = endpoint.value("port", 1145);
+        if (config.port <= 0 || config.port > 65535) {
+            return;
+        }
+        auto candidate = std::make_unique<baas::OcrServer>(std::move(config));
+        candidate->start();
+        server = std::move(candidate);
+    } catch (...) {
+        // The legacy void ABI reports startup failure through the readiness probe.
+    }
 }
 
-void stop_server()
+extern "C" void stop_server()
 {
-    BAAS_OCR::server.stop();
-    if (BAAS_OCR::Android_global_server_thread.joinable())
-        BAAS_OCR::Android_global_server_thread.join();
-    BAAS_OCR::_cleanup();
+    try {
+        std::lock_guard lock(lifecycle);
+        server.reset();
+    } catch (...) {
+        // Do not propagate exceptions across the legacy C ABI.
+    }
 }
-
-
-#endif // __ANDROID__

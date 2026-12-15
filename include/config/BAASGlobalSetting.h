@@ -1,12 +1,19 @@
 #ifndef BAAS_CPP_CONFIG_BAASGLOBALSETTING_H_
 #define BAAS_CPP_CONFIG_BAASGLOBALSETTING_H_
 
+#include <memory>
+
 #include "config/BAASConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class BAASGlobalSetting : public BAASConfig {
+    struct Key {};
+
 public:
+    explicit BAASGlobalSetting(Key);
+    static void reset() noexcept;
+
     static BAASGlobalSetting* getGlobalSetting();
 
     static void check_global_setting_exist();
@@ -31,9 +38,7 @@ public:
     }
 
 private:
-    BAASGlobalSetting();
-
-    static BAASGlobalSetting* globalSetting;
+    static std::unique_ptr<BAASGlobalSetting> globalSetting;
 };
 
 extern BAASGlobalSetting* global_setting;

@@ -1,3 +1,5 @@
+target_sources(BAAS_APP PRIVATE src/rc/baas_app.manifest)
+
 BAAS_sub_title_LOG("BAAS_APP Windows Configure")
 
 if(BAAS_APP_USE_CUDA)
@@ -18,6 +20,8 @@ set(
         BAAS::httplib
         BAAS::spdlog
         BAAS::simdutf
+        bcrypt
+        advapi32
         shell32
         ws2_32
 )

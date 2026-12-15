@@ -1,18 +1,6 @@
 BAAS_hr_LOG("APP BAAS")
 
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/Version.cmake)
-
-project(BAAS_APP VERSION ${BAAS_APP_VERSION})
-
-configure_file(
-        ${CMAKE_CURRENT_LIST_DIR}/cmake/version.h.in
-        ${CMAKE_BINARY_DIR}/BAAS_APP_version.h
-)
-
-configure_file(
-        ${CMAKE_CURRENT_LIST_DIR}/cmake/version.txt.in
-        ${CMAKE_BINARY_DIR}/BAAS_APP_version.txt
-)
+project(BAAS_APP VERSION ${BAAS_VERSION_NUMERIC})
 
 if (MSVC)
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
@@ -54,6 +42,8 @@ message(STATUS "BAAS_APP Use CUDA : ${BAAS_APP_USE_CUDA}")
 set(
         BAAS_APP_MODULE_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/cli/ProcessControl.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/cli/RuntimeInstanceLock.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeEventSink.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/mcp/McpServer.cpp"
@@ -111,8 +101,12 @@ target_link_libraries(
         BAAS::YoloEngine
         BAAS::AutoFightWorkflowNative
         BAAS::AutoFightAuthoringNative
-        BAAS::httplib
+        BAAS::LocalHttp
 )
+
+if(WIN32)
+    target_link_libraries(BAAS_auto_fight_runtime PRIVATE bcrypt advapi32)
+endif()
 
 if(BUILD_BAAS_DEV_TOOLS)
     target_compile_definitions(
@@ -125,6 +119,12 @@ endif()
 add_executable(
         BAAS_APP
         main.cpp
+        src/cli/VersionCommand.cpp
+        src/cli/CliParser.cpp
+        src/cli/InfoCommand.cpp
+        src/cli/OcrCommand.cpp
+        src/cli/OcrServeCommand.cpp
+        src/cli/OcrConnection.cpp
 )
 
 if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
@@ -137,11 +137,34 @@ target_link_libraries(
         BAAS_APP
         PRIVATE
         BAAS_auto_fight_runtime
+        BAAS::OcrServer
+        BAAS::RemoteOcrClient
 )
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
 
 if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
+    add_test(
+            NAME BAAS_version_cli_test
+            COMMAND "${Python3_EXECUTABLE}" "${BAAS_PROJECT_PATH}/tests/infra/version_cli_test.py"
+                    "$<TARGET_FILE:BAAS_APP>" "${CMAKE_COMMAND}" "${BAAS_VERSION_STRING}" "${GIT_COMMIT_HASH}"
+    )
+    add_test(
+            NAME CliParserTest
+            COMMAND "${Python3_EXECUTABLE}" "${BAAS_PROJECT_PATH}/tests/infra/cli_parser_test.py"
+                    "$<TARGET_FILE:BAAS_APP>"
+    )
+    add_test(
+            NAME OcrServerProtocolTest
+            COMMAND "${Python3_EXECUTABLE}" "${BAAS_PROJECT_PATH}/tests/infra/ocr_server_protocol_test.py"
+                    "$<TARGET_FILE:BAAS_APP>"
+    )
+    set_tests_properties(CliParserTest OcrServerProtocolTest PROPERTIES TIMEOUT 90)
+    add_executable(RemoteOcrClientTest "${BAAS_PROJECT_PATH}/tests/infra/RemoteOcrClientTest.cpp")
+    target_link_libraries(RemoteOcrClientTest PRIVATE BAAS::RemoteOcrClient BAAS::OcrServer)
+    set_target_properties(RemoteOcrClientTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/bin")
+    add_test(NAME RemoteOcrClientTest COMMAND RemoteOcrClientTest WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    set_tests_properties(RemoteOcrClientTest PROPERTIES TIMEOUT 60)
     set(_baas_autofight_test_dir "${CMAKE_BINARY_DIR}/tests/bin")
     add_executable(
             AutoFightExecutionTest

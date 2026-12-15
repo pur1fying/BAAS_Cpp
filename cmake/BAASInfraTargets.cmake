@@ -15,6 +15,17 @@ function(_baas_apply_common_compile_options target_name)
     endif()
 endfunction()
 
+if(TARGET BAAS::httplib)
+    add_library(BAAS_local_http STATIC "${BAAS_PROJECT_PATH}/src/BAASLocalHttp.cpp")
+    add_library(BAAS::LocalHttp ALIAS BAAS_local_http)
+    _baas_apply_common_compile_options(BAAS_local_http)
+    target_include_directories(BAAS_local_http PUBLIC "${BAAS_PROJECT_PATH}/include")
+    target_link_libraries(BAAS_local_http PUBLIC BAAS::httplib)
+    if(WIN32)
+        target_link_libraries(BAAS_local_http PUBLIC ws2_32)
+    endif()
+endif()
+
 # Layer 0: Pure data types, exceptions, thread-safe queue & thread pool (zero OpenCV / filesystem).
 add_library(
         BAAS_core_types
@@ -66,6 +77,7 @@ add_library(
         BAAS_util
         STATIC
         "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
+        "${BAAS_PROJECT_PATH}/src/RuntimePaths.cpp"
         "${BAAS_PROJECT_PATH}/src/BAASLogger.cpp"
         "${BAAS_PROJECT_PATH}/src/ScreenshotFrame.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASChronoUtil.cpp"
@@ -78,6 +90,9 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/utils/BAASImageUtil.cpp"
 )
 add_library(BAAS::Util ALIAS BAAS_util)
+if(WIN32)
+    target_compile_definitions(BAAS_util PUBLIC SPDLOG_WCHAR_FILENAMES)
+endif()
 _baas_apply_common_compile_options(BAAS_util)
 target_include_directories(
         BAAS_util

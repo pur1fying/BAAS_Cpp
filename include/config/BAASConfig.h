@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <typeinfo>
 
@@ -565,7 +566,7 @@ protected:
 };
 
 extern const BAASConfig* config_name_change;
-extern const BAASConfig* default_global_setting;
+extern std::unique_ptr<const BAASConfig> default_global_setting;
 
 BAAS_NAMESPACE_END
 

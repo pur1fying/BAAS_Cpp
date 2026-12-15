@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include "ocr/BAASOCR.h"
 #include "utils/BAASImageUtil.h"
 #include "utils/BAASStringUtil.h"
 
@@ -18,28 +17,23 @@ const std::vector<std::string> BattleTimeUpdater::supported_time_formats = {
 
 BattleTimeUpdater::BattleTimeUpdater(
         BAASLogger* logger,
+        IOcrBackend& backend,
         const RecognitionConfig& config
 )
     : BaseDataUpdater(logger),
+      backend_(backend),
       time_format(config.time_format),
       ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
       ocr_model_name(config.model)
 {
-    BAASOCR::shared().init({ocr_model_name});
+    backend_.init_languages({ocr_model_name});
 }
 
 UpdaterResult BattleTimeUpdater::update(const UpdaterRoundRequest& req)
 {
     const cv::Mat cropped_image = req.frame.crop_native_from_1280(ocr_region);
     TextLine ocr_result;
-    BAASOCR::shared().ocr_for_single_line(
-            ocr_model_name,
-            cropped_image,
-            ocr_result,
-            "",
-            nullptr,
-            "0123456789:."
-    );
+    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789:.");
 
     switch (time_format) {
         case 0: {

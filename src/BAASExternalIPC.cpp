@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <filesystem>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -17,6 +18,11 @@
 BAAS_NAMESPACE_BEGIN
 
 #ifdef _WIN32
+static std::wstring mapping_name(const std::string& value)
+{
+    return std::filesystem::path(std::u8string(value.begin(), value.end())).wstring();
+}
+
 std::size_t query_shm_size(void* p_buf_ptr)
 {
     if (p_buf_ptr == nullptr) {
@@ -53,7 +59,8 @@ std::mutex Shared_Memory::shm_map_mutex;
 shm_core::shm_core(
         const std::string& name,
         std::size_t requested_size,
-        const unsigned char* data
+        const unsigned char* data,
+        bool exclusive
 )
 {
     if (name.empty()) {
@@ -61,12 +68,12 @@ shm_core::shm_core(
     }
     this->shm_name = name;
 
-    if (shared_memory_exists(name.c_str())) {
+    if (!exclusive && shared_memory_exists(name.c_str())) {
 #ifdef _WIN32
-        this->hMapFile = OpenFileMappingA(
+        this->hMapFile = OpenFileMappingW(
                 FILE_MAP_ALL_ACCESS,
                 FALSE,
-                name.c_str()
+                mapping_name(name).c_str()
         );
         if (this->hMapFile == nullptr) {
             DWORD err = GetLastError();
@@ -125,14 +132,19 @@ shm_core::shm_core(
         const auto size_u64 = static_cast<std::uint64_t>(requested_size);
         const DWORD max_size_high = static_cast<DWORD>((size_u64 >> 32) & 0xFFFFFFFFULL);
         const DWORD max_size_low = static_cast<DWORD>(size_u64 & 0xFFFFFFFFULL);
-        this->hMapFile = CreateFileMappingA(
+        this->hMapFile = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 nullptr,
                 PAGE_READWRITE,
                 max_size_high,
                 max_size_low,
-                name.c_str()
+                mapping_name(name).c_str()
         );
+        if (exclusive && this->hMapFile != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(this->hMapFile);
+            this->hMapFile = nullptr;
+            throw Shared_Memory_Error("Shared memory already exists");
+        }
         if (this->hMapFile == nullptr) {
             DWORD err = GetLastError();
             throw Shared_Memory_Error("CreateFileMapping failed: " + std::to_string(err));
@@ -157,7 +169,7 @@ shm_core::shm_core(
             throw;
         }
 #elif UNIX_LIKE_PLATFORM
-        this->shm_fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
+        this->shm_fd = shm_open(name.c_str(), O_CREAT | O_RDWR | (exclusive ? O_EXCL : 0), 0600);
         if (this->shm_fd == -1) {
             throw Shared_Memory_Error("shm_open failed: " + std::to_string(errno));
         }
@@ -450,10 +462,10 @@ bool shared_memory_exists(const char* name)
     }
     try {
 #ifdef _WIN32
-        HANDLE hFileMapping = OpenFileMappingA(
+        HANDLE hFileMapping = OpenFileMappingW(
                 FILE_MAP_READ,
                 FALSE,
-                name
+                baas::mapping_name(name).c_str()
         );
         if (hFileMapping == nullptr) {
             return false;
@@ -483,10 +495,10 @@ std::size_t get_shared_memory_size(const char* name)
     try {
         std::size_t sz = 0;
 #ifdef _WIN32
-        HANDLE hFileMapping = OpenFileMappingA(
+        HANDLE hFileMapping = OpenFileMappingW(
                 FILE_MAP_READ,
                 FALSE,
-                name
+                baas::mapping_name(name).c_str()
         );
         if (hFileMapping != nullptr) {
             void* pBuf = MapViewOfFile(

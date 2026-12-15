@@ -14,7 +14,7 @@ std::filesystem::path BAAS_AUTO_FIGHT_WORKFLOW_DIR;
 
 std::filesystem::path BAAS_YOLO_MODEL_DIR;
 
-void init_globals(const std::filesystem::path& project_dir)
+void init_globals(const std::filesystem::path& project_dir, bool local_ocr)
 {
     BAASSystemUtil::initWinsock();
     init_path(project_dir);
@@ -29,7 +29,9 @@ void init_globals(const std::filesystem::path& project_dir)
     BAASGlobalLogger->Path(BAAS_PROJECT_DIR);
     resource = BAASImageResource::get_instance();
     static_config = BAASStaticConfig::getStaticConfig();
-    BAASOCR::shared().update_valid_languages();
+    if (local_ocr) {
+        BAASOCR::shared().update_valid_languages();
+    }
     BAASFeature::load();
     BAASProcedure::load();
 
@@ -37,7 +39,7 @@ void init_globals(const std::filesystem::path& project_dir)
 
     config_name_change = new BAASConfig(CONFIG_TYPE_CONFIG_NAME_CHANGE);
     config_template = new BAASUserConfig(CONFIG_TYPE_DEFAULT_CONFIG);
-    default_global_setting = new BAASConfig(CONFIG_TYPE_DEFAULT_GLOBAL_SETTING);
+    default_global_setting = std::make_unique<BAASConfig>(CONFIG_TYPE_DEFAULT_GLOBAL_SETTING);
 
     BAASGlobalLogger->sub_title("Config Dir");
     BAASGlobalLogger->Path(BAAS_CONFIG_DIR);

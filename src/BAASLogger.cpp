@@ -6,6 +6,8 @@
 #include <iomanip>
 #include <sstream>
 
+#include <nlohmann/json.hpp>
+#include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/null_sink.h>
 
 #include "BAASExceptions.h"
@@ -26,6 +28,36 @@ const std::string BAAS_LOGGER_DIVIDER_LINE = std::string(80, '=');
 
 namespace {
 
+LogFormat output_format = LogFormat::TEXT;
+std::string log_module;
+std::string log_run;
+
+class JsonFormatter final : public spdlog::formatter {
+public:
+    void format(const spdlog::details::log_msg& message, spdlog::memory_buf_t& buffer) override
+    {
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                message.time.time_since_epoch()).count();
+        const auto level = spdlog::level::to_string_view(message.level);
+        const auto pid = spdlog::details::os::pid();
+        const nlohmann::json record = {
+            {"source", "baas_cpp"}, {"timestamp", timestamp},
+            {"level", std::string(level.data(), level.size())}, {"module", log_module},
+            {"session_id", std::to_string(pid)}, {"run_id", log_run}, {"pid", pid},
+            {"message", std::string(message.payload.data(), message.payload.size())},
+            {"fields", nlohmann::json::object()}
+        };
+        auto line = record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        line.push_back('\n');
+        buffer.append(line.data(), line.data() + line.size());
+    }
+
+    std::unique_ptr<spdlog::formatter> clone() const override
+    {
+        return std::make_unique<JsonFormatter>();
+    }
+};
+
 constexpr const char* kLogPattern = "[%Y-%m-%d %H:%M:%S.%e] [%l] %v";
 
 void configure_spdlog_instance(const std::shared_ptr<spdlog::logger>& logger_ptr)
@@ -33,7 +65,11 @@ void configure_spdlog_instance(const std::shared_ptr<spdlog::logger>& logger_ptr
     if (!logger_ptr) {
         return;
     }
-    logger_ptr->set_pattern(kLogPattern);
+    if (output_format == LogFormat::JSONL) {
+        logger_ptr->set_formatter(std::make_unique<JsonFormatter>());
+    } else {
+        logger_ptr->set_pattern(kLogPattern);
+    }
     logger_ptr->set_level(spdlog::level::debug);
 }
 
@@ -69,6 +105,14 @@ void gen_hr_msg(
           std::string(static_cast<std::size_t>(right_space_len), ' ') + "|";
 }
 
+void BAASLogger::set_format(LogFormat format, const std::string& module, const std::string& run_id)
+{
+    std::lock_guard lock(logger_mutex);
+    output_format = format;
+    log_module = module;
+    log_run = run_id;
+}
+
 void BAASLogger::set_global_mode(LoggerMode mode)
 {
     std::lock_guard<std::mutex> lock(logger_mutex);
@@ -102,7 +146,7 @@ void BAASLogger::ensure_log_folder_unlocked()
     }
     const std::filesystem::path output_root =
             BAAS_OUTPUT_DIR.empty() ? std::filesystem::path("output") : BAAS_OUTPUT_DIR;
-    folder_path = output_root / current_time_string();
+    folder_path = output_root / (current_time_string() + "-" + std::to_string(spdlog::details::os::pid()));
     std::filesystem::create_directories(folder_path);
 }
 
@@ -182,26 +226,26 @@ BAASLogger::BAASLogger(
             return;
         }
 
-        enable = 0b11;
+        enable = mode_ == LoggerMode::FILE_ONLY ? 0b10 : 0b11;
         ensure_log_folder_unlocked();
-
-        auto stdout_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        const std::string console_name = is_global_instance ? "console" : (name + "_console");
-        consoleLogger = std::make_shared<spdlog::logger>(console_name, std::move(stdout_sink));
-        configure_spdlog_instance(consoleLogger);
-
-        filename = is_global_instance ? "global_log.txt" : (name + ".txt");
-        const std::filesystem::path log_file_path = folder_path / filename;
-        if (log_file_path.has_parent_path()) {
-            std::filesystem::create_directories(log_file_path.parent_path());
+        if (mode_ != LoggerMode::FILE_ONLY) {
+            auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+            const auto console_name = is_global_instance ? "console" : (name + "_console");
+            consoleLogger = std::make_shared<spdlog::logger>(console_name, std::move(sink));
+            configure_spdlog_instance(consoleLogger);
         }
-        auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_file_path.string(), true);
+        filename = is_global_instance ? "global_log.txt" : (name + ".txt");
+        if (output_format == LogFormat::JSONL) {
+            filename = "baas-cpp-" + log_module + (is_global_instance ? "" : "-" + name) + ".jsonl";
+        }
+        const auto log_file_path = folder_path / utf8_to_path(filename).filename();
+        auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                log_file_path.native(), 10 * 1024 * 1024, 4);
         const std::string file_logger_name = is_global_instance ? "file_logger" : (name + "_file_logger");
         fileLogger = std::make_shared<spdlog::logger>(file_logger_name, std::move(file_sink));
         configure_spdlog_instance(fileLogger);
 
-        spdlog::drop(file_logger_name);
-        spdlog::register_logger(fileLogger);
+        fileLogger->flush_on(spdlog::level::warn);
     } catch (const spdlog::spdlog_ex& ex) {
         throw RuntimeError("Logger Init Failed : " + std::string(ex.what()));
     }
@@ -211,7 +255,6 @@ BAASLogger::~BAASLogger()
 {
     flush();
     if (fileLogger) {
-        spdlog::drop(fileLogger->name());
         fileLogger.reset();
     }
     consoleLogger.reset();

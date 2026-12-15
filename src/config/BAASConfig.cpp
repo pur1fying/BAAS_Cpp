@@ -318,6 +318,6 @@ void BAASConfig::_init_config()
 }
 
 const BAASConfig* config_name_change = nullptr;
-const BAASConfig* default_global_setting = nullptr;
+std::unique_ptr<const BAASConfig> default_global_setting;
 
 BAAS_NAMESPACE_END
