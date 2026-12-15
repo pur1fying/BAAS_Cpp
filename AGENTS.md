@@ -97,3 +97,17 @@
 - BAAS 全生态研发进度统一维护在 `../blue_archive_auto_script/roadmap/`（`blue_archive_auto_script` 的 `master` 分支，基准 `5158a79ad`；**严禁在本仓复制 `roadmap/` 副本**）。
 - **每次在本仓处理问题、修复 Bug、推进里程碑或新增功能后**，任务收尾前必须定位 `blue_archive_auto_script` 挂载 `master` 的 worktree（`git -C ../blue_archive_auto_script worktree list`），严格按 `roadmap/README.md` §4–§5 原子完成 5 步同步：`tasks/<id>.md`（含真实 commit SHA/PR/验收结果）→ 重算全图 `ready` 与 DAG 校验 → `02-开发看板.md` → `01-节点推进图.canvas`（正文、状态色、出边色及零重叠网格）→ `00-总览看板.md` 与 `03-进度总表.md`（UTF-8 + LF）。
 - 仅纯只读分析/问答不修改 `roadmap/`；未获用户明确指令不得代为 `git push`。
+
+---
+
+## 8. 代码审批门禁、开发者职责边界与合并后阶段总结
+
+1. **所有代码必须经过审批之后才能够合入**：
+   - 任何代码改动（含 `BAAS_APP`/CLI、OCR/ORT 优化、SIMD 向量化、CI workflow 与 CMake/Conan 变更）合入前，必须通过自动化测试/锁频基准/实测门禁，并由**独立 Reviewer Agent** 按对应模块审批规则（Review Rubric）逐条零违规核验、在 `../blue_archive_auto_script/roadmap/handoffs/reviews/` 落盘 `PASS` 签字单；严禁开发者自审自合。
+   - **分层放行边界**：本地集成分支（如 `pur1fy_dev`）可凭独立 Reviewer 签字（涉跨仓契约须加总控契约评审签字）自动合入；**规划定稿、合入 `main`、`git push`/打 tag 发版与标准修订提案**必须暂停等待 `@pur1fy` 人工终审。
+2. **严格遵守 `@pur1fy` 职责边界（不越界修改 `@Kiramei` 主导模块）**：
+   - 本仓全权归属 `@pur1fy`；涉及 `baas-tauri` 更新器（`crates/baas-updater/`）、`src-tauri/`、Android `bootstrap.py` overlay 或客户端常规页等 `@Kiramei` 主导模块联动时，严禁越界修改，一律在 `../blue_archive_auto_script/roadmap/handoffs/contracts/` 输出版本化契约或 Issue 提案移交协同。
+3. **活标准演进协议（Standard RFC）**：
+   - 分模块审批规则为可演进基线；持续开发中若发现规则过时或需补充，须在 `../blue_archive_auto_script/roadmap/handoffs/rfc/` 提交 Standard RFC，经复核与 `@pur1fy` 批准后同步更新各仓 `AGENTS.md`，严禁擅自破规合入。
+4. **每次代码合并后必须输出阶段总结并写入文档**：
+   - 每次合入集成分支后，须由总控文档组在 `../blue_archive_auto_script/roadmap/stage-summaries/` 归档阶段复盘（Commit、评审记录、单测/锁频/CI OCR 测试数据与跨组契约影响）并完成 `roadmap/` 5 步同步；里程碑合入同步提炼并中英 1:1 写入 `../baas-tauri/docs/`。
