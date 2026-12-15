@@ -56,6 +56,9 @@ def main():
                 language = {"language": ["en-us"]}
                 assert send("/init_model", language)["ret"] == [1]
                 assert "en-us" in send("/health")["loaded_languages"]
+                send("/release_model", {"language": ["ja-jp"], "gpu_id": 0})
+                assert send("/health")["provider"] == "cpu"
+                assert send("/init_model", language)["ret"] == [2]
                 send("/init_model", {"language": ["zh-cn"], "gpu_id": 0}, expected=409)
                 image = app.parent / "resource/ocr_models/test_images/en-us.png"
                 single = {"language": "en-us", "image": {"pass_method": 2, "local_path": str(image)}}

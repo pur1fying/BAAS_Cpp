@@ -332,7 +332,9 @@ void OcrServer::dispatch(const httplib::Request& request, httplib::Response& res
             throw std::invalid_argument("Invalid language list");
         }
         Json result;
-        const int gpu = option(body, "gpu_id", active_gpu_, -1, 65535);
+        const int gpu = route == "/init_model"
+                ? option(body, "gpu_id", active_gpu_, -1, 65535)
+                : active_gpu_;
         if (route == "/init_model") {
             if (!loaded_.empty() && gpu != active_gpu_) {
                 reply(response, 409, {{"error_code", "OCR_PROVIDER_CONFLICT"}});
