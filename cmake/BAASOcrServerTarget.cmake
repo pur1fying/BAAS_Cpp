@@ -1,5 +1,12 @@
 include_guard(GLOBAL)
 
+# Keep the client and server handshake in sync even when MSVC include discovery is localized.
+set_property(SOURCE
+        "${BAAS_PROJECT_PATH}/src/ocr_server/OcrServer.cpp"
+        "${BAAS_PROJECT_PATH}/src/ocr_server/RemoteOcrClient.cpp"
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h"
+)
+
 add_library(BAAS_ocr_server_core STATIC
         "${BAAS_PROJECT_PATH}/src/ocr_server/OcrServer.cpp"
         "${BAAS_PROJECT_PATH}/src/ocr_server/OcrPriorityScheduler.cpp"

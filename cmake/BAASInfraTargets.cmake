@@ -90,6 +90,8 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/utils/BAASImageUtil.cpp"
 )
 add_library(BAAS::Util ALIAS BAAS_util)
+set_property(SOURCE "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h")
 if(WIN32)
     target_compile_definitions(BAAS_util PUBLIC SPDLOG_WCHAR_FILENAMES)
 endif()

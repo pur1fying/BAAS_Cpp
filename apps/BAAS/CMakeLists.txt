@@ -127,6 +127,14 @@ add_executable(
         src/cli/OcrConnection.cpp
 )
 
+set_property(SOURCE
+        src/cli/VersionCommand.cpp
+        src/cli/InfoCommand.cpp
+        src/cli/OcrCommand.cpp
+        src/cli/OcrConnection.cpp
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h"
+)
+
 if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
     target_compile_definitions(BAAS_APP PRIVATE BAAS_GIT_COMMIT="${GIT_COMMIT_HASH}")
 else()
