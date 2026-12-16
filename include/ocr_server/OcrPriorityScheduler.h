@@ -1,6 +1,7 @@
 #ifndef BAAS_CPP_OCR_SERVER_OCRPRIORITYSCHEDULER_H_
 #define BAAS_CPP_OCR_SERVER_OCRPRIORITYSCHEDULER_H_
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +21,10 @@ struct OcrQueueStatus {
 
 class OcrPriorityScheduler {
 public:
-    explicit OcrPriorityScheduler(std::size_t capacity);
+    explicit OcrPriorityScheduler(
+            std::size_t capacity,
+            std::chrono::milliseconds high_timeout = std::chrono::milliseconds(500)
+    );
 
     bool run(bool high, const std::function<void()>& operation);
     void stop();
@@ -30,6 +34,7 @@ private:
     void finish();
 
     const std::size_t capacity_;
+    const std::chrono::milliseconds high_timeout_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<std::uint64_t> high_;

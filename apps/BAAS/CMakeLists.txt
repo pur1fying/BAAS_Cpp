@@ -120,6 +120,7 @@ add_executable(
         BAAS_APP
         main.cpp
         src/cli/VersionCommand.cpp
+        src/cli/CrashReport.cpp
         src/cli/CliParser.cpp
         src/cli/InfoCommand.cpp
         src/cli/OcrCommand.cpp
@@ -174,6 +175,22 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_test(NAME RemoteOcrClientTest COMMAND RemoteOcrClientTest WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     set_tests_properties(RemoteOcrClientTest PROPERTIES TIMEOUT 60)
     set(_baas_autofight_test_dir "${CMAKE_BINARY_DIR}/tests/bin")
+    add_executable(CrashReportProbe
+            "${BAAS_PROJECT_PATH}/tests/infra/CrashReportProbe.cpp"
+            src/cli/CrashReport.cpp
+    )
+    target_include_directories(CrashReportProbe PRIVATE include "${BAAS_PROJECT_PATH}/include")
+    if(WIN32)
+        target_sources(CrashReportProbe PRIVATE src/cli/RuntimeInstanceLock.cpp)
+        target_link_libraries(CrashReportProbe PRIVATE BAAS::nlohmann_json advapi32 bcrypt)
+    endif()
+    set_target_properties(CrashReportProbe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_baas_autofight_test_dir}")
+    add_test(
+            NAME CrashReportTest
+            COMMAND "${Python3_EXECUTABLE}" "${BAAS_PROJECT_PATH}/tests/infra/crash_report_test.py"
+                    "$<TARGET_FILE:CrashReportProbe>"
+    )
+    set_tests_properties(CrashReportTest PROPERTIES TIMEOUT 45)
     add_executable(
             AutoFightExecutionTest
             "${BAAS_PROJECT_PATH}/tests/auto_fight_workflow/native/AutoFightExecutionTest.cpp"

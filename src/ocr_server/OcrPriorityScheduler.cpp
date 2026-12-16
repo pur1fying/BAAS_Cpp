@@ -6,8 +6,11 @@
 
 BAAS_NAMESPACE_BEGIN
 
-OcrPriorityScheduler::OcrPriorityScheduler(std::size_t capacity)
-    : capacity_(capacity)
+OcrPriorityScheduler::OcrPriorityScheduler(
+        std::size_t capacity,
+        std::chrono::milliseconds high_timeout
+)
+    : capacity_(capacity), high_timeout_(high_timeout)
 {
     if (capacity < 2 || capacity > 64) {
         throw std::invalid_argument("Queue capacity must be between 2 and 64");
@@ -16,7 +19,7 @@ OcrPriorityScheduler::OcrPriorityScheduler(std::size_t capacity)
 
 bool OcrPriorityScheduler::run(bool high, const std::function<void()>& operation)
 {
-    const auto timeout = std::chrono::milliseconds(high ? 500 : 5000);
+    const auto timeout = high ? high_timeout_ : std::chrono::milliseconds(5000);
     {
         std::unique_lock lock(mutex_);
         auto& pending = high ? high_ : normal_;

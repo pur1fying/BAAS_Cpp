@@ -45,6 +45,10 @@ public:
 
     [[nodiscard]] std::optional<std::string> handle_jsonrpc_line(const std::string& raw_line);
 
+    void enable_workspace_events();
+    std::string take_workspace_event();
+    [[nodiscard]] std::string status_json(const std::string& transport, const std::string& url) const;
+
     [[nodiscard]] const PathPolicy& path_policy() const noexcept
     {
         return path_policy_;
@@ -56,12 +60,24 @@ private:
             std::string baas_cpp_commit
     );
 
+    void report_change(
+            const std::string& operation,
+            const std::string& relative_path,
+            const std::string& hash,
+            const std::string& previous_path = {}
+    );
+
+    std::string pending_event_;
+    bool events_enabled_ = false;
+    std::string last_tool_;
     PathPolicy path_policy_;
     RecoveryStore recovery_store_;
     DraftStore draft_store_;
     FileCommitter committer_;
     std::string baas_cpp_commit_;
 };
+
+int report_mcp_failure(const std::string& message);
 
 int run_auto_fight_mcp_server(
         const std::vector<std::string>& utf8_args,

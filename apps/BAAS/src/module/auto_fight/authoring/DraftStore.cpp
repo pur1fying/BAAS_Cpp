@@ -234,15 +234,31 @@ std::optional<DraftSnapshot> DraftStore::get_draft(const std::string& draft_id) 
     return to_snapshot(*entry);
 }
 
-std::vector<DraftSnapshot> DraftStore::list_drafts() const
+std::vector<std::shared_ptr<DraftStore::ManagedDraft>> DraftStore::entries() const
 {
-    std::vector<std::shared_ptr<ManagedDraft>> entries;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [_, ptr] : drafts_) {
-            entries.push_back(ptr);
+    std::vector<std::shared_ptr<ManagedDraft>> result;
+    std::lock_guard lock(mutex_);
+    for (const auto& pair : drafts_) {
+        result.push_back(pair.second);
+    }
+    return result;
+}
+
+std::size_t DraftStore::open_draft_count() const
+{
+    std::size_t count = 0;
+    for (const auto& draft : entries()) {
+        std::lock_guard lock(draft->mutex);
+        if (draft->status == "open") {
+            ++count;
         }
     }
+    return count;
+}
+
+std::vector<DraftSnapshot> DraftStore::list_drafts() const
+{
+    const auto entries = this->entries();
     std::vector<DraftSnapshot> out;
     out.reserve(entries.size());
     for (const auto& ptr : entries) {

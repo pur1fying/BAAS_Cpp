@@ -10,13 +10,18 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#else
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <charconv>
-#include <thread>
 #include <iostream>
+#include <mutex>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -38,6 +43,90 @@
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+// A stalled diagnostics consumer must not prevent RPC replies or supervised shutdown.
+class McpDiagnostics {
+public:
+#ifdef _WIN32
+    McpDiagnostics()
+    {
+        if (GetFileType(output_) != FILE_TYPE_PIPE) {
+            return;
+        }
+        // Switching to PIPE_NOWAIT can fail with ERROR_PIPE_BUSY once a frame is queued.
+        // Set the mode once, before the handshake, and restore it when the session ends.
+        if (!GetNamedPipeHandleStateW(output_, &mode_, nullptr, nullptr, nullptr, nullptr, 0)) {
+            disabled_ = true;
+        } else if (!(mode_ & PIPE_NOWAIT)) {
+            DWORD nonblocking = mode_ | PIPE_NOWAIT;
+            restore_ = SetNamedPipeHandleState(output_, &nonblocking, nullptr, nullptr) != FALSE;
+            disabled_ = !restore_;
+        }
+    }
+
+    ~McpDiagnostics()
+    {
+        if (restore_) {
+            SetNamedPipeHandleState(output_, &mode_, nullptr, nullptr);
+        }
+    }
+#else
+    McpDiagnostics()
+    {
+        // Both CLI entry points own this process. A closed pipe is a failed write.
+        std::signal(SIGPIPE, SIG_IGN);
+    }
+#endif
+
+    bool try_write(const std::string& message)
+    {
+        if (message.empty() || message.size() >= 4096) {
+            return false;
+        }
+        std::unique_lock lock(writer_, std::try_to_lock);
+        if (!lock || disabled_) {
+            return false;
+        }
+        const auto line = message + '\n';
+#ifdef _WIN32
+        DWORD written = 0;
+        const bool ok = WriteFile(output_, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        const bool complete = ok && written == line.size();
+#else
+        const auto limit = fpathconf(STDERR_FILENO, _PC_PIPE_BUF);
+        if (limit <= 0 || line.size() > static_cast<std::size_t>(limit)) {
+            return false;
+        }
+        const int flags = fcntl(STDERR_FILENO, F_GETFL);
+        if (flags == -1) {
+            return false;
+        }
+        const bool restore = (flags & O_NONBLOCK) == 0;
+        if (restore && fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) == -1) {
+            return false;
+        }
+        const auto written = write(STDERR_FILENO, line.data(), line.size());
+        if (restore && fcntl(STDERR_FILENO, F_SETFL, flags) == -1) {
+            disabled_ = true;
+        }
+        const bool complete = written == static_cast<ssize_t>(line.size());
+#endif
+        // Do not turn a short write into a malformed record by appending another event.
+        if (!complete && written > 0) {
+            disabled_ = true;
+        }
+        return complete;
+    }
+
+private:
+    std::mutex writer_;
+    bool disabled_ = false;
+#ifdef _WIN32
+    HANDLE output_ = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode_ = 0;
+    bool restore_ = false;
+#endif
+};
 
 using OrderedJson = nlohmann::ordered_json;
 
@@ -395,12 +484,12 @@ bool parse_mcp_cli_options(
                 std::size_t pos = 0;
                 const int parsed = std::stoi(*val, &pos);
                 if (pos != val->size() || parsed < 0 || parsed > 65535) {
-                    out_error = "Invalid --port value: " + *val;
+                    out_error = "Invalid --port value";
                     return false;
                 }
                 out_options.port = parsed;
             } catch (const std::exception&) {
-                out_error = "Invalid --port value: " + *val;
+                out_error = "Invalid --port value";
                 return false;
             }
         } else if (arg.rfind("--port=", 0) == 0) {
@@ -409,22 +498,22 @@ bool parse_mcp_cli_options(
                 std::size_t pos = 0;
                 const int parsed = std::stoi(val, &pos);
                 if (pos != val.size() || parsed < 0 || parsed > 65535) {
-                    out_error = "Invalid --port value: " + val;
+                    out_error = "Invalid --port value";
                     return false;
                 }
                 out_options.port = parsed;
             } catch (const std::exception&) {
-                out_error = "Invalid --port value: " + val;
+                out_error = "Invalid --port value";
                 return false;
             }
         } else {
-            out_error = "Unsupported argument in exclusive --mcp mode: " + arg;
+            out_error = "Unsupported argument in exclusive --mcp mode";
             return false;
         }
     }
 
     if (out_options.transport != "stdio" && out_options.transport != "http") {
-        out_error = "Invalid --transport '" + out_options.transport + "' (expected 'stdio' or 'http').";
+        out_error = "Invalid --transport (expected 'stdio' or 'http').";
         return false;
     }
     if (out_options.workspace_dir.empty()) {
@@ -432,7 +521,7 @@ bool parse_mcp_cli_options(
         return false;
     }
     if (out_options.transport == "http" && !is_mcp_loopback_host(out_options.host)) {
-        out_error = "Non-loopback --host '" + out_options.host + "' is forbidden; only 127.0.0.1, ::1, or localhost are allowed.";
+        out_error = "Non-loopback --host is forbidden. Use 127.0.0.1, ::1, or localhost.";
         return false;
     }
     return true;
@@ -462,6 +551,51 @@ std::unique_ptr<McpWorkspaceSession> McpWorkspaceSession::create(
     }
     return std::unique_ptr<McpWorkspaceSession>(
             new McpWorkspaceSession(std::move(*policy), baas_cpp_commit));
+}
+
+void McpWorkspaceSession::enable_workspace_events()
+{
+    events_enabled_ = true;
+}
+
+std::string McpWorkspaceSession::status_json(const std::string& transport, const std::string& url) const
+{
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    const OrderedJson status = {
+        {"running", true}, {"transport", transport}, {"url", url},
+        {"workspace", fs_path_to_utf8(path_policy_.canonical_root())},
+        {"lease_owner_pid", pid}, {"active_drafts", draft_store_.open_draft_count()},
+        {"last_tool", last_tool_}, {"last_error", nullptr}
+    };
+    return OrderedJson{{"type", "mcp_status"}, {"status", status}}.dump();
+}
+
+void McpWorkspaceSession::report_change(
+        const std::string& operation,
+        const std::string& relative_path,
+        const std::string& hash,
+        const std::string& previous_path
+)
+{
+    if (!events_enabled_) {
+        return;
+    }
+    OrderedJson event = {
+        {"type", "workspace_changed"}, {"op", operation}, {"relative_path", relative_path}, {"sha256", hash}
+    };
+    if (!previous_path.empty()) {
+        event["source_relative_path"] = previous_path;
+    }
+    pending_event_ = event.dump();
+}
+
+std::string McpWorkspaceSession::take_workspace_event()
+{
+    return std::exchange(pending_event_, {});
 }
 
 std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::string& raw_line)
@@ -572,6 +706,10 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
 
     if (method == "tools/call") {
         const std::string tool_name = str_arg(params, "name");
+        if (events_enabled_ && tool_name.size() <= 64 &&
+            tool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") == std::string::npos) {
+            last_tool_ = tool_name;
+        }
         const OrderedJson args = (params.contains("arguments") && params["arguments"].is_object())
                 ? params["arguments"]
                 : OrderedJson::object();
@@ -737,6 +875,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 return jsonrpc_result(id, wrap_tool_result(
                         {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
             }
+            report_change(tool_name, resolved.normalized_relative, wr.sha256);
             return jsonrpc_result(id, wrap_tool_result({
                 {"ok", true},
                 {"relative_path", resolved.normalized_relative},
@@ -802,6 +941,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 return jsonrpc_result(id, wrap_tool_result(
                         {{"ok", false}, {"committed", false}, {"errors", std::move(errs)}}, true)).dump();
             }
+            report_change(tool_name, commit_res.relative_path, commit_res.sha256);
             return jsonrpc_result(id, wrap_tool_result({
                 {"ok", true},
                 {"committed", true},
@@ -870,6 +1010,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                     return jsonrpc_result(id, wrap_tool_result(
                             {{"ok", false}, {"applied", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
                 }
+                report_change(tool_name, resolved.normalized_relative, wr.sha256);
             }
             OrderedJson out = serialize_batch_result(exec_res);
             out["relative_path"] = resolved.normalized_relative;
@@ -893,6 +1034,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 return jsonrpc_result(id, wrap_tool_result(
                         {{"ok", false}, {"error", {{"code", rn.error_code}, {"message", rn.message}}}}, true)).dump();
             }
+            report_change(tool_name, dst_res.normalized_relative, rn.sha256, src_res.normalized_relative);
             return jsonrpc_result(id, wrap_tool_result({
                 {"ok", true},
                 {"source_relative_path", src_res.normalized_relative},
@@ -921,6 +1063,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 return jsonrpc_result(id, wrap_tool_result(
                         {{"ok", false}, {"error", {{"code", del.error_code}, {"message", del.message}}}}, true)).dump();
             }
+            report_change(tool_name, resolved.normalized_relative, del.sha256);
             return jsonrpc_result(id, wrap_tool_result({
                 {"ok", true},
                 {"deleted", true},
@@ -990,6 +1133,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 return jsonrpc_result(id, wrap_tool_result(
                         {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
             }
+            report_change(tool_name, dst_res.normalized_relative, wr.sha256);
             return jsonrpc_result(id, wrap_tool_result({
                 {"ok", true},
                 {"exported", true},
@@ -1005,21 +1149,30 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
     return jsonrpc_error(id, -32601, "Method not found: " + method).dump();
 }
 
+int report_mcp_failure(const std::string& message)
+{
+    // parse_cli can fail before the transport is constructed.
+    McpDiagnostics diagnostics;
+    diagnostics.try_write(message);
+    return 1;
+}
+
 int run_auto_fight_mcp_server(
         const std::vector<std::string>& utf8_args,
         const std::string& baas_cpp_commit,
         bool legacy
 )
 {
+    McpDiagnostics diagnostics;
     McpCliOptions opts;
     std::string cli_err;
     if (!parse_mcp_cli_options(utf8_args, opts, cli_err)) {
-        std::cerr << cli_err << '\n';
+        diagnostics.try_write(cli_err);
         return 1;
     }
 
     if (opts.show_help) {
-        std::cerr << "Usage: BAAS_APP --mcp --workspace <dir> [--transport stdio|http] [--host 127.0.0.1] [--port <port>]\n";
+        diagnostics.try_write("Usage: BAAS_APP --mcp --workspace <dir> [--transport stdio|http] [--host 127.0.0.1] [--port <port>]");
         return 0;
     }
 
@@ -1027,15 +1180,15 @@ int run_auto_fight_mcp_server(
     if (opts.transport == "http") {
         token = ipc_token_from_environment();
         if (opts.no_auth && (opts.parent_pid || opts.require_auth || !token.empty())) {
-            std::cerr << "Conflicting MCP authentication options\n";
+            diagnostics.try_write("Conflicting MCP authentication options");
             return 1;
         }
         if (token.empty() && (opts.parent_pid || opts.require_auth || (!legacy && !opts.no_auth))) {
-            std::cerr << "HTTP MCP requires BAAS_IPC_TOKEN\n";
+            diagnostics.try_write("HTTP MCP requires BAAS_IPC_TOKEN");
             return 1;
         }
     } else if (opts.no_auth || opts.require_auth) {
-        std::cerr << "Authentication flags require HTTP\n";
+        diagnostics.try_write("Authentication flags require HTTP");
         return 1;
     }
 
@@ -1043,16 +1196,22 @@ int run_auto_fight_mcp_server(
     std::string session_err;
     auto session = McpWorkspaceSession::create(opts.workspace_dir, baas_cpp_commit, session_err);
     if (session == nullptr) {
-        std::cerr << session_err << '\n';
+        diagnostics.try_write(session_err);
         return 1;
     }
 
     RuntimeInstanceLock workspace_lock(opts.workspace_dir / ".baas-mcp");
+    if (!legacy) {
+        session->enable_workspace_events();
+    }
     if (opts.transport == "stdio") {
 #ifdef _WIN32
         (void)_setmode(_fileno(stdin), _O_BINARY);
         (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
+        if (!legacy) {
+            diagnostics.try_write(session->status_json("stdio", ""));
+        }
         std::string line;
         while (control.next_line(line)) {
             if (!line.empty() && line.back() == '\r') {
@@ -1062,9 +1221,13 @@ int run_auto_fight_mcp_server(
                 continue;
             }
             const auto resp = session->handle_jsonrpc_line(line);
+            diagnostics.try_write(session->take_workspace_event());
             if (resp.has_value()) {
                 std::cout << *resp << '\n';
-                std::cout.flush();
+                if (!std::cout.flush()) {
+                    // The peer cannot receive responses. Do not execute buffered mutations.
+                    return 1;
+                }
             }
         }
         return 0;
@@ -1073,10 +1236,26 @@ int run_auto_fight_mcp_server(
     int bound_port = opts.port;
     httplib::Server svr;
     std::mutex session_mutex;
+    std::string endpoint;
 
     svr.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
     });
+
+    if (!legacy && !token.empty()) {
+        svr.Get("/status", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!local_http_request(req, bound_port)) {
+                res.status = 403;
+                return;
+            }
+            if (!authenticated_request(req, token)) {
+                res.status = 401;
+                return;
+            }
+            std::lock_guard lock(session_mutex);
+            res.set_content(session->status_json("http", endpoint), "application/json");
+        });
+    }
 
     svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
         if (!local_http_request(req, bound_port)) {
@@ -1094,10 +1273,13 @@ int run_auto_fight_mcp_server(
         }
 
         std::optional<std::string> reply;
+        std::string event;
         {
             std::lock_guard<std::mutex> lock(session_mutex);
             reply = session->handle_jsonrpc_line(req.body);
+            event = session->take_workspace_event();
         }
+        diagnostics.try_write(event);
         if (!reply.has_value()) {
             res.status = 202;
             return;
@@ -1106,34 +1288,51 @@ int run_auto_fight_mcp_server(
         res.set_content(*reply, "application/json; charset=utf-8");
     });
 
-    const std::string bind_host = (opts.host == "localhost") ? std::string("127.0.0.1") : opts.host;
+    const std::string bind_host = opts.host == "localhost" ? "127.0.0.1" :
+                                  opts.host == "[::1]" ? "::1" : opts.host;
     if (opts.port == 0) {
         bound_port = svr.bind_to_any_port(bind_host);
         if (bound_port <= 0) {
-            std::cerr << "Failed to bind loopback MCP HTTP server on " << bind_host << '\n';
+            diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host);
             return 1;
         }
     } else {
         if (!svr.bind_to_port(bind_host, opts.port)) {
-            std::cerr << "Failed to bind loopback MCP HTTP server on " << bind_host << ":" << opts.port << '\n';
+            diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host + ":" + std::to_string(opts.port));
             return 1;
         }
     }
 
+    const auto display_host = bind_host == "::1" ? "[::1]" : bind_host;
+    endpoint = "http://" + display_host + ":" + std::to_string(bound_port) + "/mcp";
+    // Serialize the workspace before announcing a usable HTTP endpoint.
+    const std::string startup = legacy ? std::string{} : session->status_json("http", endpoint);
+    bool supervised = false;
     std::jthread watcher([&](std::stop_token cancelled) {
-        svr.wait_until_ready();
-        if (svr.is_running()) {
-            control.wait(cancelled);
-            if (!cancelled.stop_requested()) {
-                svr.stop();
+        try {
+            svr.wait_until_ready();
+            if (!svr.is_running()) {
+                return;
             }
+            if (!diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) && opts.port == 0) {
+                svr.stop();
+                return;
+            }
+            diagnostics.try_write(startup);
+            control.wait(cancelled);
+            supervised = true;
+        } catch (...) {
+            // An unmonitored endpoint must not survive its controller.
+        }
+        if (!cancelled.stop_requested()) {
+            svr.stop();
         }
     });
-    std::cerr << "MCP_HTTP_LISTENING http://" << bind_host << ":" << bound_port << "/mcp\n";
-    std::cerr.flush();
     const bool ok = svr.listen_after_bind();
     svr.decommission();
-    return ok ? 0 : 1;
+    watcher.request_stop();
+    watcher.join();
+    return ok && supervised ? 0 : 1;
 }
 
 BAAS_NAMESPACE_END

@@ -28,6 +28,7 @@
 #include "BAASLocalHttp.h"
 #include "RuntimePaths.h"
 #include "cli/CliParser.h"
+#include "cli/CrashReport.h"
 #include "cli/InfoCommand.h"
 #include "cli/OcrCommand.h"
 #include "cli/OcrConnection.h"
@@ -161,6 +162,10 @@ int main(int argc, char** argv)
         baas::consume_ipc_environment();
         baas::parse_cli(utf8_args, request);
         using Command = baas::CliCommand;
+        if (request.command == Command::OCR_SERVE || request.command == Command::FIGHT ||
+            request.command == Command::MCP) {
+            baas::install_crash_report();
+        }
         switch (request.command) {
             case Command::HELP:
                 print_usage(std::cout);
@@ -198,12 +203,15 @@ int main(int argc, char** argv)
                 break;
         }
     } catch (const std::invalid_argument& error) {
-        std::cerr << error.what() << '\n';
-        if (request.command == baas::CliCommand::MCP || request.command == baas::CliCommand::CHECK) {
-            return 1;
+        if (request.command == baas::CliCommand::MCP) {
+            return baas::report_mcp_failure(error.what());
         }
-        return 2;
+        std::cerr << error.what() << '\n';
+        return request.command == baas::CliCommand::CHECK ? 1 : 2;
     } catch (const std::exception& error) {
+        if (request.command == baas::CliCommand::MCP) {
+            return baas::report_mcp_failure(error.what());
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }

@@ -1,6 +1,7 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_AUTHORING_DRAFTSTORE_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_AUTHORING_DRAFTSTORE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -61,6 +62,8 @@ public:
 
     [[nodiscard]] std::optional<DraftSnapshot> get_draft(const std::string& draft_id) const;
 
+    [[nodiscard]] std::size_t open_draft_count() const;
+
     [[nodiscard]] std::vector<DraftSnapshot> list_drafts() const;
 
     [[nodiscard]] bool abort_draft(const std::string& draft_id, WorkflowErrors& out_error);
@@ -99,6 +102,8 @@ private:
         {
         }
     };
+
+    [[nodiscard]] std::vector<std::shared_ptr<ManagedDraft>> entries() const;
 
     static DraftSnapshot to_snapshot(const ManagedDraft& entry);
 
