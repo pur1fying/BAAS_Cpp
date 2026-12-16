@@ -1,5 +1,6 @@
 """Exercise the installed OCR server through its public loopback protocol."""
 
+import concurrent.futures
 import http.client
 import json
 import os
@@ -17,7 +18,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         runtime = Path(tmp) / "runtime.json"
         command = [app, "ocr", "serve", "--port", "0", "--runtime-file", runtime]
-        with subprocess.Popen(command, cwd=tmp, env=env, stdin=-1, stdout=-1, stderr=-1) as proc:
+        with subprocess.Popen([*command, "--log-mode", "null"], cwd=tmp, env=env,
+                              stdin=-1, stdout=-1, stderr=-1) as proc:
             try:
                 line = proc.stdout.readline()
                 assert line and token.encode() not in line, (line, proc.poll())
@@ -63,10 +65,17 @@ def main():
                 image = app.parent / "resource/ocr_models/test_images/en-us.png"
                 single = {"language": "en-us", "image": {"pass_method": 2, "local_path": str(image)}}
                 assert send("/ocr_for_single_line", single)["text"] == "I love Aris"
-                remote = subprocess.run([app, "ocr", "run", "--server-url", ready["url"],
-                                         "--lang", "en-us", "--single-line", "--image", image, "--json"],
-                                        capture_output=True, env=env, cwd=tmp, timeout=15)
-                assert remote.returncode == 0 and json.loads(remote.stdout)["text"] == "I love Aris", remote
+                def remote_once():
+                    remote = subprocess.run([app, "ocr", "run", "--server-url", ready["url"],
+                                             "--lang", "en-us", "--single-line", "--image", image, "--json"],
+                                            capture_output=True, env=env, cwd=tmp, timeout=15)
+                    assert remote.returncode == 0 and json.loads(remote.stdout)["text"] == "I love Aris", remote
+
+                send("/release_all")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as clients:
+                    futures = [clients.submit(remote_once) for _ in range(4)]
+                    for future in futures:
+                        future.result()
                 stale = Path(tmp) / "stale.json"
                 stale.write_text(json.dumps(dict(ready, generation="stale")), encoding="utf-8")
                 wrong = subprocess.run([app, "ocr", "run", "--runtime-file", stale, "--lang", "en-us",

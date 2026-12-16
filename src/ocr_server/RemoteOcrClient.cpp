@@ -26,12 +26,21 @@ namespace {
 
 using Json = nlohmann::json;
 constexpr std::size_t capacity = 512 * 1024;
+const httplib::Headers inference_headers{{"X-BAAS-Priority", "high"}};
+
+void check_response(const httplib::Result& result, const std::string& operation)
+{
+    if (!result) {
+        throw std::runtime_error(operation + ": " + httplib::to_string(result.error()));
+    }
+    if (result->status != 200) {
+        throw std::runtime_error(operation + ": HTTP " + std::to_string(result->status));
+    }
+}
 
 Json read_response(const httplib::Result& result)
 {
-    if (!result || result->status != 200) {
-        throw std::runtime_error("Remote OCR request failed");
-    }
+    check_response(result, "Remote OCR request failed");
     return Json::parse(result->body);
 }
 
@@ -45,14 +54,14 @@ struct RemoteOcrClient::Slot {
         name.insert(0, "/");
 #endif
         client.set_connection_timeout(1, 0);
-        client.set_read_timeout(3, 0);
+        // Slot setup may queue behind a cold model load. Only inference uses the high-priority lane.
+        client.set_read_timeout(8, 0);
         client.set_write_timeout(2, 0);
         client.set_keep_alive(true);
         client.set_follow_location(false);
         client.set_default_headers({
             {"Authorization", "Bearer " + token},
-            {"X-BAAS-Client", owner},
-            {"X-BAAS-Priority", "high"}
+            {"X-BAAS-Client", owner}
         });
     }
 
@@ -65,9 +74,7 @@ struct RemoteOcrClient::Slot {
 #endif
         const Json data = {{"shared_memory_name", name}, {"size", capacity}, {"client_pid", pid}};
         const auto result = client.Post("/create_shared_memory", data.dump(), "application/json");
-        if (!result || result->status != 200) {
-            throw std::runtime_error("Cannot reserve OCR slot");
-        }
+        check_response(result, "Cannot reserve OCR slot");
         created = true;
         block = std::make_unique<shm_core>(name, 0);
         if (block->size < capacity) {
@@ -182,6 +189,7 @@ void RemoteOcrClient::init_languages(const std::vector<std::string>& languages)
 {
     Lease lease(*this);
     const Json data = {{"language", languages}};
+    lease.slot.client.set_read_timeout(8, 0);
     const auto response = lease.slot.client.Post("/init_model", data.dump(), "application/json");
     lease.completed = static_cast<bool>(response);
     const auto codes = read_response(response).at("ret").get<std::vector<int>>();
@@ -202,6 +210,7 @@ Json RemoteOcrClient::infer(
     }
     Lease lease(*this);
     auto& slot = lease.slot;
+    slot.client.set_read_timeout(3, 0);
     Json data = {{"language", language}, {"candidates", candidates}};
     if (image.total() > capacity / 3) {
         std::vector<unsigned char> png;
@@ -214,14 +223,14 @@ Json RemoteOcrClient::infer(
             {"image", std::string(png.begin(), png.end()), "image.png", "image/png"}
         };
         lease.completed = true;
-        return read_response(slot.client.Post(route, files));
+        return read_response(slot.client.Post(route, inference_headers, files));
     }
     cv::Mat compact(image.rows, image.cols, CV_8UC3, slot.block->get_data());
     image.copyTo(compact);
     data["image"] = {
         {"pass_method", 0}, {"resolution", {image.cols, image.rows}}, {"shared_memory_name", slot.name}
     };
-    const auto response = slot.client.Post(route, data.dump(), "application/json");
+    const auto response = slot.client.Post(route, inference_headers, data.dump(), "application/json");
     lease.completed = static_cast<bool>(response);
     return read_response(response);
 }
