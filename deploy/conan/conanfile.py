@@ -39,6 +39,7 @@ class BAASDepsConan(ConanFile):
         "use_lz4": [True, False],
         "use_benchmark": [True, False],
         "use_opencv_dnn": [True, False],
+        "use_battle_tools": [True, False],
     }
 
     default_options = {
@@ -47,6 +48,7 @@ class BAASDepsConan(ConanFile):
         "use_lz4": False,
         "use_benchmark": False,
         "use_opencv_dnn": False,
+        "use_battle_tools": False,
         "baas-onnxruntime/*:provider": "cpu",
         "baas-opencv/*:with_dnn": False,
     }
@@ -71,6 +73,10 @@ class BAASDepsConan(ConanFile):
 
         if self.options.use_benchmark:
             self.requires(f"baas-benchmark/{self._selected_dependency_version('baas-benchmark')}")
+
+        if self.options.use_battle_tools:
+            self.requires(f"baas-mcap/{self._selected_dependency_version('baas-mcap')}")
+            self.requires(f"baas-protobuf/{self._selected_dependency_version('baas-protobuf')}")
 
     def _recipe_version(self, dependency):
         conanfile = Path(self.recipe_folder) / "recipes" / dependency / "conanfile.py"

@@ -72,7 +72,7 @@ option(BUILD_BAAS_DEV_TOOLS              "Build developer image extraction utili
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan"  OFF)
 option(BAAS_BUILD_WASM                   "Build Contract C WASM authoring module"                   OFF)
 
-if(BUILD_TESTING)
+if(BUILD_TESTING OR BUILD_BAAS_TOOLS)
     enable_testing()
 endif()
 
@@ -118,7 +118,7 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_BAAS_TOOLS)
-    baas_request_dependencies(opencv nlohmann_json spdlog simdutf)
+    baas_request_dependencies(opencv nlohmann_json spdlog simdutf mcap protobuf)
 endif()
 
 if(TARGET_OS_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM AND NOT BUILD_APP_BAAS AND NOT BUILD_BAAS_OCR)

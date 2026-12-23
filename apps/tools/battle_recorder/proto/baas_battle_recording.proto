@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package baas.recording.v1;
+
+// Recording-level metadata stored inside the MCAP as attachment "baas/sample_meta.pb"
+// and summarized inside ROS 2 metadata.yaml custom_data.
+message SampleMetadata {
+  uint32 schema_version = 1;
+  string sample_id = 2;
+  string source = 3;
+  string capture_mode = 4;
+  string server = 5;
+  string language = 6;
+  string emulator = 7;
+  string screenshot_method = 8;
+  bool is_lossy = 9;
+  uint32 width = 10;
+  uint32 height = 11;
+  double target_fps = 12;
+  double actual_fps = 13;
+  uint64 frame_count = 14;
+  uint64 unique_png_count = 15;
+  uint64 duplicate_count = 16;
+  double duplicate_rate = 17;
+  uint64 pacing_dropped_slots = 18;
+  double deadline_miss_rate = 19;
+  uint64 writer_dropped_count = 20;
+  double capture_latency_p50_ms = 21;
+  double capture_latency_p95_ms = 22;
+  double jitter_p95_ms = 23;
+  bool dedup_exact = 24;
+  bool resolution_changed = 25;
+  bool recovered = 26;
+  string battle_type = 27;
+  uint32 slot_count = 28;
+  double max_cost = 29;
+  string boss = 30;
+  string graphics_quality = 31;
+  bool graphics_bloom = 32;
+  uint32 game_fps = 33;
+  repeated string formation = 34;
+  repeated string scene_tags = 35;
+  string created_at = 36;
+  string collector_commit = 37;
+  string mcap_filename = 38;
+  int64 start_epoch_ns = 39;
+  int64 duration_ns = 40;
+}
+
+// Columnar packed timeline and O(1) MCAP PNG byte-offset index stored inside
+// the MCAP as attachment "baas/timeline_index.pb".
+message TimelineIndex {
+  uint32 schema_version = 1;
+  uint64 frame_count = 2;
+  uint64 entity_count = 3;
+
+  // Per-tick columns (each length == frame_count).
+  repeated int64 scheduled_us = 4;
+  repeated int64 capture_start_us = 5;
+  repeated int64 capture_done_us = 6;
+  repeated sint32 jitter_us = 7;
+  repeated sint32 ref_frame = 8;
+  repeated uint32 manual_flags = 9;
+  repeated uint32 dropped_before = 10;
+  repeated uint32 record_flags = 11;
+
+  // Per-entity O(1) direct mmap slice into <sample_id>_0.mcap (each length == entity_count).
+  repeated uint64 entity_mcap_png_offset = 12;
+  repeated uint32 entity_mcap_png_length = 13;
+  repeated uint64 entity_log_time_ns = 14;
+  repeated uint32 entity_width = 15;
+  repeated uint32 entity_height = 16;
+}
+
+// Mutable single-file columnar label table stored alongside the MCAP as "<sample_id>/labels.pb".
+message BattleLabelTable {
+  uint32 schema_version = 1;
+  string sample_id = 2;
+  uint64 frame_count = 3;
+  string updated_at = 4;
+
+  // Per-frame packed scalar columns (length == frame_count).
+  repeated uint32 label_source = 5;
+  repeated uint32 valid_mask = 6;
+  repeated sint32 cost_tenths = 7;
+  repeated sint32 battle_phase = 8;
+  repeated sint32 timer_tenths = 9;
+  repeated float boss_hp_ratio = 10;
+
+  // Flattened skill slot columns (length == frame_count * max_skill_slots).
+  uint32 max_skill_slots = 11;
+  repeated sint32 skill_student_id = 12;
+  repeated sint32 skill_cost = 13;
+  repeated uint32 skill_state_flags = 14;
+
+  // CSR-packed YOLO bounding boxes: frame t owns indices [yolo_box_offset[t], yolo_box_offset[t + 1]).
+  repeated uint32 yolo_box_offset = 15;
+  repeated uint32 yolo_cls = 16;
+  repeated float yolo_cx = 17;
+  repeated float yolo_cy = 18;
+  repeated float yolo_w = 19;
+  repeated float yolo_h = 20;
+  repeated float yolo_conf = 21;
+
+  // Self-contained vocabulary tables.
+  repeated string student_vocab = 22;
+  repeated string yolo_class_names = 23;
+}
+
+message DatasetSampleEntry {
+  string sample_id = 1;
+  string relative_path = 2;
+  string mcap_filename = 3;
+  string storage_format = 4;
+  string capture_mode = 5;
+  string server = 6;
+  string language = 7;
+  string screenshot_method = 8;
+  uint32 width = 9;
+  uint32 height = 10;
+  double target_fps = 11;
+  uint64 frame_count = 12;
+  uint64 unique_png_count = 13;
+  repeated string scene_tags = 14;
+  bool recovered = 15;
+  bool has_labels_pb = 16;
+}
+
+// Root dataset index stored at "<dataset_root>/dataset_index.pb".
+message DatasetIndex {
+  uint32 schema_version = 1;
+  uint64 total_samples = 2;
+  uint64 total_frames = 3;
+  repeated DatasetSampleEntry samples = 4;
+}

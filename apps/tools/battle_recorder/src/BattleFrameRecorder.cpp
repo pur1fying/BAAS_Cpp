@@ -14,6 +14,10 @@
 #include <nlohmann/json.hpp>
 
 #include "BAASExceptions.h"
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+#include "McapDatasetTools.h"
+#include "McapRos2Writer.h"
+#endif
 
 BAAS_NAMESPACE_BEGIN
 
@@ -162,6 +166,11 @@ BattleFrameRecorder::BattleFrameRecorder(
     if (config_.dataset_root.empty()) {
         throw ValueError("BattleFrameRecorder: dataset_root must not be empty.");
     }
+#ifndef BAAS_ENABLE_MCAP_RECORDER
+    if (config_.storage_format == StorageFormat::MCAP) {
+        throw ValueError("BattleFrameRecorder: StorageFormat::MCAP requires building with BUILD_BAAS_TOOLS=ON.");
+    }
+#endif
     if (config_.sample_id.empty()) {
         config_.sample_id = make_default_sample_id();
     }
@@ -190,6 +199,17 @@ std::string BattleFrameRecorder::record_mode_to_string(RecordMode mode)
             return "still";
     }
     return "session";
+}
+
+std::string BattleFrameRecorder::storage_format_to_string(StorageFormat format)
+{
+    switch (format) {
+        case StorageFormat::MCAP:
+            return "mcap";
+        case StorageFormat::PNG:
+            return "png";
+    }
+    return "png";
 }
 
 std::string BattleFrameRecorder::make_default_sample_id() const
@@ -306,6 +326,11 @@ void BattleFrameRecorder::stop()
             if (sample->writer) {
                 sample->writer->drain();
             }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+            if (sample->mcap_writer) {
+                sample->mcap_writer->abort();
+            }
+#endif
             std::error_code ec;
             std::filesystem::remove_all(sample->sample_dir, ec);
         }
@@ -388,6 +413,19 @@ bool BattleFrameRecorder::capture_still(
             std::lock_guard<std::mutex> lock(mutex_);
             cached_writer_stats_ = still_sample_->writer->stats();
         }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        else if (still_sample_->mcap_writer) {
+            const McapRos2WriterStats ms = still_sample_->mcap_writer->stats();
+            std::lock_guard<std::mutex> lock(mutex_);
+            cached_writer_stats_.queued_frames = ms.queued_frames;
+            cached_writer_stats_.in_flight_bytes = ms.in_flight_bytes;
+            cached_writer_stats_.written_frames = ms.written_frames;
+            cached_writer_stats_.dropped_frames = ms.dropped_frames;
+            cached_writer_stats_.write_errors = ms.write_errors;
+            cached_writer_stats_.bytes_written = ms.bytes_written;
+            cached_writer_stats_.last_error = ms.last_error;
+        }
+#endif
     }
     return true;
 }
@@ -451,16 +489,35 @@ std::unique_ptr<BattleFrameRecorder::ActiveSample> BattleFrameRecorder::open_sam
     sample->sample_dir = config_.dataset_root / "samples" / sample_id;
     sample->frames_dir = sample->sample_dir / "frames";
     sample->extra_tag = extra_tag;
+    sample->start_epoch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+    ).count();
 
-    std::filesystem::create_directories(sample->frames_dir);
+    std::filesystem::create_directories(sample->sample_dir);
     sample->journal.open(sample->sample_dir / "timeline.journal", 30);
 
-    AsyncPngWriterConfig wcfg;
-    wcfg.worker_threads = config_.writer_threads;
-    wcfg.max_buffer_bytes = config_.max_buffer_mb * 1024ULL * 1024ULL;
-    wcfg.png_compression = config_.png_compression;
-    sample->writer = std::make_unique<AsyncPngWriter>(wcfg);
-    sample->writer->start();
+    if (config_.storage_format == StorageFormat::MCAP) {
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        McapRos2WriterConfig wcfg;
+        wcfg.mcap_path = sample->sample_dir / (sample_id + "_0.mcap");
+        wcfg.metadata_yaml_path = sample->sample_dir / "metadata.yaml";
+        wcfg.worker_threads = config_.writer_threads;
+        wcfg.max_buffer_bytes = config_.max_buffer_mb * 1024ULL * 1024ULL;
+        wcfg.png_compression = config_.png_compression;
+        sample->mcap_writer = std::make_unique<McapRos2Writer>(std::move(wcfg));
+        sample->mcap_writer->start();
+#else
+        throw ValueError("BattleFrameRecorder: MCAP storage requires building with BUILD_BAAS_TOOLS=ON.");
+#endif
+    } else {
+        std::filesystem::create_directories(sample->frames_dir);
+        AsyncPngWriterConfig wcfg;
+        wcfg.worker_threads = config_.writer_threads;
+        wcfg.max_buffer_bytes = config_.max_buffer_mb * 1024ULL * 1024ULL;
+        wcfg.png_compression = config_.png_compression;
+        sample->writer = std::make_unique<AsyncPngWriter>(wcfg);
+        sample->writer->start();
+    }
     return sample;
 }
 
@@ -530,6 +587,11 @@ bool BattleFrameRecorder::append_frame_to_sample(
     rec.frame_width = static_cast<std::uint32_t>(paced.frame.native_width());
     rec.frame_height = static_cast<std::uint32_t>(paced.frame.native_height());
 
+    if (!sample.has_first_capture_us) {
+        sample.has_first_capture_us = true;
+        sample.first_capture_start_us = paced.capture_start_us;
+    }
+
     if (allow_dedup && paced.duplicate_of_prev && sample.last_written_frame_id >= 0) {
         rec.ref_frame = sample.last_written_frame_id;
         rec.record_flags = kRecordFlagExactDup;
@@ -537,8 +599,19 @@ bool BattleFrameRecorder::append_frame_to_sample(
         duplicate_ticks_.fetch_add(1, std::memory_order_relaxed);
     } else {
         const std::int32_t entity_id = sample.next_entity_frame_id;
-        const std::filesystem::path png_path = sample.frames_dir / format_frame_filename(entity_id);
-        if (sample.writer && sample.writer->try_enqueue(png_path, paced.frame)) {
+        bool enqueued = false;
+        if (config_.storage_format == StorageFormat::MCAP) {
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+            const std::int64_t rel_us = (std::max)(std::int64_t(0), paced.capture_start_us - sample.first_capture_start_us);
+            const std::uint64_t log_time_ns = static_cast<std::uint64_t>(sample.start_epoch_ns + rel_us * 1000LL);
+            enqueued = sample.mcap_writer && sample.mcap_writer->try_enqueue(entity_id, log_time_ns, paced.frame);
+#endif
+        } else {
+            const std::filesystem::path png_path = sample.frames_dir / format_frame_filename(entity_id);
+            enqueued = sample.writer && sample.writer->try_enqueue(png_path, paced.frame);
+        }
+
+        if (enqueued) {
             rec.ref_frame = entity_id;
             rec.record_flags = 0;
             sample.last_written_frame_id = entity_id;
@@ -563,10 +636,12 @@ FinalizedSampleSummary BattleFrameRecorder::finalize_sample(std::unique_ptr<Acti
     if (sample->writer) {
         sample->writer->drain();
     }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+    if (sample->mcap_writer) {
+        sample->mcap_writer->drain();
+    }
+#endif
     sample->journal.close();
-
-    const std::filesystem::path timeline_dir = sample->sample_dir / "timeline";
-    TimelineJournal::compile_to_npy(sample->records, timeline_dir);
 
     const FinalizedSampleSummary summary = compute_summary_from_records(
             sample->sample_id,
@@ -590,6 +665,118 @@ FinalizedSampleSummary BattleFrameRecorder::finalize_sample(std::unique_ptr<Acti
     const double dup_rate = summary.frame_count > 0
             ? static_cast<double>(summary.duplicate_count) / static_cast<double>(summary.frame_count)
             : 0.0;
+    const std::string created_at = current_iso8601_local();
+
+    if (config_.storage_format == StorageFormat::MCAP) {
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        const std::string mcap_filename = summary.sample_id + "_0.mcap";
+        const std::int64_t duration_ns = sample->records.size() >= 2 &&
+                sample->records.back().capture_start_us >= sample->records.front().capture_start_us
+                ? (sample->records.back().capture_start_us - sample->records.front().capture_start_us) * 1000LL
+                : 0;
+
+        baas::recording::v1::SampleMetadata sm;
+        sm.set_schema_version(2u);
+        sm.set_sample_id(summary.sample_id);
+        sm.set_source("baas_battle_collector");
+        sm.set_capture_mode(record_mode_to_string(config_.mode));
+        sm.set_server(config_.server);
+        sm.set_language(config_.language);
+        sm.set_emulator(config_.emulator);
+        sm.set_screenshot_method(config_.screenshot_method);
+        sm.set_is_lossy(config_.is_lossy);
+        sm.set_width(static_cast<std::uint32_t>(summary.width));
+        sm.set_height(static_cast<std::uint32_t>(summary.height));
+        sm.set_target_fps(config_.target_fps);
+        sm.set_actual_fps(summary.actual_fps);
+        sm.set_frame_count(summary.frame_count);
+        sm.set_unique_png_count(summary.unique_png_count);
+        sm.set_duplicate_count(summary.duplicate_count);
+        sm.set_duplicate_rate(dup_rate);
+        sm.set_pacing_dropped_slots(summary.pacing_dropped_slots);
+        sm.set_deadline_miss_rate(miss_rate);
+        sm.set_writer_dropped_count(summary.writer_dropped_count);
+        sm.set_capture_latency_p50_ms(summary.capture_p50_ms);
+        sm.set_capture_latency_p95_ms(summary.capture_p95_ms);
+        sm.set_jitter_p95_ms(summary.jitter_p95_ms);
+        sm.set_dedup_exact(config_.dedup_exact);
+        sm.set_resolution_changed(summary.resolution_changed);
+        sm.set_recovered(false);
+        sm.set_battle_type(config_.battle_type);
+        sm.set_slot_count(static_cast<std::uint32_t>(config_.slot_count));
+        sm.set_max_cost(config_.max_cost);
+        sm.set_boss(config_.boss);
+        sm.set_graphics_quality(config_.graphics_quality);
+        sm.set_graphics_bloom(config_.graphics_bloom);
+        sm.set_game_fps(static_cast<std::uint32_t>(config_.game_fps));
+        for (const auto& member : config_.formation) {
+            sm.add_formation(member);
+        }
+        for (const auto& tag : tags) {
+            sm.add_scene_tags(tag);
+        }
+        sm.set_created_at(created_at);
+        sm.set_collector_commit(config_.collector_commit);
+        sm.set_mcap_filename(mcap_filename);
+        sm.set_start_epoch_ns(sample->start_epoch_ns);
+        sm.set_duration_ns(duration_ns);
+
+        baas::recording::v1::TimelineIndex tl;
+        tl.set_schema_version(2u);
+        tl.set_frame_count(static_cast<std::uint64_t>(sample->records.size()));
+        const int n_int = static_cast<int>(sample->records.size());
+        tl.mutable_scheduled_us()->Reserve(n_int);
+        tl.mutable_capture_start_us()->Reserve(n_int);
+        tl.mutable_capture_done_us()->Reserve(n_int);
+        tl.mutable_jitter_us()->Reserve(n_int);
+        tl.mutable_ref_frame()->Reserve(n_int);
+        tl.mutable_manual_flags()->Reserve(n_int);
+        tl.mutable_dropped_before()->Reserve(n_int);
+        tl.mutable_record_flags()->Reserve(n_int);
+        for (const auto& r : sample->records) {
+            tl.add_scheduled_us(r.scheduled_us);
+            tl.add_capture_start_us(r.capture_start_us);
+            tl.add_capture_done_us(r.capture_done_us);
+            tl.add_jitter_us(r.jitter_us);
+            tl.add_ref_frame(r.ref_frame);
+            tl.add_manual_flags(r.manual_flags);
+            tl.add_dropped_before(r.dropped_before);
+            tl.add_record_flags(r.record_flags);
+        }
+
+        if (sample->mcap_writer) {
+            sample->mcap_writer->seal(sm, tl);
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(sample->sample_dir / "timeline.journal", ec);
+
+        baas::recording::v1::DatasetSampleEntry idx_entry;
+        idx_entry.set_sample_id(summary.sample_id);
+        idx_entry.set_relative_path("samples/" + summary.sample_id);
+        idx_entry.set_mcap_filename(mcap_filename);
+        idx_entry.set_storage_format("mcap");
+        idx_entry.set_capture_mode(record_mode_to_string(config_.mode));
+        idx_entry.set_server(config_.server);
+        idx_entry.set_language(config_.language);
+        idx_entry.set_screenshot_method(config_.screenshot_method);
+        idx_entry.set_width(static_cast<std::uint32_t>(summary.width));
+        idx_entry.set_height(static_cast<std::uint32_t>(summary.height));
+        idx_entry.set_target_fps(config_.target_fps);
+        idx_entry.set_frame_count(summary.frame_count);
+        idx_entry.set_unique_png_count(summary.unique_png_count);
+        for (const auto& tag : tags) {
+            idx_entry.add_scene_tags(tag);
+        }
+        idx_entry.set_recovered(false);
+        idx_entry.set_has_labels_pb(std::filesystem::exists(sample->sample_dir / "labels.pb"));
+        McapDatasetTools::upsert_dataset_index_pb_atomic(config_.dataset_root, idx_entry);
+#endif
+        return summary;
+    }
+
+    const std::filesystem::path timeline_dir = sample->sample_dir / "timeline";
+    TimelineJournal::compile_to_npy(sample->records, timeline_dir);
 
     nlohmann::json meta = {
         {"schema_version", 1},
@@ -628,7 +815,7 @@ FinalizedSampleSummary BattleFrameRecorder::finalize_sample(std::unique_ptr<Acti
         }},
         {"formation", config_.formation},
         {"scene_tags", tags},
-        {"created_at", current_iso8601_local()},
+        {"created_at", created_at},
         {"collector_commit", config_.collector_commit}
     };
 
@@ -742,6 +929,19 @@ void BattleFrameRecorder::run_session_loop()
                 std::lock_guard<std::mutex> lock(mutex_);
                 cached_writer_stats_ = sample->writer->stats();
             }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+            else if (sample->mcap_writer) {
+                const McapRos2WriterStats ms = sample->mcap_writer->stats();
+                std::lock_guard<std::mutex> lock(mutex_);
+                cached_writer_stats_.queued_frames = ms.queued_frames;
+                cached_writer_stats_.in_flight_bytes = ms.in_flight_bytes;
+                cached_writer_stats_.written_frames = ms.written_frames;
+                cached_writer_stats_.dropped_frames = ms.dropped_frames;
+                cached_writer_stats_.write_errors = ms.write_errors;
+                cached_writer_stats_.bytes_written = ms.bytes_written;
+                cached_writer_stats_.last_error = ms.last_error;
+            }
+#endif
         }
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -758,6 +958,11 @@ void BattleFrameRecorder::run_session_loop()
         if (sample->writer) {
             sample->writer->drain();
         }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        if (sample->mcap_writer) {
+            sample->mcap_writer->abort();
+        }
+#endif
         std::error_code ec;
         std::filesystem::remove_all(sample->sample_dir, ec);
     }
@@ -877,6 +1082,19 @@ void BattleFrameRecorder::run_ring_clip_loop()
                     std::lock_guard<std::mutex> lock(mutex_);
                     cached_writer_stats_ = active_clip->writer->stats();
                 }
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+                else if (active_clip->mcap_writer) {
+                    const McapRos2WriterStats ms = active_clip->mcap_writer->stats();
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cached_writer_stats_.queued_frames = ms.queued_frames;
+                    cached_writer_stats_.in_flight_bytes = ms.in_flight_bytes;
+                    cached_writer_stats_.written_frames = ms.written_frames;
+                    cached_writer_stats_.dropped_frames = ms.dropped_frames;
+                    cached_writer_stats_.write_errors = ms.write_errors;
+                    cached_writer_stats_.bytes_written = ms.bytes_written;
+                    cached_writer_stats_.last_error = ms.last_error;
+                }
+#endif
                 if (post_remaining == 0) {
                     const FinalizedSampleSummary summary = finalize_sample(std::move(active_clip));
                     clips_saved_.fetch_add(1, std::memory_order_relaxed);

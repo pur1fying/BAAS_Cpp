@@ -26,10 +26,20 @@ enum class RecordMode : std::uint8_t {
     STILL
 };
 
+enum class StorageFormat : std::uint8_t {
+    PNG,
+    MCAP
+};
+
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+class McapRos2Writer;
+#endif
+
 struct BattleRecordConfig {
     std::filesystem::path dataset_root;
     std::string sample_id;
     RecordMode mode = RecordMode::SESSION;
+    StorageFormat storage_format = StorageFormat::PNG;
 
     double target_fps = 30.0;
     double duration_sec = 0.0;
@@ -141,6 +151,8 @@ public:
 
     [[nodiscard]] static std::string record_mode_to_string(RecordMode mode);
 
+    [[nodiscard]] static std::string storage_format_to_string(StorageFormat format);
+
 private:
     struct RingEntry {
         PacedFrame paced;
@@ -160,9 +172,15 @@ private:
         std::uint64_t duplicate_count = 0;
         std::uint64_t writer_dropped = 0;
         bool resolution_changed = false;
+        std::int64_t start_epoch_ns = 0;
+        bool has_first_capture_us = false;
+        std::int64_t first_capture_start_us = 0;
         std::vector<TimelineJournalRecord> records;
         TimelineJournal journal;
         std::unique_ptr<AsyncPngWriter> writer;
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        std::unique_ptr<McapRos2Writer> mcap_writer;
+#endif
     };
 
     void run_session_loop();

@@ -21,15 +21,18 @@
 #include "BAAS_version.h"
 #include "TimelineJournal.h"
 #include "config/BAASStaticConfig.h"
+#include "config/GameServer.h"
 #include "device/BAASConnection.h"
 #include "device/screenshot/BAASPacedFrameStream.h"
 #include "device/screenshot/BAASScreenshot.h"
+#include "utils/BAASSystemUtil.h"
 
 namespace {
 
 struct BenchCliOptions {
     std::filesystem::path resource_root;
     std::string serial = "auto";
+    std::string package_name = "auto";
     std::string emulator_dir;
     std::string server = "auto";
     std::string language = "auto";
@@ -100,6 +103,7 @@ void print_usage()
             << "Usage: baas_screenshot_bench [options]\n"
             << "  --resource-root <path>   BAAS_Cpp root containing resource/static.json\n"
             << "  --serial <addr>          Device serial (default: auto)\n"
+            << "  --package <name>         Android package name (default: auto)\n"
             << "  --emulator-dir <path>    Emulator installation folder (e.g. MuMu nx_main)\n"
             << "  --server <name>          Server (CN|JP|Global|auto)\n"
             << "  --language <lang>        Language (zh-cn|ja-jp|en-us|auto)\n"
@@ -141,6 +145,10 @@ void print_usage()
             opts.resource_root = val;
         } else if (arg == "--serial") {
             if (!require_value(opts.serial)) {
+                return false;
+            }
+        } else if (arg == "--package") {
+            if (!require_value(opts.package_name)) {
                 return false;
             }
         } else if (arg == "--emulator-dir") {
@@ -332,13 +340,16 @@ int main(int argc, char** argv)
         }
 
         baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+        baas::BAASSystemUtil::initWinsock();
         baas::init_path(opts.resource_root);
         baas::static_config = baas::BAASStaticConfig::getStaticConfig();
+        baas::GameServer::init();
 
         baas::BAASLogger bench_logger(baas::LoggerMode::STDERR_ONLY, "screenshot_bench");
 
         baas::DeviceConnectConfig conn_cfg;
         conn_cfg.serial = opts.serial;
+        conn_cfg.package_name = opts.package_name;
         conn_cfg.server = opts.server;
         conn_cfg.language = opts.language;
         conn_cfg.emulator_folder_path = opts.emulator_dir;

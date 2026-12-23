@@ -147,7 +147,7 @@
       "cacheVariables": {
         "BUILD_BAAS_TOOLS": "ON",
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-baas/generators/conan_toolchain.cmake"
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/build/conan/windows-msvc-release-tools/generators/conan_toolchain.cmake"
       }
     }
   ],
@@ -203,7 +203,7 @@
     {
       "name": "conan-windows-msvc-release-tools",
       "configurePreset": "conan-windows-msvc-release-tools",
-      "targets": ["baas_screenshot_bench", "baas_battle_collector"]
+      "targets": ["baas_screenshot_bench", "baas_battle_collector", "McapRecorderTest"]
     }
   ],
   "testPresets": [
@@ -252,6 +252,13 @@
     {
       "name": "conan-macos-appleclang-release-ocr",
       "configurePreset": "conan-macos-appleclang-release-ocr",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "conan-windows-msvc-release-tools",
+      "configurePreset": "conan-windows-msvc-release-tools",
       "output": {
         "outputOnFailure": true
       }

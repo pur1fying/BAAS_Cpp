@@ -1,0 +1,6 @@
+sources:
+  "2.2.0":
+    url: "https://github.com/foxglove/mcap/archive/refs/tags/releases/cpp/v2.2.0.tar.gz"
+    sha256: "68d9b81b1c0454b139d1e7adaa572d415525edc6ee9c57c7bae2dd4eaa4a42b0"
+    archive_type: "tar.gz"
+    strip_prefix: "mcap-releases-cpp-v2.2.0"

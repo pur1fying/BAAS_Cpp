@@ -29,9 +29,14 @@
 #include "BAASLogger.h"
 #include "BAAS_version.h"
 #include "BattleFrameRecorder.h"
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+#include "McapDatasetTools.h"
+#endif
 #include "config/BAASStaticConfig.h"
+#include "config/GameServer.h"
 #include "device/BAASConnection.h"
 #include "device/screenshot/BAASScreenshot.h"
+#include "utils/BAASSystemUtil.h"
 
 namespace {
 
@@ -59,11 +64,23 @@ struct CollectorCliOptions {
     std::filesystem::path resource_root;
     std::filesystem::path preset_path;
     std::filesystem::path recover_sample_dir;
+    std::filesystem::path pack_png_sample_dir;
+    std::filesystem::path pack_output_dir;
     std::string serial = "auto";
+    std::string package_name = "auto";
     std::string emulator_dir;
     baas::BattleRecordConfig record_cfg;
     int still_burst = 1;
     bool show_help = false;
+
+    CollectorCliOptions()
+    {
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+        record_cfg.storage_format = baas::StorageFormat::MCAP;
+#else
+        record_cfg.storage_format = baas::StorageFormat::PNG;
+#endif
+    }
 };
 
 [[nodiscard]] std::vector<std::string> split_csv(const std::string& raw)
@@ -110,6 +127,17 @@ struct CollectorCliOptions {
     throw std::invalid_argument("Unsupported --mode: " + raw + " (expected session|ring_clip|still)");
 }
 
+[[nodiscard]] baas::StorageFormat parse_storage_format(const std::string& raw)
+{
+    if (raw == "mcap") {
+        return baas::StorageFormat::MCAP;
+    }
+    if (raw == "png") {
+        return baas::StorageFormat::PNG;
+    }
+    throw std::invalid_argument("Unsupported --storage: " + raw + " (expected mcap|png)");
+}
+
 void apply_preset_json(
         const std::filesystem::path& preset_path,
         CollectorCliOptions& opts
@@ -125,6 +153,9 @@ void apply_preset_json(
     }
     if (j.contains("serial")) {
         opts.serial = j["serial"].get<std::string>();
+    }
+    if (j.contains("package")) {
+        opts.package_name = j["package"].get<std::string>();
     }
     if (j.contains("emulator_dir")) {
         opts.emulator_dir = j["emulator_dir"].get<std::string>();
@@ -143,6 +174,9 @@ void apply_preset_json(
     }
     if (j.contains("mode")) {
         opts.record_cfg.mode = parse_mode(j["mode"].get<std::string>());
+    }
+    if (j.contains("storage")) {
+        opts.record_cfg.storage_format = parse_storage_format(j["storage"].get<std::string>());
     }
     if (j.contains("fps")) {
         opts.record_cfg.target_fps = j["fps"].get<double>();
@@ -206,12 +240,14 @@ void print_usage()
             << "  --dataset-root <path>     Output dataset root (e.g. D:\\github\\datasets\\baas_autofight_v2)\n"
             << "  --sample-id <id>          Explicit sample ID (auto-generated if omitted)\n"
             << "  --serial <addr>           Device serial (default: auto)\n"
+            << "  --package <name>          Android package name (default: auto)\n"
             << "  --emulator-dir <path>     Emulator install path (e.g. MuMu nx_main)\n"
             << "  --emulator <name>         Emulator label for metadata (default: mumu)\n"
             << "  --method <name>           Screenshot method: nemu|ldopengl|adb|scrcpy (default: nemu)\n"
             << "  --server <name>           Server (CN|JP|Global|auto)\n"
             << "  --language <lang>         Language (zh-cn|ja-jp|en-us|zh-tw|ko-kr|auto)\n"
             << "  --mode <mode>             session | ring_clip | still (default: session)\n"
+            << "  --storage <mcap|png>      Storage backend: mcap (ROS 2 MCAP+Protobuf, default) | png\n"
             << "  --fps <double>            Target FPS (presets: 10, 20, 30; default: 30)\n"
             << "  --duration <sec>          Session auto-stop duration in seconds (0 = manual)\n"
             << "  --pre-sec <sec>           ring_clip lookback seconds (default: 5)\n"
@@ -232,6 +268,8 @@ void print_usage()
             << "  --formation <csv>         Comma-separated student names\n"
             << "  --tags <csv>              Comma-separated scene tags\n"
             << "  --recover <sample_dir>    Recover an interrupted sample from timeline.journal\n"
+            << "  --pack-png-sample <dir>   Offline pack a legacy PNG+NPY sample dir into MCAP + metadata.yaml\n"
+            << "  --output-dir <dir>        Target sample dir for --pack-png-sample (defaults to input dir)\n"
             << "  --help                    Show this help message\n"
             << "\nConsole Controls (pure CLI, no global hotkeys):\n"
             << "  [m] mark manual flag   [c] trigger ring_clip   [s] capture still\n"
@@ -291,6 +329,10 @@ void print_usage()
             if (!require_value(opts.serial)) {
                 return false;
             }
+        } else if (arg == "--package") {
+            if (!require_value(opts.package_name)) {
+                return false;
+            }
         } else if (arg == "--emulator-dir") {
             if (!require_value(opts.emulator_dir)) {
                 return false;
@@ -316,6 +358,11 @@ void print_usage()
                 return false;
             }
             opts.record_cfg.mode = parse_mode(val);
+        } else if (arg == "--storage") {
+            if (!require_value(val)) {
+                return false;
+            }
+            opts.record_cfg.storage_format = parse_storage_format(val);
         } else if (arg == "--fps") {
             if (!require_value(val)) {
                 return false;
@@ -407,6 +454,16 @@ void print_usage()
                 return false;
             }
             opts.recover_sample_dir = val;
+        } else if (arg == "--pack-png-sample") {
+            if (!require_value(val)) {
+                return false;
+            }
+            opts.pack_png_sample_dir = val;
+        } else if (arg == "--output-dir") {
+            if (!require_value(val)) {
+                return false;
+            }
+            opts.pack_output_dir = val;
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
             return false;
@@ -483,6 +540,25 @@ int main(int argc, char** argv)
             return 0;
         }
 
+        if (!opts.pack_png_sample_dir.empty()) {
+#ifdef BAAS_ENABLE_MCAP_RECORDER
+            const std::filesystem::path dataset_root = opts.record_cfg.dataset_root.empty()
+                    ? opts.pack_png_sample_dir.parent_path().parent_path()
+                    : opts.record_cfg.dataset_root;
+            const baas::FinalizedSampleSummary summary =
+                    baas::McapDatasetTools::pack_png_sample_to_mcap(
+                            dataset_root,
+                            opts.pack_png_sample_dir,
+                            opts.pack_output_dir
+                    );
+            print_final_summaries({summary});
+            return 0;
+#else
+            std::cerr << "Error: --pack-png-sample requires building with BUILD_BAAS_TOOLS=ON.\n";
+            return 2;
+#endif
+        }
+
         if (opts.record_cfg.dataset_root.empty()) {
             std::cerr << "Error: --dataset-root is required.\n";
             print_usage();
@@ -500,13 +576,16 @@ int main(int argc, char** argv)
         std::signal(SIGTERM, posix_signal_handler);
 
         baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+        baas::BAASSystemUtil::initWinsock();
         baas::init_path(opts.resource_root);
         baas::static_config = baas::BAASStaticConfig::getStaticConfig();
+        baas::GameServer::init();
 
         baas::BAASLogger collector_logger(baas::LoggerMode::STDERR_ONLY, "battle_collector");
 
         baas::DeviceConnectConfig conn_cfg;
         conn_cfg.serial = opts.serial;
+        conn_cfg.package_name = opts.package_name;
         conn_cfg.server = opts.record_cfg.server == "unknown" ? "auto" : opts.record_cfg.server;
         conn_cfg.language = opts.record_cfg.language == "unknown" ? "auto" : opts.record_cfg.language;
         conn_cfg.emulator_folder_path = opts.emulator_dir;
@@ -530,6 +609,7 @@ int main(int argc, char** argv)
 
         std::cout << "[collector] started mode="
                   << baas::BattleFrameRecorder::record_mode_to_string(opts.record_cfg.mode)
+                  << " storage=" << baas::BattleFrameRecorder::storage_format_to_string(opts.record_cfg.storage_format)
                   << " fps=" << opts.record_cfg.target_fps
                   << " method=" << opts.record_cfg.screenshot_method
                   << " enforce_720p=true"

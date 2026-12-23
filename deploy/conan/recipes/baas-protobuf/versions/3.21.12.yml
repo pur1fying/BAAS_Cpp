@@ -1,0 +1,17 @@
+sources:
+  "3.21.12":
+    url: "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v3.21.12.tar.gz"
+    sha256: "930c2c3b5ecc6c9c12615cf5ad93f1cd6e12d0aba862b572e076259970ac3a53"
+    archive_type: "tar.gz"
+    strip_prefix: "protobuf-3.21.12"
+build:
+  cmake_options:
+    BUILD_SHARED_LIBS: "OFF"
+    protobuf_BUILD_SHARED_LIBS: "OFF"
+    protobuf_BUILD_TESTS: "OFF"
+    protobuf_BUILD_CONFORMANCE: "OFF"
+    protobuf_BUILD_EXAMPLES: "OFF"
+    protobuf_WITH_ZLIB: "OFF"
+    protobuf_BUILD_PROTOC_BINARIES: "ON"
+    protobuf_BUILD_LIBPROTOC: "ON"
+    protobuf_INSTALL: "ON"

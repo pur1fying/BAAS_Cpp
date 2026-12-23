@@ -31,6 +31,8 @@ EXPORT_ORDER = [
     "baas-opencv",
     "baas-ffmpeg",
     "baas-onnxruntime",
+    "baas-mcap",
+    "baas-protobuf",
 ]
 
 
