@@ -13,6 +13,21 @@
 
 当文档、后端模型或前端假设与当前 C++ 解析器及可执行运行时不一致时，**以当前可执行 C++ 代码为准**（修文档/后端/前端，不为迁就过期假设改 C++）。修改轴字段、解析器、校验器、Schema 或示例前，须同时核对 C++ 解析点与运行时消费点，从真实执行路径推导可接受类型、必填/可选、默认值、范围、枚举、求值顺序、转移优先级与终态行为，严禁仅凭示例推断更严限制。
 
+### BAAS_APP 与 CLI 组织
+
+`BAAS_Cpp` 的桌面包提供单一无头可执行文件 `BAAS_APP`，语法为 `BAAS_APP <command> [subcommand] [options] [arguments]`。
+
+| 命令 | 职责 |
+| --- | --- |
+| `version`、`info` | 查询构建身份、协议能力和资源 |
+| `check`、`fight` | 分别用于离线校验轴和连接设备执行单次战斗 |
+| `ocr run`、`ocr test`、`ocr serve` | 单图识别、模型自检、常驻 OCR 服务 |
+| `mcp` | 显式工作区内的轴编写服务，不启动战斗 |
+
+- `apps/BAAS/main.cpp` 分派命令并映射退出码，`apps/BAAS/src/cli/CliParser.cpp` 解析命令与选项。`check` 和 `mcp` 分别交由 `WorkflowCheckCli.cpp` 和 `McpServer.cpp` 处理，轴语义归 Workflow Core。
+- 新示例优先用显式子命令，保留 `--check`、`--mcp` 和旧式战斗入口的兼容边界。`mcp` 与 `--mcp` 的 HTTP 认证和状态通知有差异。
+- 变更时核对参数、分层帮助、退出码与调用方。stdout 按命令传递结果、逐行事件或 MCP 协议帧，诊断走 stderr。同步检查 `tests/infra/cli_parser_test.py`、`tests/auto_fight_workflow/native/` 和下列双语 CLI 文档。
+
 ---
 
 ## 2. 权威开发文档指引
@@ -21,9 +36,11 @@
 
 | 文档（`../baas-tauri/docs/content/docs/zh/reference/`） | 核心内容 |
 | --- | --- |
+| `baas-app-cli.mdx` | BAAS_APP CLI 设计规范、命令树、标准流、进程管理与兼容性验收 |
 | `cpp-architecture.mdx` | **必读**：`BAAS_Cpp` 四层单向 CMake DAG、Execution Context 模式（`FeatureContext` / `ProcedureContext` / `BattleSnapshot`）、统一图像帧存储标准（`ScreenshotFrame` / `FramePool`）、无状态算子、RAII 与并发红线 |
 | `performance.mdx` | **必读**：每一项效率改造强制改造前后（Before vs. After）锁工况对比门禁（锁 CPU/DDR/GPU 及相关计算设备工况、绑物理核、冷/热缓存、Google Benchmark 与默认 SIMD 规范） |
 | `auto-fight-dev.mdx` | 自动战斗状态机模型、识别数据更新器队列、截图后端与 OCR 机制 |
+| `battle-recorder.mdx` / `yolo-dataset-rules.mdx` | **必读（数据集/YOLO）**：720p 无损 MCAP + `labels.pb` 真源、分布式词表按名收敛、紧凑 `0..K-1` 导出与 `drop_frame` 防假阴性规则 |
 | `updater-internals.mdx` | `baas-updater` 对 `BAAS_Cpp_prebuild` / Mirror 酱同步、进程回收与 Android `.so` 边界 |
 | `development.mdx` | `baas-tauri` 文档站构建（`bun run build`）、`meta.json` 注册与中英文 1:1 同步规范 |
 | `../blue_archive_auto_script/roadmap/README.md` | BAAS 跨仓 Obsidian 研发路线图（单一事实源在 `blue_archive_auto_script` `master`）与 5 步原子同步协议 |
@@ -89,6 +106,7 @@
 - **`--mcp` 与 WASM 边界**：MCP 与 Native/WASM 核心归 `BAAS_Cpp`（`GO_BAAS` 仅作客户端/启动器）。`BAAS_APP --mcp` 排他运行，不初始化设备/战斗；`stdio`（`stdout` 仅协议帧）与仅回环 `Streamable HTTP` 共用服务与结果模型。仅读写/创建/重命名/导出显式配置根目录内的轴文件（防路径穿越，覆盖/删除须显式指定目标），不管账号、发布、分享或运行控制。AI 决定战术与迁移操作；MCP 严禁调模型、猜策略、给修复建议/`fix_id`/补丁或自动迁移（迁移仅只读分析）。编辑须走原子批次类型化域操作（引用安全重命名更新引用，校验失败不改修订号；禁文本替换、JSON Patch/Pointer、任意路径写或隐式级联删除）。同源上下文 JSON Schema 仅作引导，不替代元素与整图语义校验；校验器禁含设备等待、重试或网络。契约身份跟随 `BAAS_Cpp` 提交 SHA（脏构建附源码摘要）与资源摘要。
 - **变更同步与产品参考**：`BAAS_Cpp` 字段/解析/范围/校验/Schema/事件变更须同步核查消费方、基线、示例与文档；`GO_BAAS` OpenAPI/生命周期变更须同步客户端、WebUI 与文档；文档勘误改行为描述时须引用 C++ 源码位置；避免跨仓复制语义常量（必要时补兼容夹具）。产品层级/REST/OpenAPI/异步导入导出参考 CVAT Community，可变草稿与不可变版本交互参考 Activepieces / Windmill（核查许可证，仅作设计参考；首期个人命名空间预留组织扩展，严格区分草稿、发布版本、导出产物与运行实例）。
 - **GUI 参考与状态图契约**：GUI 节点、端口、连线、选中/悬停、画布导航、执行高亮与错误展示参考本地 `../ComfyUI`（及其 `requirements.txt` 锁定的前端包源码；语义归 `BAAS_Cpp`）。首期为只读状态图：一状态一节点，含动作引用（隐藏步骤细节，点击展开或跳转）及三类独立端口与连线样式的转移（有序 `transitions`、`default_transition`、`action_fail_transition`）；唯一入口由 `start_state` 决定，允许多终态，区分确定终态（无出边）与带失败逃逸的成功终态（仅 `action_fail_transition`）；解析数据不可变，运行态为独立临时覆盖层；运行时事件须带稳定 `workflow`/`version`/`run` 标识，支持高亮活跃状态并在目标状态激活前精确动画展示选中的转移连线。
+- **战斗数据集与 YOLO 导出规则（`apps/tools/battle_recorder/`，权威规范见 `yolo-dataset-rules.mdx`）**：ModelScope `Pur1fy/BAAS-Dataset@master`（`.mcap + labels.pb`）为唯一真源；学生类名取 SchaleDB `en_name`，`yolo_classes.yaml`（`0..16` 冻结）只增不删，允许离线 `labels.pb` 的 `17+` `yolo_class_names` 顺序分叉并在打开/同步/推送时按类名 `O(N)` 重映射收敛；训练导出严禁含 `0` 框或低样本类（按 `--min-boxes` 过滤重排紧凑 `0..K-1` + `export_manifest.json`，默认 `drop_frame` 整帧剔除含被过滤稀有框画面以防假阴性污染并保留真实 `0` 框负样本，`BAAS_Cpp` 与预标注器均按类名绑定）；AI 禁覆写 `HUMAN_VERIFIED (2)`。
 
 ---
 
@@ -103,11 +121,11 @@
 ## 8. 代码审批门禁、开发者职责边界与合并后阶段总结
 
 1. **所有代码必须经过审批之后才能够合入**：
-   - 任何代码改动（含 `BAAS_APP`/CLI、OCR/ORT 优化、SIMD 向量化、CI workflow 与 CMake/Conan 变更）合入前，必须通过自动化测试/锁频基准/实测门禁，并由**独立 Reviewer Agent** 按对应模块审批规则（Review Rubric）逐条零违规核验、在 `../blue_archive_auto_script/roadmap/handoffs/reviews/` 落盘 `PASS` 签字单；严禁开发者自审自合。
+   - 任何代码改动（含 `BAAS_APP`/CLI、OCR/ORT 优化、SIMD 向量化、CI workflow 与 CMake/Conan 变更）合入前，必须通过自动化测试/锁频基准/实测门禁，并由**独立 Reviewer Agent** 按对应模块审批规则（Review Rubric）逐条零违规核验、在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/reviews/` （独立分支 `codex/g0-agent-bus`，禁写 `master`）落盘 `PASS` 签字单；严禁开发者自审自合。
    - **分层放行边界**：本地集成分支（如 `pur1fy_dev`）可凭独立 Reviewer 签字（涉跨仓契约须加总控契约评审签字）自动合入；**规划定稿、合入 `main`、`git push`/打 tag 发版与标准修订提案**必须暂停等待 `@pur1fy` 人工终审。
 2. **严格遵守 `@pur1fy` 职责边界（不越界修改 `@Kiramei` 主导模块）**：
-   - 本仓全权归属 `@pur1fy`；涉及 `baas-tauri` 更新器（`crates/baas-updater/`）、`src-tauri/`、Android `bootstrap.py` overlay 或客户端常规页等 `@Kiramei` 主导模块联动时，严禁越界修改，一律在 `../blue_archive_auto_script/roadmap/handoffs/contracts/` 输出版本化契约或 Issue 提案移交协同。
+   - 本仓全权归属 `@pur1fy`；涉及 `baas-tauri` 更新器（`crates/baas-updater/`）、`src-tauri/`、Android `bootstrap.py` overlay 或客户端常规页等 `@Kiramei` 主导模块联动时，严禁越界修改，一律在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/contracts/` 输出版本化契约或 Issue 提案移交协同。
 3. **活标准演进协议（Standard RFC）**：
-   - 分模块审批规则为可演进基线；持续开发中若发现规则过时或需补充，须在 `../blue_archive_auto_script/roadmap/handoffs/rfc/` 提交 Standard RFC，经复核与 `@pur1fy` 批准后同步更新各仓 `AGENTS.md`，严禁擅自破规合入。
+   - 分模块审批规则为可演进基线；持续开发中若发现规则过时或需补充，须在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/rfc/` 提交 Standard RFC，经复核与 `@pur1fy` 批准后同步更新各仓 `AGENTS.md`，严禁擅自破规合入。
 4. **每次代码合并后必须输出阶段总结并写入文档**：
-   - 每次合入集成分支后，须由总控文档组在 `../blue_archive_auto_script/roadmap/stage-summaries/` 归档阶段复盘（Commit、评审记录、单测/锁频/CI OCR 测试数据与跨组契约影响）并完成 `roadmap/` 5 步同步；里程碑合入同步提炼并中英 1:1 写入 `../baas-tauri/docs/`。
+   - 每次合入集成分支后，须由总控文档组在 `D:/github/_wt/g0-agent-bus/roadmap/stage-summaries/` 归档阶段复盘（Commit、评审记录、单测/锁频/CI OCR 测试数据与跨组契约影响）并完成 `roadmap/` 5 步同步；里程碑合入同步提炼并中英 1:1 写入 `../baas-tauri/docs/`。
