@@ -25,6 +25,12 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .pixel_review import (
+    detect_high_risk_review_targets,
+    detect_ui_distractions,
+    enhance_crop_clahe,
+    render_edge_audit_triplet,
+)
 from .schaledb import TS_SUMMON_ALLOWLIST, SchaleDbCatalog, get_default_schaledb
 from .yolo_manager import default_appdata_dir
 

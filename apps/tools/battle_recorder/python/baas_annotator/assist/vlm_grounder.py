@@ -42,6 +42,39 @@ from .yolo_manager import default_appdata_dir
 
 EXTERIOR_RULER_PAD_PX = 14
 
+# Canonical student body box & review policy shared across Stage-1 and Stage-2 VLM prompts.
+BODY_BOX_INCLUSION_POLICY = (
+    "Canonical student body box scope: include the full visible floating Halo "
+    "(including low-contrast pale-purple, pale-pink, or pale-blue halo dots and thin arcs), "
+    "hair/headgear, torso/outfit/shoe soles, AND visible held weapons with protruding gun barrels. "
+    "Strictly exclude stu_h_bar overhead HP bars, combat UI mood/expression speech bubbles "
+    "(green/yellow/red smiley/neutral/angry face bubbles and reload magazine bubbles), "
+    "damage numbers, buff/debuff icons, dark ground shadows/cast shadows, "
+    "muzzle flashes/bullet tracers/skill VFX particles, and neighboring teammates."
+)
+
+OVERLAP_AND_UI_BUBBLE_POLICY = (
+    "Overlap & UI bubble rule: passive box-corner overlap over a neighboring teammate or nearby "
+    "speech bubble is legal ONLY when objectively required by this target's own hair, halo, or "
+    "protruding gun barrel; NEVER actively expand any edge outward to trace a speech bubble's "
+    "white border/tail or a neighboring teammate's silhouette."
+)
+
+FLASH_OCCLUSION_RETENTION_POLICY = (
+    "Strong-flash & occlusion retention rule: keep the student box whenever any recognizable "
+    "humanoid silhouette, hair, outfit, or limb contour remains visible under strong yellow/white "
+    "skill flashes or glow tinting; omit/delete ONLY when 100% overexposed whiteout or 100% covered "
+    "by an opaque occluder leaves zero discernible contour."
+)
+
+ANTI_ANCHORING_EDGE_PROTOCOL = (
+    "Anti-anchoring 4-edge protocol: inspect unmarked raw pixels FIRST to locate the target's true "
+    "4 visual extrema (Top = floating halo incl. faint pale-purple/pink/blue halo points or hair; "
+    "Bottom = shoe soles excluding ground shadow; Left & Right = body, hair, and visible held "
+    "weapon / protruding gun barrel), then verify T, B, L, and R independently one edge at a time "
+    "against pixel ruler ticks without rubber-stamping."
+)
+
 
 @dataclass
 class VlmProfile:
@@ -750,7 +783,9 @@ class VlmGrounder:
         )
         stage1_prompt = (
             f"Detect ONLY visible 3D battlefield targets from this allowed list: {targets_list}. "
-            f"Ignore masked HUD and green LOCKED boxes.{hp_bar_note} {collision_notes} "
+            f"Ignore masked HUD and green LOCKED boxes. "
+            f"{BODY_BOX_INCLUSION_POLICY} {OVERLAP_AND_UI_BUBBLE_POLICY} "
+            f"{FLASH_OCCLUSION_RETENTION_POLICY}{hp_bar_note} {collision_notes} "
             f"Return JSON {{'detections': [{{'class_name': exact_allowed_name, 'box_2d': {order_desc}, 'confidence': 0..1}}]}}."
         )
         s1_imgs: List[np.ndarray] = (
@@ -830,9 +865,9 @@ class VlmGrounder:
                 ref_card = np.hstack(portraits) if len(portraits) > 1 else portraits[0]
                 s2_prompt = (
                     f"Image 1 is the reference portrait for '{final_name}'. Image 2 is a 1:1 zoomed combat crop. "
-                    f"Output tight box_2d ({order_desc}) around '{final_name}' in Image 2: "
-                    "top = floating Halo/hair, bottom = shoe soles (exclude dark ground shadow), "
-                    "sides = body/held weapon (exclude muzzle flash, damage numbers, and overhead HP bar)."
+                    f"Output tight box_2d ({order_desc}) around '{final_name}' in Image 2. "
+                    f"{ANTI_ANCHORING_EDGE_PROTOCOL} {BODY_BOX_INCLUSION_POLICY} "
+                    f"{OVERLAP_AND_UI_BUBBLE_POLICY} {FLASH_OCCLUSION_RETENTION_POLICY}"
                 )
                 s2_resp = self._transport_fn(prof, [ref_card, s2_img], s2_prompt, "stage2_zoom")
                 s2_dets = s2_resp.get("detections", []) or []

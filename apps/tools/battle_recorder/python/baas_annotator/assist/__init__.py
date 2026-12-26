@@ -22,8 +22,15 @@ import numpy as np
 import yaml
 
 from ..models import RevisionConflictError, ValidationFailureError, sha256_file
-from .inspection import audit_frames, check_revision, inspect_edges
+from .inspection import audit_frames, check_revision, inspect_edges, inspect_high_risk_frames
 from .hp_bar_grounder import ground_hp_bars_on_frame, snap_hp_bar_in_roi
+from .pixel_review import (
+    detect_high_risk_review_targets,
+    detect_ui_distractions,
+    enhance_crop_clahe,
+    inspect_box,
+    render_edge_audit_triplet,
+)
 from .qa_and_views import (
     LABEL_SOURCE_AUTO_PRELABEL,
     LABEL_SOURCE_HUMAN_SKIP,
@@ -81,13 +88,18 @@ __all__ = [
     "compute_csr_slice_digest",
     "compute_stage2_roi_window",
     "default_appdata_dir",
+    "detect_high_risk_review_targets",
     "detect_noncombat_spans",
+    "detect_ui_distractions",
+    "enhance_crop_clahe",
     "extract_character_stem",
     "filter_boxes_by_class_filter",
     "get_default_schaledb",
     "ground_hp_bars_on_frame",
+    "inspect_box",
     "mask_combat_hud_for_vlm",
     "parse_vlm_box_to_px",
+    "render_edge_audit_triplet",
     "resolve_formation_roles",
     "run_qa_scan",
     "save_ai_review_sidecar",
@@ -659,11 +671,18 @@ class AssistService:
             check_revision(ad, p)
             if "expected_review_sha256" in p and p["expected_review_sha256"] != ad.review_sha256:
                 raise RevisionConflictError("Review changed. Reload before staging suggestions.")
-            if task_norm in ("inspect_box_edges", "audit_annotation_coverage", "validate_annotation_batch"):
+            if task_norm in (
+                "inspect_box_edges",
+                "audit_annotation_coverage",
+                "validate_annotation_batch",
+                "detect_high_risk_review_targets",
+            ):
                 if commit_mode != "preview":
                     raise ValidationFailureError("Inspection is read-only.")
                 if task_norm == "inspect_box_edges":
                     return inspect_edges(ad, p)
+                if task_norm == "detect_high_risk_review_targets":
+                    return inspect_high_risk_frames(ad, p)
                 roles = self.resolve_formation_roles(ad.formation, ad.yolo_classes)
                 mains = [r["name"] for r in roles if r["role"] == "main"]
                 return audit_frames(ad, p, mains, validate=task_norm == "validate_annotation_batch",

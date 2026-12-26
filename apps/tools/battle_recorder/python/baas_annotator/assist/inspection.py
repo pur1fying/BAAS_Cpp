@@ -51,34 +51,171 @@ def _frame(ad, frame):
     return frame
 
 
+def _neighbor_box(raw, ad):
+    if not isinstance(raw, dict):
+        raise ValidationFailureError("Expected a neighbor box object.")
+    names = ad.yolo_classes
+    cid = raw.get("cls_id", raw.get("cls"))
+    name = raw.get("cls_name") or raw.get("class_name")
+    if cid is not None:
+        if type(cid) is not int or not 0 <= cid < len(names):
+            raise ValidationFailureError("Unknown neighbor class id.")
+        if name and name != names[cid]:
+            raise ValidationFailureError("Neighbor class id and name disagree.")
+        name = names[cid]
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise ValidationFailureError("Neighbor box requires cls_name or registered cls_id.")
+    if raw.get("box_xyxy") is not None or raw.get("xyxy") is not None:
+        xyxy = raw.get("box_xyxy") if raw.get("box_xyxy") is not None else raw.get("xyxy")
+        return {"cls_name": name, "box_xyxy": list(xyxy)}
+    return _box(raw, ad)
+
+
+def _bool_opt(params, key, default=False):
+    val = params.get(key, default)
+    if type(val) is not bool:
+        raise ValidationFailureError(f"{key} must be a boolean.")
+    return val
+
+
 def inspect_edges(ad, params):
     from .pixel_review import inspect_box
 
     check_revision(ad, params)
     f = _frame(ad, params.get("frame_idx"))
     raw = params.get("box")
+    selected_idx = None
+    saved = ad.get_frame_boxes(f)
     if raw is None:
         idx = params.get("box_idx")
-        saved = ad.get_frame_boxes(f)
         if type(idx) is not int or not 0 <= idx < len(saved):
             raise ValidationFailureError("Supply box or a saved box_idx.")
         raw = saved[idx]
+        selected_idx = idx
     box = _box(raw, ad)
     ref = params.get("reference_box")
     if ref is not None:
         ref = _box(ref, ad)
         if ref["cls_name"] != box["cls_name"]:
             raise ValidationFailureError("Reference and candidate must describe the same class.")
+
+    enhanced_view = _bool_opt(params, "enhanced_view", False)
+    include_ruler = _bool_opt(params, "include_ruler", enhanced_view)
+    include_ui_alerts = _bool_opt(params, "include_ui_alerts", enhanced_view)
+    include_clahe = _bool_opt(params, "include_clahe", False)
+    include_triplet = _bool_opt(params, "include_triplet", enhanced_view)
+    include_neighbors = _bool_opt(params, "include_neighbors", enhanced_view)
+
+    raw_neighbors = params.get("neighbor_boxes")
+    neighbors = None
+    if raw_neighbors is not None or include_neighbors:
+        neighbors = []
+        if raw_neighbors is not None:
+            if not isinstance(raw_neighbors, list) or len(raw_neighbors) > 128:
+                raise ValidationFailureError("neighbor_boxes must be a list of up to 128 boxes.")
+            for nb in raw_neighbors:
+                neighbors.append(_neighbor_box(nb, ad))
+        if include_neighbors:
+            target_xyxy = box_xyxy(box, ad.width, ad.height)
+            for s_idx, sb in enumerate(saved):
+                if selected_idx is not None and s_idx == selected_idx:
+                    continue
+                if sb["cls_name"] == box["cls_name"] and box_xyxy(sb, ad.width, ad.height) == target_xyxy:
+                    continue
+                neighbors.append(sb)
+
+    adj_frame = None
+    adj_idx = params.get("adjacent_frame_idx")
+    if adj_idx is not None:
+        af = _frame(ad, adj_idx)
+        adj_frame = ad.read_frame_bgr(af)
+
     image = ad.read_frame_bgr(f)
     if image is None:
         raise ValidationFailureError("Missing original frame. No inspection performed.")
-    result = inspect_box(image, box, zoom=params.get("zoom", 6),
-                         padding=params.get("padding", 12), reference_box=ref)
-    for key in ("png", "comparison_png"):
-        result[key + "_base64"] = base64.b64encode(result.pop(key)).decode("ascii")
+    result = inspect_box(
+        image,
+        box,
+        zoom=params.get("zoom", 6),
+        padding=params.get("padding", 12),
+        reference_box=ref,
+        neighbor_boxes=neighbors,
+        include_ruler=include_ruler,
+        include_ui_alerts=include_ui_alerts,
+        include_clahe=include_clahe,
+        include_triplet=include_triplet,
+        frame_idx=f,
+        adjacent_frame_bgr=adj_frame,
+        enhanced_view=enhanced_view,
+    )
+    for key in ("png", "comparison_png", "clahe_png", "triplet_png"):
+        if key in result:
+            result[key + "_base64"] = base64.b64encode(result.pop(key)).decode("ascii")
     return dict(sample_id=ad.sample_id, task="inspect_box_edges", status="ok",
                 frame_idx=f, entity_id=int(ad.ref_frame[f]) if ad.ref_frame is not None else f,
                 labels_sha256=ad.label_sha256, inspection=result, requires_human_review=True)
+
+
+def inspect_high_risk_frames(ad, params):
+    """Run deterministic high-risk triage (`OVERLAP_CROWDED`, `UI_BUBBLE_NEAR_EDGE`, `OPENING_OR_FLASH_FRAME`)."""
+    from .pixel_review import detect_high_risk_review_targets
+
+    check_revision(ad, params)
+    frames = params.get("frame_indices")
+    if frames is None and params.get("frame_idx") is not None:
+        frames = [params["frame_idx"]]
+    if not isinstance(frames, list) or not 1 <= len(frames) <= 100:
+        raise ValidationFailureError("Supply 1..100 frame_indices (or frame_idx).")
+
+    boxes_override = params.get("boxes_override")
+    if boxes_override is not None and not isinstance(boxes_override, (list, dict)):
+        raise ValidationFailureError("boxes_override must be a box list or {frame_idx: boxes} mapping.")
+
+    seen = set()
+    rows: list[dict[str, Any]] = []
+    high_risk_frames = 0
+    high_risk_targets = 0
+    triggered_rules: set[str] = set()
+
+    for raw_f in frames:
+        f = _frame(ad, raw_f)
+        if f in seen:
+            continue
+        seen.add(f)
+        image = ad.read_frame_bgr(f)
+        if image is None:
+            raise ValidationFailureError(f"Missing original frame {f}. Cannot detect high-risk targets.")
+        if isinstance(boxes_override, list):
+            cand_boxes = [_neighbor_box(b, ad) for b in boxes_override]
+        elif isinstance(boxes_override, dict) and (str(f) in boxes_override or f in boxes_override):
+            raw_list = boxes_override.get(f, boxes_override.get(str(f)))
+            if not isinstance(raw_list, list):
+                raise ValidationFailureError("boxes_override frame entry must be a list.")
+            cand_boxes = [_neighbor_box(b, ad) for b in raw_list]
+        else:
+            cand_boxes = ad.get_frame_boxes(f)
+
+        report = detect_high_risk_review_targets(image, cand_boxes, frame_idx=f)
+        if report["is_high_risk"]:
+            high_risk_frames += 1
+        high_risk_targets += len(report["high_risk_box_indices"])
+        triggered_rules.update(report["triggered_rules"])
+        rows.append(report)
+
+    return dict(
+        sample_id=ad.sample_id,
+        task="detect_high_risk_review_targets",
+        status="ok",
+        labels_sha256=ad.label_sha256,
+        requires_human_review=True,
+        summary={
+            "frames_scanned": len(rows),
+            "high_risk_frames": high_risk_frames,
+            "high_risk_targets": high_risk_targets,
+            "triggered_rules": sorted(triggered_rules),
+        },
+        frames=rows,
+    )
 
 
 def _iou(a, b):

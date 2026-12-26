@@ -74,10 +74,20 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "inspect_box_edges",
         "Inspect one body or stu_h_bar candidate. Pass a normalized box with cls_name or a stored box_idx. "
         "Returns raw and overlay PNGs (candidate, estimate and optional reference), half-open original pixel "
-        "bounds and uncertainty. Read only. Never implies verification.",
+        "bounds and uncertainty. Optional enhanced_view / include_ruler / neighbor_boxes / include_ui_alerts / "
+        "include_clahe / include_triplet add exterior 1/5/10px vernier ruler, dashed-gray neighbor isolation, "
+        "UI bubble alert layer, and 3-panel CLAHE/adjacent audit triplet. Read only. Never implies verification.",
         ["frame_idx"],
         {"frame_idx": {"type": "integer", "minimum": 0}, "box": _BOX_SCHEMA,
          "box_idx": {"type": "integer", "minimum": 0}, "reference_box": _BOX_SCHEMA,
+         "neighbor_boxes": {"type": "array", "items": {"type": "object"}},
+         "include_neighbors": {"type": "boolean", "default": False},
+         "include_ruler": {"type": "boolean", "default": False},
+         "include_ui_alerts": {"type": "boolean", "default": False},
+         "include_clahe": {"type": "boolean", "default": False},
+         "include_triplet": {"type": "boolean", "default": False},
+         "adjacent_frame_idx": {"type": "integer", "minimum": 0},
+         "enhanced_view": {"type": "boolean", "default": False},
          "zoom": {"type": "integer", "minimum": 1, "maximum": 16, "default": 6},
          "padding": {"type": "integer", "minimum": 0, "maximum": 128, "default": 12},
          "return_mcp_image": {"type": "boolean", "default": True}},
@@ -229,6 +239,7 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                         "vlm_ground_boxes",
                         "track_boxes_4dof",
                         "detect_noncombat_spans",
+                        "detect_high_risk_review_targets",
                         "qa_deterministic_scan",
                     ],
                 },
@@ -475,10 +486,11 @@ class McpToolDispatcher:
             res, _ = self.call_tool("run_auto_assist", {"sample_id": sid, "task": name, "params": args})
             if name == "inspect_box_edges":
                 info = res["inspection"]
-                for key in ("png_base64", "comparison_png_base64"):
-                    encoded = info.pop(key)
-                    if include_images:
-                        extra_content.append({"type": "image", "mimeType": "image/png", "data": encoded})
+                for key in ("png_base64", "comparison_png_base64", "clahe_png_base64", "triplet_png_base64"):
+                    if key in info:
+                        encoded = info.pop(key)
+                        if include_images:
+                            extra_content.append({"type": "image", "mimeType": "image/png", "data": encoded})
             return res, extra_content
 
         if name == "get_dataset_overview":
