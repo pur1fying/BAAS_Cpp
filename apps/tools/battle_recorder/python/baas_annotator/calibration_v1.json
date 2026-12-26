@@ -1,0 +1,139 @@
+{
+  "calibration": [
+    {
+      "sample_id": "20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps",
+      "frame_indices": [
+        121,
+        360,
+        599,
+        838
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_event_quest_low_45s_30fps",
+      "frame_indices": [
+        168,
+        504,
+        840,
+        1176
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_frr_tiphareth_s20_mix_55s_30fps",
+      "frame_indices": [
+        150,
+        437,
+        725,
+        1026
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_normal_ch_m6_40s_30fps",
+      "frame_indices": [
+        148,
+        445,
+        742,
+        1046
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_special_base_defense_50s_30fps",
+      "frame_indices": [
+        184,
+        557,
+        930,
+        1311
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_yesod_m07_plat_speedrun_shun_iroha_30fps",
+      "frame_indices": [
+        149,
+        447,
+        748,
+        1046
+      ]
+    }
+  ],
+  "regression": [
+    {
+      "sample_id": "20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps",
+      "frame_indices": [
+        43,
+        46,
+        48,
+        50
+      ]
+    },
+    {
+      "sample_id": "legacy_cvat_yolo_v1_cn_741f",
+      "frame_indices": [
+        538,
+        615,
+        713
+      ]
+    }
+  ],
+  "blind_random": [
+    {
+      "sample_id": "20261223_cn_nemu_yesod_b02_multi_alt_rio_30fps",
+      "frame_indices": [
+        28,
+        304,
+        366,
+        603,
+        736
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_event_challenge_mid_50s_30fps",
+      "frame_indices": [
+        235,
+        446,
+        692,
+        904,
+        1301
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_frr_tiphareth_s24_select_55s_30fps",
+      "frame_indices": [
+        76,
+        575,
+        892,
+        1301,
+        1531
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_normal_ch_m3_40s_30fps",
+      "frame_indices": [
+        215,
+        263,
+        546,
+        926,
+        1127
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_special_item_retrieval_50s_30fps",
+      "frame_indices": [
+        117,
+        389,
+        505,
+        640,
+        879
+      ]
+    },
+    {
+      "sample_id": "20261224_cn_nemu_hard_ch_m8_40s_30fps",
+      "frame_indices": [
+        132,
+        395,
+        596,
+        846,
+        1048
+      ]
+    }
+  ]
+}

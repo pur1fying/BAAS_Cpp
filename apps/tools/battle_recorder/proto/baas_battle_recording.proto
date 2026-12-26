@@ -80,6 +80,18 @@ message BattleLabelTable {
   string updated_at = 4;
 
   // Per-frame packed scalar columns (length == frame_count).
+  // label_source enum values:
+  //   0 = UNLABELED
+  //   1 = AUTO_PRELABEL (rule/template/model bootstrap written directly as initial labels)
+  //   2 = HUMAN_VERIFIED (human confirmed or corrected, incl. verified 0-box negative frames)
+  //   3 = HUMAN_SKIP (explicitly excluded / dropped frame)
+  // valid_mask bitflags:
+  //   0x01 (bit0) = cost_tenths
+  //   0x02 (bit1) = timer_tenths
+  //   0x04 (bit2) = boss_hp_ratio
+  //   0x08 (bit3) = skill_slots
+  //   0x10 (bit4) = yolo_boxes (may hold 0 boxes for a verified empty negative frame)
+  //   0x20 (bit5) = battle_phase
   repeated uint32 label_source = 5;
   repeated uint32 valid_mask = 6;
   repeated sint32 cost_tenths = 7;
