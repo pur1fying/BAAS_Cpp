@@ -1144,7 +1144,7 @@ void AutoFight::_recursive_set_d_update_flags(std::uint64_t cond_idx)
 
     if (all_cond[cond_idx]->has_or_cond()) {
         for (const auto& or_cond : all_cond[cond_idx]->get_or_cond()) {
-            if (_cond_is_pending(or_cond) || _cond_checked[or_cond]) {
+            if (!_cond_is_pending(or_cond) || _cond_checked[or_cond]) {
                 continue;
             }
             _recursive_set_d_update_flags(or_cond);

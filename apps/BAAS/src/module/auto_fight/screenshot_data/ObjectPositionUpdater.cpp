@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "log/BAASModuleLogger.h"
 #include "utils.h"
@@ -31,15 +32,22 @@ ObjectPositionUpdater::ObjectPositionUpdater(
       catalog_(catalog)
 {
     BAAS_LOG_INFO(kLog, "yolo_init.start", "model", config.model);
+    const auto model_it = workflow_resources().models.find(config.model);
+    if (model_it == workflow_resources().models.end()) {
+        throw ValueError("Unknown YOLO model resource: " + config.model);
+    }
     _init_yolo_d(user_config, config);
     _init_time_cost();
-    _init_yolo_model(workflow_resources().models.at(config.model), catalog, initial_snapshot);
+    _init_yolo_model(model_it->second, catalog, initial_snapshot);
     _warm_up_session();
 }
 
 UpdaterResult ObjectPositionUpdater::update(const UpdaterRoundRequest& req)
 {
     std::lock_guard<std::mutex> lock(run_mutex_);
+    if (!_yolo || req.frame.empty()) {
+        return std::monostate{};
+    }
     const long long now_ms = BAASChronoUtil::getCurrentTimeMS();
 
     if (now_ms - _last_show_frames_t > 1000) {
@@ -103,7 +111,7 @@ std::string ObjectPositionUpdater::data_name() const
 
 void ObjectPositionUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!kLog.should_log(BAASLogLevel::TRACE)) {
+    if (!kLog.should_log(BAASLogLevel::TRACE) || !_yolo) {
         return;
     }
     if (snapshot.last_raw_yolo_detections.empty()) {
@@ -128,7 +136,11 @@ void ObjectPositionUpdater::display_data(const BattleSnapshot& snapshot) const
 
 void ObjectPositionUpdater::_init_yolo_d(const BAASUserConfig* user_config, const YoloConfig& config)
 {
-    const auto& model = workflow_resources().models.at(config.model);
+    const auto model_it = workflow_resources().models.find(config.model);
+    if (model_it == workflow_resources().models.end()) {
+        throw ValueError("Unknown YOLO model resource: " + config.model);
+    }
+    const auto& model = model_it->second;
     yolo_params_.modelType = model.precision == "fp32"
             ? yolo_model_type::YOLO_DETECT_V8
             : yolo_model_type::YOLO_DETECT_V8_HALF;
@@ -151,8 +163,8 @@ void ObjectPositionUpdater::_init_yolo_d(const BAASUserConfig* user_config, cons
         yolo_params_.iou_threshold = cfg->getFloat("/auto_fight/yolo/iou_threshold", 0.5f);
         yolo_params_.rect_threshold = cfg->getFloat("/auto_fight/yolo/rect_threshold", 0.6f);
         yolo_params_.gpu_id = cfg->getInt("/auto_fight/yolo/gpu_id", -1);
-        yolo_params_.num_thread = cfg->getInt("/auto_fight/yolo/num_thread", 4);
-        yolo_params_.enable_cpu_memory_arena = cfg->getBool("/auto_fight/yolo/enable_cpu_memory_arena", false);
+        yolo_params_.num_thread = (std::max)(1, cfg->getInt("/auto_fight/yolo/num_thread", 6));
+        yolo_params_.enable_cpu_memory_arena = cfg->getBool("/auto_fight/yolo/enable_cpu_memory_arena", true);
     }
 }
 
@@ -189,6 +201,10 @@ void ObjectPositionUpdater::_init_yolo_model(
 
     for (const auto& obj_name : catalog.all_possible_obj_names) {
         const auto it = std::find(cls.begin(), cls.end(), obj_name);
+        if (it == cls.end()) {
+            BAAS_LOG_ERROR(kLog, "formation_object_missing_in_model", "object", obj_name);
+            throw ValueError("Formation object [ " + obj_name + " ] not found in YOLO model classes.");
+        }
         const int idx_in_cls = static_cast<int>(std::distance(cls.begin(), it));
         BAAS_LOG_DEBUG(kLog, "formation_object_mapped",
                 "object", obj_name,

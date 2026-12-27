@@ -27,7 +27,7 @@ public:
     using ErrorFn = std::function<void(std::uint8_t, const std::string&)>;
 
     explicit BattleUpdaterScheduler(int max_threads)
-        : max_threads_(std::max(1, max_threads)),
+        : max_threads_((std::max)(1, max_threads)),
           pool_(std::make_unique<ThreadPool>(max_threads_))
     {
         pool_->init();
@@ -78,6 +78,9 @@ public:
             const ErrorFn& on_error = {}
     )
     {
+        if (!request || !pool_) {
+            return false;
+        }
         const std::uint64_t round_id = request->round_id;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -130,23 +133,63 @@ public:
                     break;
                 }
                 if (should_submit) {
-                    pool_->submit([this, idx, request, run_updater, on_error]() {
-                        UpdaterResult output;
-                        try {
-                            output = run_updater(idx, *request);
-                        } catch (const std::exception& e) {
-                            if (on_error) {
-                                on_error(idx, e.what());
+                    try {
+                        pool_->submit([this, idx, request, run_updater, on_error]() {
+                            struct CompletionGuard {
+                                BattleUpdaterScheduler* self;
+                                std::uint8_t updater_idx;
+                                std::uint64_t req_round_id;
+                                UpdaterResult* result;
+
+                                ~CompletionGuard() noexcept
+                                {
+                                    {
+                                        std::lock_guard<std::mutex> lock(self->mutex_);
+                                        try {
+                                            self->completed_.push(CompletedUpdate{
+                                                updater_idx,
+                                                req_round_id,
+                                                std::move(*result)
+                                            });
+                                        } catch (...) {
+                                        }
+                                        self->in_flight_[updater_idx] = false;
+                                        --self->running_count_;
+                                    }
+                                    self->cv_.notify_all();
+                                }
+                            };
+
+                            UpdaterResult output;
+                            CompletionGuard guard{this, idx, request->round_id, &output};
+                            try {
+                                output = run_updater(idx, *request);
+                            } catch (const std::exception& e) {
+                                if (on_error) {
+                                    try {
+                                        on_error(idx, e.what());
+                                    } catch (...) {
+                                    }
+                                }
+                            } catch (...) {
+                                if (on_error) {
+                                    try {
+                                        on_error(idx, "Unknown non-std::exception updater error");
+                                    } catch (...) {
+                                    }
+                                }
                             }
-                        }
+                        });
+                    } catch (...) {
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
-                            completed_.push(CompletedUpdate{idx, request->round_id, std::move(output)});
                             in_flight_[idx] = false;
                             --running_count_;
                         }
+                        --pending_this_round;
                         cv_.notify_all();
-                    });
+                        throw;
+                    }
                     break;
                 }
             }

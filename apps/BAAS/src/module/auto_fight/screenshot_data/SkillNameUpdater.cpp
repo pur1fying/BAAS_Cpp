@@ -1,6 +1,6 @@
 #include "module/auto_fight/screenshot_data/SkillNameUpdater.h"
 
-#include <cassert>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <set>
@@ -42,6 +42,10 @@ SkillNameUpdater::SkillNameUpdater(BattleCatalog& catalog)
 UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
 {
     SkillNameUpdateResult out;
+    if (req.frame.empty()) {
+        return out;
+    }
+
     std::set<int> appeared_skill_idx;
     for (const auto& skill : req.prior_skills) {
         if (skill.index.has_value()) {
@@ -49,18 +53,21 @@ UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
         }
     }
 
-    const std::size_t slot_limit = std::min(
+    const std::size_t slot_limit = (std::min)(
             req.each_slot_possible_templates.size(),
             each_skill_match_template_region.size());
 
     for (std::size_t i = 0; i < slot_limit; ++i) {
         if (i < req.prior_skills.size() && req.prior_skills[i].index.has_value()) {
             const auto& skill = req.prior_skills[i];
-            assert(skill.is_active.has_value());
-            if (skill.is_active.value()) {
+            if (skill.is_active.value_or(false)) {
                 continue;
             }
             const int existing_idx = skill.index.value();
+            if (existing_idx < 0 ||
+                static_cast<std::size_t>(existing_idx) >= catalog_.all_possible_skills.size()) {
+                continue;
+            }
             const auto stop_it = req.stop_when_skill_is_activate.find(existing_idx);
             if (stop_it == req.stop_when_skill_is_activate.end() || !stop_it->second) {
                 continue;
@@ -82,7 +89,9 @@ UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
         cv::Mat screenshot_crop_img = req.frame.crop_canonical_1280(each_skill_match_template_region[i]);
         bool found = false;
         for (const int tmp_idx : req.each_slot_possible_templates[i]) {
-            if (appeared_skill_idx.contains(tmp_idx)) {
+            if (tmp_idx < 0 ||
+                static_cast<std::size_t>(tmp_idx) >= catalog_.all_possible_skills.size() ||
+                appeared_skill_idx.contains(tmp_idx)) {
                 continue;
             }
 
@@ -125,8 +134,12 @@ double SkillNameUpdater::estimated_time_cost(const UpdaterScheduleFlags& flags) 
     for (std::size_t i = 0; i < flags.each_slot_possible_templates.size(); ++i) {
         std::size_t tmp_cnt = 0;
         for (const int skill_idx : flags.each_slot_possible_templates[i]) {
-            tmp_cnt = catalog_.all_possible_skills[skill_idx].skill_active_templates.size() +
-                      catalog_.all_possible_skills[skill_idx].skill_inactive_templates.size();
+            if (skill_idx < 0 ||
+                static_cast<std::size_t>(skill_idx) >= catalog_.all_possible_skills.size()) {
+                continue;
+            }
+            tmp_cnt += catalog_.all_possible_skills[skill_idx].skill_active_templates.size() +
+                       catalog_.all_possible_skills[skill_idx].skill_inactive_templates.size();
         }
         const double d_tmp_cnt = static_cast<double>(tmp_cnt);
         if (d_tmp_cnt <= 0.0) {
@@ -134,13 +147,20 @@ double SkillNameUpdater::estimated_time_cost(const UpdaterScheduleFlags& flags) 
         }
         for (std::size_t j = 0; j < flags.each_slot_possible_templates[i].size(); ++j) {
             const int skill_idx = flags.each_slot_possible_templates[i][j];
+            if (skill_idx < 0 ||
+                static_cast<std::size_t>(skill_idx) >= catalog_.all_possible_skills.size()) {
+                continue;
+            }
+            const double weight = (std::max)(0.0, d_tmp_cnt - static_cast<double>(j)) / d_tmp_cnt;
             for (const auto& tmpl : catalog_.all_possible_skills[skill_idx].skill_active_templates) {
-                cost += tmpl.estimated_match_template_time_cost[i] *
-                        (d_tmp_cnt - static_cast<double>(j)) / d_tmp_cnt;
+                if (i < tmpl.estimated_match_template_time_cost.size()) {
+                    cost += tmpl.estimated_match_template_time_cost[i] * weight;
+                }
             }
             for (const auto& tmpl : catalog_.all_possible_skills[skill_idx].skill_inactive_templates) {
-                cost += tmpl.estimated_match_template_time_cost[i] *
-                        (d_tmp_cnt - static_cast<double>(j)) / d_tmp_cnt;
+                if (i < tmpl.estimated_match_template_time_cost.size()) {
+                    cost += tmpl.estimated_match_template_time_cost[i] * weight;
+                }
             }
         }
     }
@@ -159,7 +179,9 @@ void SkillNameUpdater::display_data(const BattleSnapshot& snapshot) const
     }
     for (std::size_t i = 0; i < snapshot.skills.size(); ++i) {
         const auto& skill = snapshot.skills[i];
-        if (!skill.index.has_value()) {
+        if (!skill.index.has_value() ||
+            skill.index.value() < 0 ||
+            static_cast<std::size_t>(skill.index.value()) >= catalog_.all_possible_skills.size()) {
             BAAS_LOG_TRACE(kLog, "snapshot.slot", "slot", i, "skill", "unknown");
             continue;
         }
@@ -172,9 +194,13 @@ void SkillNameUpdater::display_data(const BattleSnapshot& snapshot) const
 
 void SkillNameUpdater::_init_skill_estimated_match_template_cost(BattleCatalog& catalog)
 {
+    if (catalog.slot_count <= 0 ||
+        each_skill_match_template_region.size() < static_cast<std::size_t>(catalog.slot_count)) {
+        return;
+    }
     for (auto& skill : catalog.all_possible_skills) {
         for (auto& tmpl : skill.skill_active_templates) {
-            tmpl.estimated_match_template_time_cost.resize(catalog.slot_count);
+            tmpl.estimated_match_template_time_cost.resize(static_cast<std::size_t>(catalog.slot_count));
             for (int i = 0; i < catalog.slot_count; ++i) {
                 tmpl.estimated_match_template_time_cost[i] = _calc_single_match_template_cost(
                         tmpl.template_image,
@@ -184,7 +210,7 @@ void SkillNameUpdater::_init_skill_estimated_match_template_cost(BattleCatalog& 
         }
 
         for (auto& tmpl : skill.skill_inactive_templates) {
-            tmpl.estimated_match_template_time_cost.resize(catalog.slot_count);
+            tmpl.estimated_match_template_time_cost.resize(static_cast<std::size_t>(catalog.slot_count));
             for (int i = 0; i < catalog.slot_count; ++i) {
                 tmpl.estimated_match_template_time_cost[i] = _calc_single_match_template_cost(
                         tmpl.template_image,
@@ -197,6 +223,13 @@ void SkillNameUpdater::_init_skill_estimated_match_template_cost(BattleCatalog& 
 
 bool SkillNameUpdater::_template_appear(const cv::Mat& screenshot_crop_img, const template_info& tmp) const
 {
+    if (screenshot_crop_img.empty() || tmp.template_image.empty() ||
+        screenshot_crop_img.type() != tmp.template_image.type() ||
+        tmp.template_image.cols > screenshot_crop_img.cols ||
+        tmp.template_image.rows > screenshot_crop_img.rows) {
+        return false;
+    }
+
     cv::Mat match_result;
     cv::matchTemplate(
             screenshot_crop_img,
@@ -220,6 +253,11 @@ bool SkillNameUpdater::_template_appear(const cv::Mat& screenshot_crop_img, cons
         return false;
     }
 
+    if (max_loc.x < 0 || max_loc.y < 0 ||
+        max_loc.x + tmp.template_image.cols > screenshot_crop_img.cols ||
+        max_loc.y + tmp.template_image.rows > screenshot_crop_img.rows) {
+        return false;
+    }
     const cv::Rect matched_region_roi(max_loc.x, max_loc.y, tmp.template_image.cols, tmp.template_image.rows);
     const cv::Vec3b matched_region_mean_rgb =
             BAASImageUtil::get_region_mean_rgb(screenshot_crop_img, matched_region_roi);
