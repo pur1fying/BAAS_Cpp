@@ -153,6 +153,7 @@ target_link_libraries(
 )
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAppHost.cmake)
 
 if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_test(
