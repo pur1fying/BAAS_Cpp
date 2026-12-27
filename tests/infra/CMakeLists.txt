@@ -72,7 +72,7 @@ _baas_register_strict_infra_test(
         BAASSystemUtilTest
         BAAS_system_util_test
         BAASSystemUtilTest.cpp
-        BAAS::TextUtil
+        BAAS::ProcessUtil
 )
 if(WIN32)
     target_link_libraries(BAASSystemUtilTest PRIVATE shell32)

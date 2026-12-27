@@ -14,6 +14,7 @@
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASStringUtil.h"
 #include "utils/BAASSystemUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -24,6 +25,20 @@ const auto kLog = baas_get_logger("device.adb");
 constexpr const char* kAdbOkay = "OKAY";
 constexpr const char* kAdbFail = "FAIL";
 constexpr const char* kAdbStat = "STAT";
+
+std::uint32_t read_le32(
+        const std::string& data,
+        std::size_t offset
+) noexcept
+{
+    if (offset + 4 > data.size()) {
+        return 0;
+    }
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[offset])) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[offset + 1])) << 8u) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[offset + 2])) << 16u) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[offset + 3])) << 24u);
+}
 
 struct ScopedSocket {
     BAASSocket_t fd = INVALID_SOCKET;
@@ -271,8 +286,20 @@ BAASSocket_t BAASAdbConnection::safeCreateSocket()
         return createSocket();
     } catch (const ConnectionRefusedError&) {
         const std::string adb_bin = BAASConnectionAttr::adb_binary();
-        const std::string cmd = "\"" + adb_bin + "\" start-server";
-        BAASSystemUtil::executeCommandWithoutOutPut(cmd);
+        std::filesystem::path adb_exe;
+        if (!BAASTextUtil::try_utf8_to_path(adb_bin, adb_exe)) {
+            adb_exe = std::filesystem::path(adb_bin);
+        }
+        // Keep timeout_ms=0 and streams uncaptured so the spawned adb daemon survives return.
+        BAASProcessOptions options;
+        options.capture_stdout = false;
+        options.capture_stderr = false;
+        const BAASProcessResult res = BAASSystemUtil::run_process(adb_exe, {"start-server"}, options);
+        if (!res.ok()) {
+            throw RuntimeError(
+                    "Failed to execute ADB start-server (" + adb_bin + "): " + res.error_message
+            );
+        }
     }
 
     for (int i = 0; i < 30; ++i) {
@@ -552,8 +579,7 @@ int BAASAdbBaseDevice::stat(const std::string& path)
     auto conn = prepareSync(path, kAdbStat);
     conn->checkSTAT();
     const std::string data = conn->readFully(12);
-    const int temp = BAASStringUtil::binary2int(data.substr(4, 4), 4);
-    return BAASStringUtil::binary2int(BAASStringUtil::changeEndian(temp), 4);
+    return static_cast<int>(read_le32(data, 4));
 }
 
 int BAASAdbBaseDevice::push(

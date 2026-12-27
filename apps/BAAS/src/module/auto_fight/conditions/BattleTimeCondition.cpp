@@ -1,6 +1,6 @@
 #include "module/auto_fight/conditions/BattleTimeCondition.h"
 
-#include <format>
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -10,10 +10,39 @@ namespace {
 
 std::string format_battle_time_ms(int milliseconds)
 {
+    if (milliseconds < 0) {
+        milliseconds = 0;
+    }
     const int minutes = milliseconds / (60 * 1000);
-    const int seconds = (milliseconds % (60 * 1000)) / 1000;
-    const int rem_ms = milliseconds % 1000;
-    return std::format("{:02}:{:02}.{:03}", minutes, seconds, rem_ms);
+    const int rem = milliseconds % (60 * 1000);
+    const int seconds = rem / 1000;
+    const int rem_ms = rem % 1000;
+
+    char buf[16];
+    char* p = buf;
+    if (minutes < 100) {
+        *p++ = static_cast<char>('0' + (minutes / 10));
+        *p++ = static_cast<char>('0' + (minutes % 10));
+    } else {
+        char rev[10];
+        int n = 0;
+        int m = minutes;
+        while (m > 0) {
+            rev[n++] = static_cast<char>('0' + (m % 10));
+            m /= 10;
+        }
+        while (n > 0) {
+            *p++ = rev[--n];
+        }
+    }
+    *p++ = ':';
+    *p++ = static_cast<char>('0' + (seconds / 10));
+    *p++ = static_cast<char>('0' + (seconds % 10));
+    *p++ = '.';
+    *p++ = static_cast<char>('0' + (rem_ms / 100));
+    *p++ = static_cast<char>('0' + ((rem_ms / 10) % 10));
+    *p++ = static_cast<char>('0' + (rem_ms % 10));
+    return std::string(buf, static_cast<std::size_t>(p - buf));
 }
 
 } // namespace
