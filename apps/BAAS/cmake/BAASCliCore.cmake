@@ -5,6 +5,7 @@ set(
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliLexer.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliLegacyShim.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliHelpFormatter.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliArgs.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliCore.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASCliRegistry.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASVersionCommand.cpp"
@@ -64,12 +65,14 @@ else()
     target_compile_definitions(BAAS_cli_core PUBLIC BAAS_CLI_HAS_CUDA=0)
 endif()
 
-set_property(
-        SOURCE
-        "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASVersionCommand.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASInfoCommand.cpp"
-        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h"
-)
+if(EXISTS "${CMAKE_BINARY_DIR}/BAAS_version.h")
+    set_property(
+            SOURCE
+            "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASVersionCommand.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../src/cli/BAASInfoCommand.cpp"
+            APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h"
+    )
+endif()
 
 if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_executable(

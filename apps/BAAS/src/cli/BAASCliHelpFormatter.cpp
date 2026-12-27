@@ -55,6 +55,31 @@ std::string format_option_description(const BAASCliOptionSpec& opt)
     return text;
 }
 
+std::string_view option_group_heading(BAASCliOptionGroupId group) noexcept
+{
+    switch (group) {
+        case BAASCliOptionGroupId::PROJECT_DIR:
+            return "Project Options";
+        case BAASCliOptionGroupId::JSON_OUTPUT:
+            return "Output Options";
+        case BAASCliOptionGroupId::LOGGING:
+            return "Logging Options";
+        case BAASCliOptionGroupId::SUPERVISION:
+            return "Supervision Options";
+        case BAASCliOptionGroupId::CONTROL_HANDLE:
+            return "Control Channel Options";
+        case BAASCliOptionGroupId::OCR_CLIENT:
+            return "OCR Client Options";
+        case BAASCliOptionGroupId::WORKFLOW:
+            return "Workflow Options";
+        case BAASCliOptionGroupId::NETWORK:
+            return "Network Options";
+        case BAASCliOptionGroupId::GENERAL:
+        default:
+            return "Options";
+    }
+}
+
 void append_aligned_rows(
         std::ostringstream& oss,
         const std::vector<std::pair<std::string, std::string>>& rows
@@ -201,14 +226,36 @@ std::string BAASCliHelpFormatter::format_command_help(
         append_aligned_rows(oss, arg_rows);
     }
 
-    oss << "\nOptions:\n";
-    std::vector<std::pair<std::string, std::string>> opt_rows;
-    opt_rows.reserve(command.options.size() + 1);
+    std::vector<BAASCliOptionGroupId> group_order;
     for (const BAASCliOptionSpec& opt : command.options) {
-        opt_rows.emplace_back(format_option_label(opt), format_option_description(opt));
+        if (std::find(group_order.begin(), group_order.end(), opt.group) == group_order.end()) {
+            group_order.push_back(opt.group);
+        }
     }
-    opt_rows.emplace_back("-h, --help", "Show this help message and exit");
-    append_aligned_rows(oss, opt_rows);
+
+    if (group_order.size() <= 1) {
+        oss << "\nOptions:\n";
+        std::vector<std::pair<std::string, std::string>> opt_rows;
+        opt_rows.reserve(command.options.size() + 1);
+        for (const BAASCliOptionSpec& opt : command.options) {
+            opt_rows.emplace_back(format_option_label(opt), format_option_description(opt));
+        }
+        opt_rows.emplace_back("-h, --help", "Show this help message and exit");
+        append_aligned_rows(oss, opt_rows);
+    } else {
+        for (const BAASCliOptionGroupId group : group_order) {
+            oss << '\n' << option_group_heading(group) << ":\n";
+            std::vector<std::pair<std::string, std::string>> group_rows;
+            for (const BAASCliOptionSpec& opt : command.options) {
+                if (opt.group == group) {
+                    group_rows.emplace_back(format_option_label(opt), format_option_description(opt));
+                }
+            }
+            append_aligned_rows(oss, group_rows);
+        }
+        oss << "\nHelp:\n";
+        append_aligned_rows(oss, {{"-h, --help", "Show this help message and exit"}});
+    }
 
     if (!command.aliases.empty()) {
         oss << "\nAliases: ";

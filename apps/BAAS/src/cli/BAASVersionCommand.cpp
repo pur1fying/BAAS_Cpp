@@ -2,7 +2,9 @@
 
 #include <array>
 
+#if __has_include("BAAS_version.h")
 #include "BAAS_version.h"
+#endif
 
 #ifndef BAAS_VERSION
 #define BAAS_VERSION "0.0.0-dev"

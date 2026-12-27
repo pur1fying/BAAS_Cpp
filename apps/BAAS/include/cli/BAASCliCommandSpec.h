@@ -24,16 +24,15 @@ enum class BAASCliOptionKind : std::uint8_t {
 };
 
 enum class BAASCliOptionGroupId : std::uint8_t {
-    NONE = 0,
-    GENERAL = 1,
-    PROJECT_DIR = 2,
-    JSON_OUTPUT = 3,
-    LOGGING = 4,
-    SUPERVISION = 5,
-    CONTROL_HANDLE = 6,
-    OCR_CLIENT = 7,
-    WORKFLOW = 8,
-    NETWORK = 9
+    GENERAL = 0,
+    PROJECT_DIR = 1,
+    JSON_OUTPUT = 2,
+    LOGGING = 3,
+    SUPERVISION = 4,
+    CONTROL_HANDLE = 5,
+    OCR_CLIENT = 6,
+    WORKFLOW = 7,
+    NETWORK = 8
 };
 
 struct BAASCliOptionSpec {
@@ -46,7 +45,6 @@ struct BAASCliOptionSpec {
     std::string_view description;
     bool required = false;
     bool allow_empty_value = false;
-    bool sensitive = false;
     std::int64_t min_i64 = 0;
     std::int64_t max_i64 = 0;
     std::uint64_t min_u64 = 0;

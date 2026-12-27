@@ -4,7 +4,9 @@
 #include <fstream>
 #include <system_error>
 
+#if __has_include("BAAS_version.h")
 #include "BAAS_version.h"
+#endif
 #include "cli/BAASCliRegistry.h"
 
 #ifndef BAAS_VERSION
@@ -61,7 +63,19 @@ nlohmann::json detect_installed_ocr_languages(const std::filesystem::path& proje
         }
         bool installed = true;
         for (const std::string_view key : {"det", "rec", "dict"}) {
-            const std::string file = model.value(std::string(key), std::string{});
+            const auto it = model.find(std::string(key));
+            if (it == model.end()) {
+                if (key == "det") {
+                    continue;
+                }
+                installed = false;
+                break;
+            }
+            if (!it->is_string()) {
+                installed = false;
+                break;
+            }
+            const std::string file = it->get<std::string>();
             if (file.empty() && key == "det") {
                 continue;
             }

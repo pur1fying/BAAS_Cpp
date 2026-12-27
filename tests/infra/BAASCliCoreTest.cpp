@@ -450,6 +450,32 @@ void test_numeric_boundaries_enums_and_constraints()
         "--control-in-handle", "10", "--control-out-handle", "12"
     }).ok(), "guarded_stdio combined with handles rejected");
 
+    // Direct baas_bind_control_handle_options defensive rejection on half-pairs & mixed handles/fds
+    {
+        baas::BAASControlHandleOptions ctrl;
+        std::string ctrl_err;
+
+        baas::BAASCliParseResult half_handle;
+        half_handle.values["--control-in-handle"] = {"10", 0, 10, false, baas::BAASCliOptionKind::UINT64};
+        REQUIRE(!baas::baas_bind_control_handle_options(half_handle, ctrl, ctrl_err) && !ctrl_err.empty(),
+                "Direct binder must reject half Win32 handle pair");
+
+        baas::BAASCliParseResult half_fd;
+        half_fd.values["--control-out-fd"] = {"4", 4, 0, false, baas::BAASCliOptionKind::INT64};
+        ctrl_err.clear();
+        REQUIRE(!baas::baas_bind_control_handle_options(half_fd, ctrl, ctrl_err) && !ctrl_err.empty(),
+                "Direct binder must reject half POSIX fd pair");
+
+        baas::BAASCliParseResult mixed;
+        mixed.values["--control-in-handle"] = {"10", 0, 10, false, baas::BAASCliOptionKind::UINT64};
+        mixed.values["--control-out-handle"] = {"12", 0, 12, false, baas::BAASCliOptionKind::UINT64};
+        mixed.values["--control-in-fd"] = {"3", 3, 0, false, baas::BAASCliOptionKind::INT64};
+        mixed.values["--control-out-fd"] = {"4", 4, 0, false, baas::BAASCliOptionKind::INT64};
+        ctrl_err.clear();
+        REQUIRE(!baas::baas_bind_control_handle_options(mixed, ctrl, ctrl_err) && !ctrl_err.empty(),
+                "Direct binder must reject mixed handle and fd pairs");
+    }
+
     // check positional & required checks (exit code 1)
     REQUIRE(baas::baas_cli_parse({"BAAS_APP", "check", "--server", "CN", "--stdin"}).exit_code == 1, "check requires --language");
     REQUIRE(baas::baas_cli_parse({"BAAS_APP", "check", "--server", "CN", "--language", "zh-cn"}).exit_code == 1,
@@ -500,6 +526,10 @@ void test_zero_echo_secret_redaction()
         {{"BAAS_APP", "fight", "--ipc-token=SECRET_IPC_999"}, "SECRET_IPC_999", "Unsupported option: --ipc-token", 2},
         {{"BAAS_APP", "ocr", "serve", "--secret-key=VAL_XYZ_777"}, "VAL_XYZ_777", "Unsupported option: --secret-key", 2},
         {{"BAAS_APP", "info", "-x=SHORT_SECRET_42"}, "SHORT_SECRET_42", "Unsupported option: -x", 2},
+        {{"BAAS_APP", "info", "--=EMPTY_LONG_SECRET"}, "EMPTY_LONG_SECRET", "Unsupported option: --", 2},
+        {{"BAAS_APP", "info", "-=EMPTY_SHORT_SECRET"}, "EMPTY_SHORT_SECRET", "Unsupported option: -", 2},
+        {{"BAAS_APP", "ocr", "serve", "--host="}, "=", "Missing value for --host", 2},
+        {{"BAAS_APP", "info", "--project-dir="}, "=", "Missing value for --project-dir", 2},
         {{"BAAS_APP", "info", "--json=FLAG_SECRET_88"}, "FLAG_SECRET_88", "--json", 2},
         {{"BAAS_APP", "fight", "--help=HELP_SECRET_55"}, "HELP_SECRET_55", "--help", 2},
         {{"BAAS_APP", "ocr", "serve", "--port=PORT_SECRET_11"}, "PORT_SECRET_11", "--port", 2},
@@ -571,6 +601,13 @@ void test_three_level_help_generation()
                     "Leaf help for " + expected_id + " missing option " + std::string(opt.long_name));
         }
     }
+
+    // Verify multi-group commands render explicit option group headings
+    const auto fight_help = baas::baas_cli_parse({"BAAS_APP", "fight", "--help"});
+    REQUIRE(contains_text(fight_help.help_text, "Logging Options:") &&
+                    contains_text(fight_help.help_text, "Control Channel Options:") &&
+                    contains_text(fight_help.help_text, "Supervision Options:"),
+            "fight --help must render option group headings");
 }
 
 void test_legacy_shim_compatibility()
@@ -598,6 +635,17 @@ void test_legacy_shim_compatibility()
 
         const auto c_missing = baas::baas_cli_parse({"BAAS_APP", "--server", "CN", "--check", "--language"});
         REQUIRE(!c_missing.ok() && c_missing.exit_code == 1, "legacy --check missing value must exit 1");
+
+        // '--check' after '--' must be treated as a positional file name, not an exclusive mode conflict.
+        const auto c_pos = baas::baas_cli_parse({
+            "BAAS_APP", "--check", "--server", "CN", "--language", "zh-cn", "--", "--check"
+        });
+        REQUIRE(c_pos.ok() && c_pos.command_id == "check" && c_pos.legacy_invocation,
+                "'--check' after '--' must succeed as positional");
+        baas::BAASCheckOptions pos_opts;
+        std::string bind_err;
+        REQUIRE(baas::baas_bind_check_options(c_pos, pos_opts, bind_err) && pos_opts.workflow_file == "--check",
+                "'--check' after '--' must bind as workflow_file");
     }
 
     // Legacy --mcp (leading and mid-args)
@@ -646,6 +694,33 @@ void test_utf8_and_utf16_argument_collection()
     const auto col16 = baas::baas_collect_utf8_args_from_utf16({u"BAAS_APP", u"info", u"--project-dir", emoji_u16});
     REQUIRE(col16.ok && col16.args.size() == 4 && col16.args[3] == "测试🚀",
             "UTF-16LE CJK + surrogate-pair Emoji must transcode to exact UTF-8");
+
+    // Exact error_offset and error_code assertions for UTF-8 and UTF-16 validation
+    {
+        const auto v_trunc = baas::baas_cli_validate_utf8("abc\xE6\xB5");
+        REQUIRE(!v_trunc.ok && v_trunc.error_offset == 3 && v_trunc.error_code == "TOO_SHORT",
+                "Truncated UTF-8 must report TOO_SHORT at offset 3");
+        const auto v_overlong = baas::baas_cli_validate_utf8("x\xC0\xAFy");
+        REQUIRE(!v_overlong.ok && v_overlong.error_offset == 1 && v_overlong.error_code == "OVERLONG",
+                "Overlong UTF-8 must report OVERLONG at offset 1");
+        const auto v_surr = baas::baas_cli_validate_utf8("xy\xED\xA0\x80z");
+        REQUIRE(!v_surr.ok && v_surr.error_offset == 2 && v_surr.error_code == "SURROGATE",
+                "Surrogate UTF-8 must report SURROGATE at offset 2");
+        const auto v_large = baas::baas_cli_validate_utf8("\xF4\x90\x80\x80");
+        REQUIRE(!v_large.ok && v_large.error_offset == 0 && v_large.error_code == "TOO_LARGE",
+                "Out-of-range UTF-8 must report TOO_LARGE at offset 0");
+
+        std::string out = "sentinel";
+        const std::u16string u16_high_in = {u'a', static_cast<char16_t>(0xD83D)};
+        const auto u16_high = baas::baas_cli_utf16_to_utf8(u16_high_in, out);
+        REQUIRE(!u16_high.ok && u16_high.error_offset == 1 && u16_high.error_code == "SURROGATE" && out.empty(),
+                "Lone high UTF-16 surrogate must report SURROGATE at offset 1 and clear out");
+        out = "sentinel";
+        const std::u16string u16_low_in = {static_cast<char16_t>(0xDC00), u'z'};
+        const auto u16_low = baas::baas_cli_utf16_to_utf8(u16_low_in, out);
+        REQUIRE(!u16_low.ok && u16_low.error_offset == 0 && u16_low.error_code == "SURROGATE" && out.empty(),
+                "Lone low UTF-16 surrogate must report SURROGATE at offset 0 and clear out");
+    }
 
     // Invalid UTF-8 sequences rejected cleanly without raw byte echo
     const std::vector<std::string> bad_utf8_samples = {
@@ -831,6 +906,35 @@ void test_info_and_version_payloads()
                         empty_report.at("ocr_languages").empty(),
                 "Empty project dir must report missing assets and no OCR languages");
         REQUIRE(std::filesystem::is_empty(empty_dir), "info command must create zero files in project dir");
+
+        // Verify malformed static.json ("det": null, "rec": 123, or broken syntax) never throws
+        ScopedTempDir bad_tmp("baas_cli_info_bad_static");
+        const std::filesystem::path bad_res = bad_tmp.path() / "resource";
+        std::filesystem::create_directories(bad_res);
+        {
+            std::ofstream out(bad_res / "static.json", std::ios::binary);
+            out << R"({
+                "ocr_model_name": {
+                    "en-us": {"det": null, "rec": 123, "dict": true},
+                    "zh-cn": {"det": 42, "rec": null, "dict": "x.txt"},
+                    "ja-jp": "not-an-object"
+                }
+            })";
+        }
+        baas::BAASInfoOptions bad_opts;
+        bad_opts.output.json = true;
+        bad_opts.project.project_dir = baas::baas_cli_path_to_utf8(bad_tmp.path());
+        const auto bad_report = baas::baas_build_info_json(bad_opts, ctx);
+        REQUIRE(bad_report.at("ocr_languages").empty(),
+                "Malformed static.json types must not throw and must not report invalid languages");
+
+        {
+            std::ofstream out(bad_res / "static.json", std::ios::binary);
+            out << "{broken json";
+        }
+        const auto broken_report = baas::baas_build_info_json(bad_opts, ctx);
+        REQUIRE(broken_report.at("ocr_languages").empty(),
+                "Broken static.json syntax must not throw");
     }
 }
 
