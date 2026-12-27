@@ -5,9 +5,7 @@
 #include <iostream>
 #include <iterator>
 #include <set>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -20,86 +18,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include "cli/BAASCheckCommand.h"
+#include "cli/BAASCliCore.h"
+#include "cli/BAASCliHelpFormatter.h"
 #include "module/auto_fight/workflow/WorkflowParser.h"
 #include "module/auto_fight/workflow/WorkflowResources.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
-
-std::filesystem::path utf8_to_path(std::string_view utf8)
-{
-    const std::u8string_view u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
-    return std::filesystem::path(u8);
-}
-
-struct CheckCliArgs {
-    std::string server;
-    std::string language;
-    WorkflowParseErrorMode error_mode = WorkflowParseErrorMode::ALL;
-    bool use_stdin = false;
-    std::string file_arg;
-    bool show_help = false;
-};
-
-void print_usage(std::ostream& out, const std::string& command_label)
-{
-    out << "Usage: " << command_label << " --server <CN|JP|Global> "
-        << "--language <zh-cn|ja-jp|en-us|zh-tw|ko-kr> "
-        << "[--error-mode all|first] [--stdin | <file>]\n";
-}
-
-CheckCliArgs parse_args(const std::vector<std::string>& args)
-{
-    CheckCliArgs out;
-    auto require_value = [&](std::size_t& idx, const std::string& flag) -> const std::string& {
-        if (idx + 1 >= args.size()) {
-            throw std::invalid_argument("Missing value for " + flag);
-        }
-        return args[++idx];
-    };
-
-    for (std::size_t i = 1; i < args.size(); ++i) {
-        const std::string& arg = args[i];
-        if (arg == "--check") {
-            continue;
-        }
-        if (arg == "--help" || arg == "-h") {
-            out.show_help = true;
-            return out;
-        }
-        if (arg == "--server") {
-            out.server = require_value(i, arg);
-        } else if (arg == "--language") {
-            out.language = require_value(i, arg);
-        } else if (arg == "--error-mode") {
-            const std::string& mode = require_value(i, arg);
-            if (mode == "all") {
-                out.error_mode = WorkflowParseErrorMode::ALL;
-            } else if (mode == "first") {
-                out.error_mode = WorkflowParseErrorMode::FIRST;
-            } else {
-                throw std::invalid_argument("Invalid --error-mode value: " + mode);
-            }
-        } else if (arg == "--stdin") {
-            out.use_stdin = true;
-        } else if (!arg.empty() && arg[0] == '-') {
-            throw std::invalid_argument("Unknown option: " + arg);
-        } else if (out.file_arg.empty()) {
-            out.file_arg = arg;
-        } else {
-            throw std::invalid_argument("Multiple input files specified: " + arg);
-        }
-    }
-
-    if (out.server.empty() || out.language.empty()) {
-        throw std::invalid_argument("Both --server and --language are required.");
-    }
-    if (out.use_stdin == !out.file_arg.empty()) {
-        throw std::invalid_argument("Specify exactly one of --stdin or <file>.");
-    }
-    return out;
-}
 
 std::vector<std::string> extract_students(
         const WorkflowModel& model,
@@ -175,33 +102,26 @@ nlohmann::json serialize_diagnostic(const WorkflowErrors& err)
 
 } // namespace
 
-int run_workflow_check_cli(
-        const std::vector<std::string>& args,
-        const std::string& baas_cpp_commit,
-        const std::string& command_label
+int run_workflow_check(
+        const WorkflowCheckRunOptions& options,
+        const std::string& baas_cpp_commit
 )
 {
 #ifdef _WIN32
     (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
 
-    CheckCliArgs cli;
-    try {
-        cli = parse_args(args);
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        print_usage(std::cerr, command_label);
+    WorkflowParseErrorMode error_mode = WorkflowParseErrorMode::ALL;
+    if (options.error_mode == "first") {
+        error_mode = WorkflowParseErrorMode::FIRST;
+    } else if (!options.error_mode.empty() && options.error_mode != "all") {
+        std::cerr << "Invalid --error-mode value\n";
         return 1;
-    }
-
-    if (cli.show_help) {
-        print_usage(std::cout, command_label);
-        return 0;
     }
 
     std::string raw_text;
     std::string source_name;
-    if (cli.use_stdin) {
+    if (options.use_stdin) {
 #ifdef _WIN32
         (void)_setmode(_fileno(stdin), _O_BINARY);
 #endif
@@ -212,24 +132,28 @@ int run_workflow_check_cli(
         }
         source_name = "<stdin>";
     } else {
-        const std::filesystem::path file_path = utf8_to_path(cli.file_arg);
+        std::filesystem::path file_path;
+        if (!baas_cli_try_utf8_to_path(options.workflow_file, file_path) || file_path.empty()) {
+            std::cerr << "Invalid workflow file path.\n";
+            return 1;
+        }
         std::ifstream input(file_path, std::ios::binary);
         if (!input.is_open()) {
-            std::cerr << "Cannot open workflow file: " << cli.file_arg << '\n';
+            std::cerr << "Cannot open workflow file: " << options.workflow_file << '\n';
             return 1;
         }
         raw_text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
         if (input.bad()) {
-            std::cerr << "Failed to read workflow file: " << cli.file_arg << '\n';
+            std::cerr << "Failed to read workflow file: " << options.workflow_file << '\n';
             return 1;
         }
-        source_name = cli.file_arg;
+        source_name = options.workflow_file;
     }
 
     const WorkflowParseOptions parse_opts{
-        .EmulatorServer = cli.server,
-        .EmulatorLanguage = cli.language,
-        .error_mode = cli.error_mode,
+        .EmulatorServer = options.server,
+        .EmulatorLanguage = options.language,
+        .error_mode = error_mode,
     };
 
     WorkflowModel model = parse_workflow(raw_text, parse_opts);
@@ -258,9 +182,42 @@ int run_workflow_check_cli(
         }},
     };
 
-    std::cout << report.dump() << '\n';
+    std::cout << report.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     std::cout.flush();
     return has_errors ? 2 : 0;
+}
+
+int run_workflow_check_cli(
+        const std::vector<std::string>& args,
+        const std::string& baas_cpp_commit,
+        const std::string& command_label
+)
+{
+    const BAASCliParseResult parsed = baas_parse_standalone_check_args(args, command_label);
+    if (parsed.is_help()) {
+        BAASCliHelpFormatter::write_help(std::cout, parsed.help_text);
+        return 0;
+    }
+    if (!parsed.ok()) {
+        std::cerr << parsed.error_message << '\n';
+        return 1;
+    }
+
+    BAASCheckOptions bound;
+    std::string bind_err;
+    if (!baas_bind_check_options(parsed, bound, bind_err)) {
+        std::cerr << bind_err << '\n';
+        return 1;
+    }
+
+    const WorkflowCheckRunOptions run_opts{
+        .server = std::move(bound.server),
+        .language = std::move(bound.language),
+        .error_mode = std::move(bound.error_mode),
+        .use_stdin = bound.use_stdin,
+        .workflow_file = std::move(bound.workflow_file),
+    };
+    return run_workflow_check(run_opts, baas_cpp_commit);
 }
 
 BAAS_NAMESPACE_END

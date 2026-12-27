@@ -7,6 +7,7 @@
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "feature/BAASFeature.h"
+#include "log/BAASModuleLogger.h"
 #include "ocr_server/LocalOcrBackend.h"
 #include "procedure/BAASProcedure.h"
 #include "utils/BAASChronoUtil.h"
@@ -15,6 +16,8 @@
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("runtime.baas");
 
 class SessionProcedureContext final : public ProcedureContext {
 public:
@@ -58,11 +61,6 @@ public:
         session_.click(x, y, count, type, offset, click_interval, pre_wait, post_wait, description);
     }
 
-    [[nodiscard]] BAASLogger* logger() const noexcept override
-    {
-        return session_.get_logger();
-    }
-
     [[nodiscard]] bool show_compare_log() const noexcept override
     {
         return session_.get_config() != nullptr
@@ -78,8 +76,7 @@ private:
 
 BAAS::BAAS(const std::string& config_name)
 {
-    logger = BAASLogger::get(config_name);
-    logger->hr("BAAS Instance [ " + config_name + " ]");
+    BAAS_LOG_INFO(kLog, "baas.instance_init", "config_name", config_name);
 
     const std::filesystem::path user_cfg_rel = std::filesystem::path(config_name) / "config.json";
     config = std::make_unique<BAASUserConfig>(user_cfg_rel);
@@ -91,10 +88,9 @@ BAAS::BAAS(
         const std::string& instance_name
 )
 {
-    logger = BAASLogger::get(instance_name);
-    logger->hr("BAAS Instance [ " + instance_name + " ]");
+    BAAS_LOG_INFO(kLog, "baas.instance_init", "instance_name", instance_name, "config_path", config_file_path);
 
-    config = std::make_unique<BAASUserConfig>(config_file_path, logger, false);
+    config = std::make_unique<BAASUserConfig>(config_file_path, false);
     _init_from_loaded_config();
 }
 
@@ -110,7 +106,7 @@ void BAAS::_init_from_loaded_config()
     flag_run.store(true, std::memory_order_release);
 
     script_show_image_compare_log = config->script_show_image_compare_log();
-    logger->BAASInfo("Show compare image log: " + std::to_string(script_show_image_compare_log));
+    BAAS_LOG_INFO(kLog, "baas.config_loaded", "show_image_compare_log", script_show_image_compare_log);
 
     connection = std::make_unique<BAASConnection>(*config);
 
@@ -119,7 +115,7 @@ void BAAS::_init_from_loaded_config()
             connection.get(),
             config->screenshot_interval()
     );
-    logger->BAASInfo("Screenshot method: " + config->screenshot_method());
+    BAAS_LOG_INFO(kLog, "baas.screenshot_ready", "method", config->screenshot_method());
     screen_ratio = screenshot->get_screen_ratio();
 
     control = std::make_unique<BAASControl>(config->control_method(), screen_ratio, connection.get());
@@ -463,8 +459,17 @@ void BAAS::ocr_for_single_line(
     const ScreenshotFrame frame = latest_frame();
     const cv::Mat roi_img = frame.crop_native_from_1280(region);
     result = ocr_backend().ocr_for_single_line(language_code, roi_img, candidates);
-    if (logger && !log_content.empty()) {
-        logger->BAASInfo("Ocr [ " + log_content + " ] : " + result.text);
+    if (!log_content.empty()) {
+        BAAS_LOG_INFO(
+                kLog,
+                "baas.ocr_single_line",
+                "lang",
+                language_code,
+                "tag",
+                log_content,
+                "text",
+                result.text
+        );
     }
 }
 
@@ -492,15 +497,10 @@ void BAAS::ocr(
 
 void BAAS::check_config(const std::string& config_name)
 {
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("Config Check");
-        BAASGlobalLogger->BAASInfo("Name : " + config_name);
-    }
+    BAAS_LOG_INFO(kLog, "baas.config_check", "name", config_name);
     const std::filesystem::path config_dir = BAAS_CONFIG_DIR / config_name;
     if (!std::filesystem::exists(config_dir)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo("Config Dir Not Exist");
-        }
+        BAAS_LOG_INFO(kLog, "baas.config_dir_create", "path", config_dir);
         std::filesystem::create_directories(config_dir);
         write_all_default_config(config_dir);
     } else {
@@ -510,9 +510,7 @@ void BAAS::check_config(const std::string& config_name)
 
 void BAAS::write_all_default_config(const std::filesystem::path& dir)
 {
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("Write All Default Config");
-    }
+    BAAS_LOG_INFO(kLog, "baas.config_write_default_all", "dir", dir);
     std::ofstream ofs(dir / "config.json");
     ofs << config_template->get_config().dump(4);
 }
@@ -522,23 +520,17 @@ void BAAS::check_user_config(const std::string& config_name)
     const std::filesystem::path user_config_path = BAAS_CONFIG_DIR / config_name / "config.json";
     bool write_default = false;
     if (!std::filesystem::exists(user_config_path)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo("User Config Not Exist");
-        }
+        BAAS_LOG_INFO(kLog, "baas.user_config_missing", "path", user_config_path);
         write_default = true;
     } else {
         std::ifstream file(user_config_path);
         if (!nlohmann::json::accept(file)) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASWarn("User Config Invalid");
-            }
+            BAAS_LOG_WARN(kLog, "baas.user_config_invalid", "path", user_config_path);
             write_default = true;
         }
     }
     if (write_default) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->sub_title("Write Default User Config");
-        }
+        BAAS_LOG_INFO(kLog, "baas.user_config_write_default", "path", user_config_path);
         std::ofstream ofs(user_config_path);
         ofs << config_template->get_config().dump(4);
     }
@@ -570,9 +562,7 @@ void BAAS::solve_procedure(
 )
 {
     if (!BAASProcedure::contains(procedure_name)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Procedure [ " + procedure_name + " ] not found");
-        }
+        BAAS_LOG_ERROR(kLog, "baas.procedure_not_found", "name", procedure_name);
         return;
     }
     SessionProcedureContext ctx(*this);
@@ -587,9 +577,7 @@ void BAAS::solve_procedure(
 )
 {
     if (!BAASProcedure::contains(procedure_name)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Procedure [ " + procedure_name + " ] not found");
-        }
+        BAAS_LOG_ERROR(kLog, "baas.procedure_not_found", "name", procedure_name);
         return;
     }
     SessionProcedureContext ctx(*this);

@@ -3,7 +3,6 @@
 
 #include <string>
 
-#include "BAASLogger.h"
 #include "config/BAASUserConfig.h"
 #include "device/utils.h"
 #include "utils/BAASStringUtil.h"
@@ -31,10 +30,7 @@ struct ResolvedDeviceInfo {
 
 class BAASConnectionAttr {
 public:
-    explicit BAASConnectionAttr(
-            const DeviceConnectConfig& cfg,
-            BAASLogger* logger = nullptr
-    );
+    explicit BAASConnectionAttr(const DeviceConnectConfig& cfg);
 
     explicit BAASConnectionAttr(const BAASUserConfig& cfg);
 
@@ -115,11 +111,6 @@ public:
         return is_bluestacks4_hyperv() || is_bluestacks5_hyperv();
     }
 
-    [[nodiscard]] inline BAASLogger* get_logger() const noexcept
-    {
-        return logger;
-    }
-
     [[nodiscard]] inline const std::string& get_serial() const noexcept
     {
         return serial;
@@ -134,7 +125,6 @@ public:
 
 protected:
     DeviceConnectConfig connect_cfg_;
-    BAASLogger* logger = nullptr;
     std::string serial;
 };
 

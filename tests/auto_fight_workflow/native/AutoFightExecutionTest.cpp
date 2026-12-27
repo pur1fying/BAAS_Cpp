@@ -236,7 +236,7 @@ void test_stale_round_race_and_immutable_round_request()
 class StubCostUpdater final : public BaseDataUpdater {
 public:
     explicit StubCostUpdater(double reported_cost)
-        : BaseDataUpdater(nullptr),
+        : BaseDataUpdater(),
           reported_cost_(reported_cost)
     {
     }
@@ -277,11 +277,6 @@ public:
     void bind(AutoFight* owner) noexcept
     {
         owner_ = owner;
-    }
-
-    [[nodiscard]] BAASLogger* logger() const noexcept override
-    {
-        return nullptr;
     }
 
     [[nodiscard]] const NameIndexMap& skill_name_indices() const noexcept override
@@ -396,7 +391,6 @@ void test_action_fail_transition_and_skill_handler_check()
         auto* raw_ctx = ctx.get();
         int condition_frames = 0;
         AutoFight fight(
-                nullptr,
                 std::move(ctx),
                 AutoFight::HeadlessHooks{
                     .ensure_running = []() {},
@@ -460,7 +454,6 @@ void test_action_fail_transition_and_skill_handler_check()
         auto* raw_ctx = ctx.get();
         int condition_frames = 0;
         AutoFight fight(
-                nullptr,
                 std::move(ctx),
                 AutoFight::HeadlessHooks{
                     .ensure_running = []() {},
@@ -527,7 +520,6 @@ void test_action_fail_transition_and_skill_handler_check()
         auto ctx = std::make_unique<HeadlessTestActionContext>([]() { return 2.5; });
         auto* raw_ctx = ctx.get();
         AutoFight fight(
-                nullptr,
                 std::move(ctx),
                 AutoFight::HeadlessHooks{
                     .ensure_running = []() {},
@@ -618,7 +610,6 @@ void test_runtime_event_sink_contract_a()
         auto ctx = std::make_unique<HeadlessTestActionContext>([]() { return 6.0; });
         auto* raw_ctx = ctx.get();
         AutoFight fight(
-                nullptr,
                 std::move(ctx),
                 AutoFight::HeadlessHooks{
                     .ensure_running = []() {},
@@ -696,7 +687,6 @@ void test_runtime_event_sink_contract_a()
             auto stop_ctx = std::make_unique<HeadlessTestActionContext>([]() { return 0.0; });
             auto* raw_stop_ctx = stop_ctx.get();
             AutoFight stop_fight(
-                    nullptr,
                     std::move(stop_ctx),
                     AutoFight::HeadlessHooks{
                         .ensure_running = []() { throw HumanTakeOverError("Stop signaled"); },

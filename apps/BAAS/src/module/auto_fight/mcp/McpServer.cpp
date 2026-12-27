@@ -11,13 +11,17 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
-#include <charconv>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <string_view>
@@ -27,8 +31,11 @@
 #include <nlohmann/json.hpp>
 
 #include "BAASLocalHttp.h"
-#include "cli/ProcessControl.h"
-#include "cli/RuntimeInstanceLock.h"
+#include "host/BAASAppHost.h"
+#include "host/BAASControlChannel.h"
+#include "host/BAASProcessControl.h"
+#include "host/BAASRuntimeInstanceLock.h"
+#include "utils/BAASTextUtil.h"
 
 #include "module/auto_fight/authoring/AtomicFile.h"
 #include "module/auto_fight/authoring/AuthoringService.h"
@@ -130,16 +137,199 @@ private:
 
 using OrderedJson = nlohmann::ordered_json;
 
-std::filesystem::path utf8_to_fs_path(std::string_view utf8)
-{
-    const std::u8string_view u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
-    return std::filesystem::path(u8);
-}
+// Cancelable blocking line reader for MCP stdio transport (interruptible on parent exit or signal).
+class McpStdioLineReader {
+public:
+    explicit McpStdioLineReader(const std::shared_ptr<BAASBattleControlToken>& token)
+        : state_(std::make_shared<State>())
+    {
+#ifdef _WIN32
+        state_->in_handle = GetStdHandle(STD_INPUT_HANDLE);
+        (void)DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &state_->reader_thread,
+                0,
+                FALSE,
+                DUPLICATE_SAME_ACCESS
+        );
+#else
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) == 0) {
+            (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            (void)::fcntl(fds[1], F_SETFL, O_NONBLOCK);
+            state_->wake_read_fd = fds[0];
+            state_->wake_write_fd = fds[1];
+        }
+#endif
+        if (token) {
+            auto st = state_;
+            token->on_cancel([st]() {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                st->cancelled.store(true, std::memory_order_release);
+                if (!st->active) {
+                    return;
+                }
+#ifdef _WIN32
+                if (st->in_handle != nullptr && st->in_handle != INVALID_HANDLE_VALUE) {
+                    (void)CancelIoEx(st->in_handle, nullptr);
+                }
+                if (st->reader_thread != nullptr && st->reader_thread != INVALID_HANDLE_VALUE) {
+                    (void)CancelSynchronousIo(st->reader_thread);
+                }
+#else
+                if (st->wake_write_fd >= 0) {
+                    const char b = 1;
+                    const ssize_t ignored = ::write(st->wake_write_fd, &b, 1);
+                    (void)ignored;
+                }
+#endif
+            });
+        }
+    }
 
-std::string fs_path_to_utf8(const std::filesystem::path& p)
+    ~McpStdioLineReader() noexcept
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->active = false;
+#ifdef _WIN32
+        if (state_->reader_thread != nullptr && state_->reader_thread != INVALID_HANDLE_VALUE) {
+            CloseHandle(state_->reader_thread);
+            state_->reader_thread = nullptr;
+        }
+#else
+        if (state_->wake_read_fd >= 0) {
+            ::close(state_->wake_read_fd);
+            state_->wake_read_fd = -1;
+        }
+        if (state_->wake_write_fd >= 0) {
+            ::close(state_->wake_write_fd);
+            state_->wake_write_fd = -1;
+        }
+#endif
+    }
+
+    bool next_line(std::string& line)
+    {
+        constexpr std::size_t kMaxBufferBytes = 32U * 1024U * 1024U;
+        std::array<char, 4096> chunk{};
+        while (!state_->cancelled.load(std::memory_order_acquire)) {
+            const std::size_t nl = buffered_.find('\n');
+            if (nl != std::string::npos || eof_) {
+                if (buffered_.empty()) {
+                    return false;
+                }
+                line = buffered_.substr(0, nl);
+                buffered_.erase(0, nl == std::string::npos ? nl : nl + 1U);
+                return true;
+            }
+#ifdef _WIN32
+            if (state_->in_handle == nullptr || state_->in_handle == INVALID_HANDLE_VALUE) {
+                return false;
+            }
+            DWORD got = 0;
+            if (!ReadFile(
+                        state_->in_handle,
+                        chunk.data(),
+                        static_cast<DWORD>(chunk.size()),
+                        &got,
+                        nullptr
+                )) {
+                if (state_->cancelled.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                eof_ = true;
+                continue;
+            }
+            if (got == 0) {
+                eof_ = true;
+                continue;
+            }
+            buffered_.append(chunk.data(), static_cast<std::size_t>(got));
+#else
+            std::array<pollfd, 2> fds{{
+                    {STDIN_FILENO, POLLIN, 0},
+                    {state_->wake_read_fd, POLLIN, 0}
+            }};
+            const int ready = ::poll(fds.data(), state_->wake_read_fd >= 0 ? 2 : 1, -1);
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (state_->cancelled.load(std::memory_order_acquire) ||
+                (state_->wake_read_fd >= 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))) {
+                return false;
+            }
+            if (fds[0].revents & (POLLERR | POLLNVAL)) {
+                eof_ = true;
+                continue;
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP)) {
+                const ssize_t got = ::read(STDIN_FILENO, chunk.data(), chunk.size());
+                if (got < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (got == 0) {
+                    eof_ = true;
+                    continue;
+                }
+                buffered_.append(chunk.data(), static_cast<std::size_t>(got));
+            }
+#endif
+            if (buffered_.size() > kMaxBufferBytes) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct State {
+        std::mutex mutex;
+        std::atomic<bool> cancelled{false};
+        bool active = true;
+#ifdef _WIN32
+        HANDLE in_handle = INVALID_HANDLE_VALUE;
+        HANDLE reader_thread = nullptr;
+#else
+        int wake_read_fd = -1;
+        int wake_write_fd = -1;
+#endif
+    };
+
+    std::shared_ptr<State> state_;
+    std::string buffered_;
+    bool eof_ = false;
+};
+
+BAASControlChannelConfig build_mcp_control_config(const BAASControlHandleOptions& opts)
 {
-    const auto u8 = p.u8string();
-    return std::string(u8.begin(), u8.end());
+    BAASControlChannelConfig ch_cfg;
+    ch_cfg.role = "mcp";
+    ch_cfg.cancel_on_pipe_eof = true;
+    if (opts.control_mode == "inherited_handles") {
+        ch_cfg.mode = BAASControlTransportMode::INHERITED_HANDLES;
+#ifdef _WIN32
+        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_handle);
+        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_handle);
+#else
+        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_fd);
+        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_fd);
+#endif
+    } else if (opts.control_mode == "guarded_stdio") {
+        ch_cfg.mode = BAASControlTransportMode::GUARDED_STDIO;
+    } else {
+        ch_cfg.mode = BAASControlTransportMode::LEGACY_V1_STDIO;
+    }
+    return ch_cfg;
 }
 
 OrderedJson jsonrpc_result(const nlohmann::json& id, OrderedJson result)
@@ -399,135 +589,8 @@ OrderedJson build_mcp_tools_catalog()
 
 } // namespace
 
-bool is_mcp_loopback_host(const std::string& host) noexcept
-{
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
-}
-
-bool parse_mcp_cli_options(
-        const std::vector<std::string>& utf8_args,
-        McpCliOptions& out_options,
-        std::string& out_error
-)
-{
-    out_options = McpCliOptions{};
-    bool seen_transport = false;
-
-    auto read_val = [&](std::size_t& idx, const std::string& flag) -> std::optional<std::string> {
-        if (idx + 1 >= utf8_args.size()) {
-            out_error = "Missing value for MCP argument: " + flag;
-            return std::nullopt;
-        }
-        return utf8_args[++idx];
-    };
-
-    for (std::size_t i = 1; i < utf8_args.size(); ++i) {
-        const std::string& arg = utf8_args[i];
-        if (arg == "--mcp") {
-            continue;
-        }
-        if (arg == "--help" || arg == "-h") {
-            out_options.show_help = true;
-            return true;
-        }
-        if (arg == "--parent-pid") {
-            const auto pid = read_val(i, arg);
-            if (!pid) {
-                return false;
-            }
-            const auto end = pid->data() + pid->size();
-            const auto parsed = std::from_chars(pid->data(), end, out_options.parent_pid);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || out_options.parent_pid <= 0) {
-                out_error = "Invalid parent process";
-                return false;
-            }
-            continue;
-        }
-        if (arg == "--require-auth" || arg == "--no-auth") {
-            out_options.require_auth = out_options.require_auth || arg == "--require-auth";
-            out_options.no_auth = out_options.no_auth || arg == "--no-auth";
-            continue;
-        }
-        if (arg == "--transport") {
-            const auto val = read_val(i, arg);
-            if (!val) return false;
-            if (seen_transport && out_options.transport != *val) {
-                out_error = "Conflicting --transport values specified.";
-                return false;
-            }
-            out_options.transport = *val;
-            seen_transport = true;
-        } else if (arg.rfind("--transport=", 0) == 0) {
-            const std::string val = arg.substr(std::string("--transport=").size());
-            if (seen_transport && out_options.transport != val) {
-                out_error = "Conflicting --transport values specified.";
-                return false;
-            }
-            out_options.transport = val;
-            seen_transport = true;
-        } else if (arg == "--workspace") {
-            const auto val = read_val(i, arg);
-            if (!val) return false;
-            out_options.workspace_dir = utf8_to_fs_path(*val);
-        } else if (arg.rfind("--workspace=", 0) == 0) {
-            out_options.workspace_dir = utf8_to_fs_path(arg.substr(std::string("--workspace=").size()));
-        } else if (arg == "--host") {
-            const auto val = read_val(i, arg);
-            if (!val) return false;
-            out_options.host = *val;
-        } else if (arg.rfind("--host=", 0) == 0) {
-            out_options.host = arg.substr(std::string("--host=").size());
-        } else if (arg == "--port") {
-            const auto val = read_val(i, arg);
-            if (!val) return false;
-            try {
-                std::size_t pos = 0;
-                const int parsed = std::stoi(*val, &pos);
-                if (pos != val->size() || parsed < 0 || parsed > 65535) {
-                    out_error = "Invalid --port value";
-                    return false;
-                }
-                out_options.port = parsed;
-            } catch (const std::exception&) {
-                out_error = "Invalid --port value";
-                return false;
-            }
-        } else if (arg.rfind("--port=", 0) == 0) {
-            const std::string val = arg.substr(std::string("--port=").size());
-            try {
-                std::size_t pos = 0;
-                const int parsed = std::stoi(val, &pos);
-                if (pos != val.size() || parsed < 0 || parsed > 65535) {
-                    out_error = "Invalid --port value";
-                    return false;
-                }
-                out_options.port = parsed;
-            } catch (const std::exception&) {
-                out_error = "Invalid --port value";
-                return false;
-            }
-        } else {
-            out_error = "Unsupported argument in exclusive --mcp mode";
-            return false;
-        }
-    }
-
-    if (out_options.transport != "stdio" && out_options.transport != "http") {
-        out_error = "Invalid --transport (expected 'stdio' or 'http').";
-        return false;
-    }
-    if (out_options.workspace_dir.empty()) {
-        out_error = "--mcp mode requires explicit --workspace <dir>.";
-        return false;
-    }
-    if (out_options.transport == "http" && !is_mcp_loopback_host(out_options.host)) {
-        out_error = "Non-loopback --host is forbidden. Use 127.0.0.1, ::1, or localhost.";
-        return false;
-    }
-    return true;
-}
-
 McpWorkspaceSession::McpWorkspaceSession(
+        Passkey,
         PathPolicy policy,
         std::string baas_cpp_commit
 )
@@ -549,8 +612,17 @@ std::unique_ptr<McpWorkspaceSession> McpWorkspaceSession::create(
     if (!policy.has_value()) {
         return nullptr;
     }
-    return std::unique_ptr<McpWorkspaceSession>(
-            new McpWorkspaceSession(std::move(*policy), baas_cpp_commit));
+#ifndef _WIN32
+    if (!BAASTextUtil::validate_utf8(policy->canonical_root().native()).ok) {
+        out_error = "Workspace canonical root path is not valid UTF-8.";
+        return nullptr;
+    }
+#endif
+    return std::make_unique<McpWorkspaceSession>(
+            Passkey{},
+            std::move(*policy),
+            baas_cpp_commit
+    );
 }
 
 void McpWorkspaceSession::enable_workspace_events()
@@ -560,15 +632,11 @@ void McpWorkspaceSession::enable_workspace_events()
 
 std::string McpWorkspaceSession::status_json(const std::string& transport, const std::string& url) const
 {
-#ifdef _WIN32
-    const auto pid = GetCurrentProcessId();
-#else
-    const auto pid = getpid();
-#endif
     const OrderedJson status = {
         {"running", true}, {"transport", transport}, {"url", url},
-        {"workspace", fs_path_to_utf8(path_policy_.canonical_root())},
-        {"lease_owner_pid", pid}, {"active_drafts", draft_store_.open_draft_count()},
+        {"workspace", BAASTextUtil::path_to_utf8(path_policy_.canonical_root())},
+        {"lease_owner_pid", BAASProcessControl::current_pid()},
+        {"active_drafts", draft_store_.open_draft_count()},
         {"last_tool", last_tool_}, {"last_error", nullptr}
     };
     return OrderedJson{{"type", "mcp_status"}, {"status", status}}.dump();
@@ -655,7 +723,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             {"protocol_version", "2026-07-28"},
             {"baas_cpp_commit", baas_cpp_commit_},
             {"resource_identity", workflow_resources().identity},
-            {"workspace_root", fs_path_to_utf8(path_policy_.canonical_root())},
+            {"workspace_root", BAASTextUtil::path_to_utf8(path_policy_.canonical_root())},
             {"methods", {"initialize", "ping", "server/discover", "tools/list", "tools/call", "resources/list", "resources/read"}},
             {"tools", build_mcp_tools_catalog()},
         };
@@ -719,7 +787,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
         if (tool_name == "get_contract_info") {
             OrderedJson info = OrderedJson::parse(dispatch_authoring_json_request(
                     OrderedJson{{"op", "get_contract_info"}}.dump(), baas_cpp_commit_));
-            info["workspace_root"] = fs_path_to_utf8(path_policy_.canonical_root());
+            info["workspace_root"] = BAASTextUtil::path_to_utf8(path_policy_.canonical_root());
             return jsonrpc_result(id, wrap_tool_result(std::move(info), false)).dump();
         }
 
@@ -1158,92 +1226,128 @@ int report_mcp_failure(const std::string& message)
 }
 
 int run_auto_fight_mcp_server(
-        const std::vector<std::string>& utf8_args,
+        const BAASMcpOptions& opts,
         const std::string& baas_cpp_commit,
         bool legacy
 )
 {
     McpDiagnostics diagnostics;
-    McpCliOptions opts;
-    std::string cli_err;
-    if (!parse_mcp_cli_options(utf8_args, opts, cli_err)) {
-        diagnostics.try_write(cli_err);
-        return 1;
-    }
-
-    if (opts.show_help) {
-        diagnostics.try_write("Usage: BAAS_APP --mcp --workspace <dir> [--transport stdio|http] [--host 127.0.0.1] [--port <port>]");
-        return 0;
-    }
-
-    std::string token;
-    if (opts.transport == "http") {
-        token = ipc_token_from_environment();
-        if (opts.no_auth && (opts.parent_pid || opts.require_auth || !token.empty())) {
-            diagnostics.try_write("Conflicting MCP authentication options");
+    try {
+        std::string token;
+        if (opts.transport == "http") {
+            token = ipc_token_from_environment();
+            if (opts.no_auth &&
+                (opts.supervision.parent_pid > 0 || opts.require_auth || !token.empty())) {
+                diagnostics.try_write("Conflicting MCP authentication options");
+                return 1;
+            }
+            if (token.empty() &&
+                (opts.supervision.parent_pid > 0 || opts.require_auth || (!legacy && !opts.no_auth))) {
+                diagnostics.try_write("HTTP MCP requires BAAS_IPC_TOKEN");
+                return 1;
+            }
+        } else if (opts.no_auth || opts.require_auth) {
+            diagnostics.try_write("Authentication flags require HTTP");
             return 1;
         }
-        if (token.empty() && (opts.parent_pid || opts.require_auth || (!legacy && !opts.no_auth))) {
-            diagnostics.try_write("HTTP MCP requires BAAS_IPC_TOKEN");
+
+        std::filesystem::path workspace_dir;
+        if (!BAASTextUtil::try_utf8_to_path(opts.workspace, workspace_dir) || workspace_dir.empty()) {
+            diagnostics.try_write("Invalid --workspace path");
             return 1;
         }
-    } else if (opts.no_auth || opts.require_auth) {
-        diagnostics.try_write("Authentication flags require HTTP");
-        return 1;
-    }
 
-    ProcessControl control(opts.parent_pid);
-    std::string session_err;
-    auto session = McpWorkspaceSession::create(opts.workspace_dir, baas_cpp_commit, session_err);
-    if (session == nullptr) {
-        diagnostics.try_write(session_err);
-        return 1;
-    }
+        std::string session_err;
+        auto session = McpWorkspaceSession::create(workspace_dir, baas_cpp_commit, session_err);
+        if (session == nullptr) {
+            diagnostics.try_write(session_err);
+            return 1;
+        }
 
-    RuntimeInstanceLock workspace_lock(opts.workspace_dir / ".baas-mcp");
-    if (!legacy) {
-        session->enable_workspace_events();
-    }
-    if (opts.transport == "stdio") {
-#ifdef _WIN32
-        (void)_setmode(_fileno(stdin), _O_BINARY);
-        (void)_setmode(_fileno(stdout), _O_BINARY);
-#endif
+        BAASAppHostConfig host_cfg;
+        host_cfg.role = "mcp";
+        host_cfg.project_dir = session->path_policy().canonical_root();
+        host_cfg.init_winsock = (opts.transport == "http");
+        host_cfg.enable_logging = false;
+        host_cfg.enable_crash_report = true;
+        host_cfg.enable_instance_lock = true;
+        host_cfg.instance_lock_file = baas_runtime_lock_path(
+                session->path_policy().canonical_root(),
+                "mcp"
+        );
+        host_cfg.instance_lock_options = BAASRuntimeLockOptions{
+            .expected_role = "mcp",
+            .expected_event = "ready"
+        };
+        host_cfg.enable_process_control = true;
+        host_cfg.process_control_config.parent_pid = opts.supervision.parent_pid;
+        host_cfg.enable_control_channel =
+                (opts.transport == "http") ||
+                (opts.control.control_mode == "inherited_handles");
+        if (host_cfg.enable_control_channel) {
+            host_cfg.control_channel_config = build_mcp_control_config(opts.control);
+        }
+
+        BAASAppHost host(std::move(host_cfg));
+
         if (!legacy) {
-            diagnostics.try_write(session->status_json("stdio", ""));
+            session->enable_workspace_events();
         }
-        std::string line;
-        while (control.next_line(line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
+        if (opts.transport == "stdio") {
+#ifdef _WIN32
+            (void)_setmode(_fileno(stdin), _O_BINARY);
+            (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+            if (!legacy) {
+                diagnostics.try_write(session->status_json("stdio", ""));
             }
-            if (line.empty()) {
-                continue;
-            }
-            const auto resp = session->handle_jsonrpc_line(line);
-            diagnostics.try_write(session->take_workspace_event());
-            if (resp.has_value()) {
-                std::cout << *resp << '\n';
-                if (!std::cout.flush()) {
-                    // The peer cannot receive responses. Do not execute buffered mutations.
-                    return 1;
+            McpStdioLineReader reader(host.control_token());
+            std::string line;
+            while (reader.next_line(line)) {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (line.empty()) {
+                    continue;
+                }
+                const auto resp = session->handle_jsonrpc_line(line);
+                diagnostics.try_write(session->take_workspace_event());
+                if (resp.has_value()) {
+                    std::cout << *resp << '\n';
+                    if (!std::cout.flush()) {
+                        // The peer cannot receive responses. Do not execute buffered mutations.
+                        return 1;
+                    }
                 }
             }
+            return 0;
         }
-        return 0;
-    }
 
-    int bound_port = opts.port;
-    httplib::Server svr;
-    std::mutex session_mutex;
-    std::string endpoint;
+        int bound_port = opts.port;
+        httplib::Server svr;
+        std::mutex session_mutex;
+        std::string endpoint;
 
-    svr.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
-    });
+        svr.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
+            res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
+        });
 
-    if (!legacy && !token.empty()) {
-        svr.Get("/status", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!legacy && !token.empty()) {
+            svr.Get("/status", [&](const httplib::Request& req, httplib::Response& res) {
+                if (!local_http_request(req, bound_port)) {
+                    res.status = 403;
+                    return;
+                }
+                if (!authenticated_request(req, token)) {
+                    res.status = 401;
+                    return;
+                }
+                std::lock_guard lock(session_mutex);
+                res.set_content(session->status_json("http", endpoint), "application/json");
+            });
+        }
+
+        svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
             if (!local_http_request(req, bound_port)) {
                 res.status = 403;
                 return;
@@ -1252,87 +1356,107 @@ int run_auto_fight_mcp_server(
                 res.status = 401;
                 return;
             }
-            std::lock_guard lock(session_mutex);
-            res.set_content(session->status_json("http", endpoint), "application/json");
+            if (req.body.size() > MAX_WORKFLOW_FILE_BYTES * 2) {
+                res.status = 413;
+                res.set_content("{\"error\":\"Payload too large\"}", "application/json; charset=utf-8");
+                return;
+            }
+
+            std::optional<std::string> reply;
+            std::string event;
+            {
+                std::lock_guard<std::mutex> lock(session_mutex);
+                reply = session->handle_jsonrpc_line(req.body);
+                event = session->take_workspace_event();
+            }
+            diagnostics.try_write(event);
+            if (!reply.has_value()) {
+                res.status = 202;
+                return;
+            }
+            res.status = 200;
+            res.set_content(*reply, "application/json; charset=utf-8");
         });
-    }
 
-    svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
-        if (!local_http_request(req, bound_port)) {
-            res.status = 403;
-            return;
-        }
-        if (!authenticated_request(req, token)) {
-            res.status = 401;
-            return;
-        }
-        if (req.body.size() > MAX_WORKFLOW_FILE_BYTES * 2) {
-            res.status = 413;
-            res.set_content("{\"error\":\"Payload too large\"}", "application/json; charset=utf-8");
-            return;
-        }
-
-        std::optional<std::string> reply;
-        std::string event;
-        {
-            std::lock_guard<std::mutex> lock(session_mutex);
-            reply = session->handle_jsonrpc_line(req.body);
-            event = session->take_workspace_event();
-        }
-        diagnostics.try_write(event);
-        if (!reply.has_value()) {
-            res.status = 202;
-            return;
-        }
-        res.status = 200;
-        res.set_content(*reply, "application/json; charset=utf-8");
-    });
-
-    const std::string bind_host = opts.host == "localhost" ? "127.0.0.1" :
-                                  opts.host == "[::1]" ? "::1" : opts.host;
-    if (opts.port == 0) {
-        bound_port = svr.bind_to_any_port(bind_host);
-        if (bound_port <= 0) {
-            diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host);
-            return 1;
-        }
-    } else {
-        if (!svr.bind_to_port(bind_host, opts.port)) {
-            diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host + ":" + std::to_string(opts.port));
-            return 1;
-        }
-    }
-
-    const auto display_host = bind_host == "::1" ? "[::1]" : bind_host;
-    endpoint = "http://" + display_host + ":" + std::to_string(bound_port) + "/mcp";
-    // Serialize the workspace before announcing a usable HTTP endpoint.
-    const std::string startup = legacy ? std::string{} : session->status_json("http", endpoint);
-    bool supervised = false;
-    std::jthread watcher([&](std::stop_token cancelled) {
-        try {
-            svr.wait_until_ready();
-            if (!svr.is_running()) {
-                return;
+        const std::string bind_host = opts.host == "localhost" ? "127.0.0.1" :
+                                      opts.host == "[::1]" ? "::1" : opts.host;
+        if (opts.port == 0) {
+            bound_port = svr.bind_to_any_port(bind_host);
+            if (bound_port <= 0) {
+                diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host);
+                return 1;
             }
-            if (!diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) && opts.port == 0) {
+        } else {
+            if (!svr.bind_to_port(bind_host, opts.port)) {
+                diagnostics.try_write(
+                        "Failed to bind loopback MCP HTTP server on " + bind_host + ":" +
+                        std::to_string(opts.port)
+                );
+                return 1;
+            }
+        }
+
+        const auto display_host = bind_host == "::1" ? "[::1]" : bind_host;
+        endpoint = "http://" + display_host + ":" + std::to_string(bound_port) + "/mcp";
+        // Serialize the workspace before announcing a usable HTTP endpoint.
+        const std::string startup = legacy ? std::string{} : session->status_json("http", endpoint);
+
+        struct CancelWaiter {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done = false;
+        };
+        auto waiter = std::make_shared<CancelWaiter>();
+        host.control_token()->on_cancel([waiter]() {
+            std::lock_guard<std::mutex> lock(waiter->mutex);
+            waiter->done = true;
+            waiter->cv.notify_all();
+        });
+
+        bool supervised = false;
+        std::jthread watcher([&](std::stop_token cancelled) {
+            try {
+                svr.wait_until_ready();
+                if (!svr.is_running()) {
+                    return;
+                }
+                if (!diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) && opts.port == 0) {
+                    svr.stop();
+                    return;
+                }
+                diagnostics.try_write(startup);
+
+                const std::stop_callback stop_cb(cancelled, [waiter]() {
+                    std::lock_guard<std::mutex> lock(waiter->mutex);
+                    waiter->done = true;
+                    waiter->cv.notify_all();
+                });
+                {
+                    std::unique_lock<std::mutex> lock(waiter->mutex);
+                    waiter->cv.wait(lock, [&]() { return waiter->done; });
+                }
+                if (!cancelled.stop_requested()) {
+                    supervised = true;
+                }
+            } catch (...) {
+                // An unmonitored endpoint must not survive its controller.
+            }
+            if (!cancelled.stop_requested()) {
                 svr.stop();
-                return;
             }
-            diagnostics.try_write(startup);
-            control.wait(cancelled);
-            supervised = true;
-        } catch (...) {
-            // An unmonitored endpoint must not survive its controller.
-        }
-        if (!cancelled.stop_requested()) {
-            svr.stop();
-        }
-    });
-    const bool ok = svr.listen_after_bind();
-    svr.decommission();
-    watcher.request_stop();
-    watcher.join();
-    return ok && supervised ? 0 : 1;
+        });
+        const bool ok = svr.listen_after_bind();
+        svr.decommission();
+        watcher.request_stop();
+        watcher.join();
+        return ok && supervised ? 0 : 1;
+    } catch (const std::exception& error) {
+        diagnostics.try_write(error.what());
+        return 1;
+    } catch (...) {
+        diagnostics.try_write("Unhandled MCP server failure");
+        return 1;
+    }
 }
 
 BAAS_NAMESPACE_END

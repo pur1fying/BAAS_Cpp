@@ -32,12 +32,10 @@
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 
 using baas::BAASConnection;
 using baas::BAASConnectionAttr;
 using baas::BAASControl;
-using baas::BAASLogger;
 using baas::BAASPoint;
 using baas::BAASRectangle;
 using baas::BAASScreenshot;
@@ -46,7 +44,6 @@ using baas::BaseControl;
 using baas::BaseScreenshot;
 using baas::DeviceConnectConfig;
 using baas::FramePool;
-using baas::LoggerMode;
 using baas::RequestHumanTakeOver;
 using baas::ScreenshotFrame;
 
@@ -357,7 +354,6 @@ void test_polymorphic_raii_screenshot_and_control()
     {
         BAASScreenshot wrapper(
                 std::make_unique<FakeScreenshot>(shot1_counters, 1920, 1080),
-                baas::BAASGlobalLogger,
                 0.0
         );
         require_true(shot1_counters.init_calls.load() == 1, "BAASScreenshot must call init() once");
@@ -378,7 +374,6 @@ void test_polymorphic_raii_screenshot_and_control()
     {
         BAASScreenshot bad_wrapper(
                 std::make_unique<FakeScreenshot>(bad_ratio_counters, 1024, 768),
-                baas::BAASGlobalLogger,
                 0.0
         );
         bool threw_ratio = false;
@@ -401,7 +396,7 @@ void test_polymorphic_raii_screenshot_and_control()
     {
         auto fake_ctrl = std::make_unique<FakeControl>(ctrl_counters);
         FakeControl* raw_ref = fake_ctrl.get();
-        BAASControl ctrl_wrapper(std::move(fake_ctrl), 1.5, baas::BAASGlobalLogger);
+        BAASControl ctrl_wrapper(std::move(fake_ctrl), 1.5);
         require_true(ctrl_counters.init_calls.load() == 1, "BAASControl must call init() once");
         ctrl_wrapper.click(100, 200, OFFSET_TYPE_NOCHANGE, 0, "unit_test");
         require_true(raw_ref->last_x == 150 && raw_ref->last_y == 300, "BAASControl must scale coordinates by ratio");
@@ -416,7 +411,6 @@ void test_frame_pool_and_screenshot_frame_plan_b()
     BackendCounters pool_counters;
     BAASScreenshot wrapper(
             std::make_unique<FakeScreenshot>(pool_counters, 1280, 720),
-            baas::BAASGlobalLogger,
             0.0
     );
 
@@ -552,8 +546,6 @@ void test_nemu_pixel_convert_simd_equivalence()
 
 int main()
 {
-    BAASLogger::set_global_mode(LoggerMode::NULL_SINK);
-    baas::BAASGlobalLogger = baas::GlobalLogger::getGlobalLogger();
     baas::init_path();
 
     test_revise_serial_and_pair_helpers();

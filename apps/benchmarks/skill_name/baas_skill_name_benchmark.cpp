@@ -27,7 +27,6 @@
 #include <opencv2/imgproc.hpp>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "config/BAASStaticConfig.h"
 #include "module/auto_fight/auto_fight_d.h"
 #include "module/auto_fight/screenshot_data/SkillNameUpdater.h"
@@ -302,7 +301,7 @@ void init_fixture(const BenchmarkOptions& opts)
         fx.assets.push_back(std::move(asset));
     }
 
-    fx.real_updater = std::make_unique<baas::SkillNameUpdater>(nullptr, fx.catalog);
+    fx.real_updater = std::make_unique<baas::SkillNameUpdater>(fx.catalog);
     fx.prefft_1x_92.init(cv::Size(92, 76), all_norm_1x);
     fx.prefft_1x_97.init(cv::Size(97, 76), all_norm_1x);
     fx.prefft_half_46.init(cv::Size(46, 38), all_norm_half);

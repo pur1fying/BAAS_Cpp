@@ -3,10 +3,16 @@
 #include <cassert>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 #include "procedure/AppearThenClickProcedure.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("procedure");
+
+} // namespace
 
 std::map<std::string, std::unique_ptr<BaseProcedure>> BAASProcedure::procedures;
 
@@ -19,11 +25,7 @@ void BAASProcedure::load()
 {
     procedures.clear();
     if (!std::filesystem::exists(BAAS_PROCEDURE_DIR)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Procedure Dir :");
-            BAASGlobalLogger->Path(BAAS_PROCEDURE_DIR, 3);
-            BAASGlobalLogger->BAASError("not exists.");
-        }
+        BAAS_LOG_ERROR(kLog, "procedure.dir_missing", "path", BAAS_PROCEDURE_DIR);
         return;
     }
 
@@ -33,9 +35,7 @@ void BAASProcedure::load()
             total_loaded += load_from_json(entry.path());
         }
     }
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Totally loaded [ " + std::to_string(total_loaded) + " ] procedures");
-    }
+    BAAS_LOG_INFO(kLog, "procedure.loaded", "count", total_loaded);
 }
 
 bool BAASProcedure::contains(const std::string& procedure_name) noexcept
@@ -64,19 +64,17 @@ std::vector<std::string> BAASProcedure::get_procedure_list()
 
 int BAASProcedure::load_from_json(const std::filesystem::path& json_path)
 {
-    BAASConfig proc_file(json_path, BAASGlobalLogger);
+    BAASConfig proc_file(json_path, false);
     const nlohmann::json& j = proc_file.get_config();
     assert(j.is_object());
 
     int loaded = 0;
     for (const auto& item : j.items()) {
         if (procedures.find(item.key()) != procedures.end()) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("Procedure [ " + item.key() + " ] already exists");
-            }
+            BAAS_LOG_ERROR(kLog, "procedure.duplicate", "name", item.key(), "path", json_path);
             continue;
         }
-        auto temp = std::make_unique<BAASConfig>(item.value(), BAASGlobalLogger);
+        auto temp = std::make_unique<BAASConfig>(item.value());
         auto created = create_procedure(item.key(), std::move(temp));
         if (created) {
             procedures.emplace(item.key(), std::move(created));
@@ -101,9 +99,7 @@ std::unique_ptr<BaseProcedure> BAASProcedure::create_procedure(
             proc = std::make_unique<AppearThenClickProcedure>(std::move(cfg));
             break;
         default:
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("Procedure Type [ " + std::to_string(tp) + " ] not found");
-            }
+            BAAS_LOG_ERROR(kLog, "procedure.unknown_type", "name", procedure_name, "type", tp);
             return nullptr;
     }
     proc->set_name(procedure_name);

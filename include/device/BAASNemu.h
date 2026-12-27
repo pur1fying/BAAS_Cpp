@@ -139,7 +139,6 @@ private:
     static std::map<InstanceKey, std::weak_ptr<BAASNemu>> connections;
 
     mutable std::mutex ipc_mtx_;
-    BAASLogger* logger = nullptr;
     std::string mumu_install_path;
     std::wstring w_mumu_install_path_;
     int instance_id = -1;

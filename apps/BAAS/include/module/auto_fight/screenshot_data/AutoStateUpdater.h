@@ -12,10 +12,7 @@ BAAS_NAMESPACE_BEGIN
 
 class AutoStateUpdater : public BaseDataUpdater {
 public:
-    AutoStateUpdater(
-            BAASLogger* logger,
-            const FeatureContext& cost_ctx
-    );
+    explicit AutoStateUpdater(const FeatureContext& cost_ctx);
 
     UpdaterResult update(const UpdaterRoundRequest& req) override;
 

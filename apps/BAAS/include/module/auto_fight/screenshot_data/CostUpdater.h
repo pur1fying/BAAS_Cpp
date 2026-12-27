@@ -27,7 +27,6 @@ public:
     };
 
     CostUpdater(
-            BAASLogger* logger,
             const BAASUserConfig* user_config,
             const BattleCatalog& catalog
     );

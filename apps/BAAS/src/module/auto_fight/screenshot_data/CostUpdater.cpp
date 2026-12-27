@@ -13,9 +13,16 @@
 #include "BAASImageResource.h"
 #include "config/BAASStaticConfig.h"
 #include "feature/BAASFeature.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.cost");
+
+} // namespace
 
 const std::map<std::string, CostUpdater::battle_type_info> CostUpdater::battle_type_info_map = {
     {"normal", battle_type_info({10.0, 10.5, 11}, {824, 682, 1146, 698})},
@@ -25,11 +32,10 @@ const std::map<std::string, CostUpdater::battle_type_info> CostUpdater::battle_t
 const int CostUpdater::negative_cost_check_block_count = 5;
 
 CostUpdater::CostUpdater(
-        BAASLogger* logger,
         const BAASUserConfig* user_config,
         const BattleCatalog& catalog
 )
-    : BaseDataUpdater(logger),
+    : BaseDataUpdater(),
       battle_type(catalog.battle_type),
       image_resource_prefix(catalog.image_resource_prefix)
 {
@@ -90,9 +96,7 @@ void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
     } else if (detect_max_cost_when == "enter_fight") {
         max_cost = 0.0;
     } else {
-        if (logger) {
-            logger->BAASError("Invalid detect_max_cost_when value [ " + detect_max_cost_when + " ].");
-        }
+        BAAS_LOG_ERROR(kLog, "invalid_detect_max_cost_when", "value", detect_max_cost_when);
         throw ValueError("Invalid detect_max_cost_when value.");
     }
 
@@ -101,52 +105,38 @@ void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
 
 void CostUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
     if (!snapshot.cost.has_value()) {
-        logger->BAASInfo("Cost : No Value.");
+        BAAS_LOG_TRACE(kLog, "snapshot", "cost", "unknown");
     } else {
-        logger->BAASInfo("Cost : [ " + std::to_string(snapshot.cost.value()) + " ]");
+        BAAS_LOG_TRACE(kLog, "snapshot", "cost", snapshot.cost.value());
     }
 }
 
 void CostUpdater::detect_max_cost(const cv::Mat& screenshot, const FeatureContext& feature_ctx)
 {
-    if (logger) {
-        logger->sub_title("Detect Max Cost");
-    }
+    BAAS_LOG_DEBUG(kLog, "detect_max_cost.start");
     const int is_positive = cost_is_positive(feature_ctx);
     if (is_positive == 2) {
-        if (logger) {
-            logger->BAASError("Failed to detect cost is positive or negative");
-        }
+        BAAS_LOG_ERROR(kLog, "detect_max_cost.sign_failed");
         throw RuntimeError("AutoFight Begin Failed to Detect Max Cost");
     }
-    if (logger) {
-        logger->BAASInfo("Cost is positive --> " + std::to_string(is_positive == 0));
-    }
     max_cost = detect_max_cost(screenshot, is_positive);
-    if (logger) {
-        logger->BAASInfo("Detected Max Cost : " + std::to_string(max_cost));
-    }
+    BAAS_LOG_INFO(kLog, "detect_max_cost.detected",
+            "positive", is_positive == 0,
+            "max_cost", max_cost);
     _read_max_cost_mask();
     _prepare_current_cost_recognize();
 }
 
 void CostUpdater::_read_max_cost_mask()
 {
-    if (logger) {
-        logger->sub_title("Cost Detection Mask");
-    }
     max_cost_mask_name = cost_value_to_mask_name(max_cost);
-    if (logger) {
-        logger->BAASInfo("Mask Image Name : " + max_cost_mask_name);
-    }
+    BAAS_LOG_DEBUG(kLog, "read_max_cost_mask", "mask_name", max_cost_mask_name);
     if (!resource->is_loaded(max_cost_mask_name)) {
-        if (logger) {
-            logger->BAASInfo("Cost Mask [ " + max_cost_mask_name + " ] not loaded.");
-        }
+        BAAS_LOG_ERROR(kLog, "cost_mask_not_loaded", "mask_name", max_cost_mask_name);
         throw ValueError("Image Resource For Cost Mask Not Found.");
     }
     _read_max_cost_mask_map(max_cost);
@@ -159,10 +149,7 @@ void CostUpdater::_read_max_cost_mask_map(double cost)
     }
 
     const std::string template_name = cost_value_to_mask_name(cost);
-    if (logger) {
-        logger->sub_title("Read Cost Mask");
-        logger->BAASInfo("Image : " + template_name);
-    }
+    BAAS_LOG_DEBUG(kLog, "read_cost_mask_map", "image", template_name, "cost", cost);
     cv::Mat mask;
     resource->get(template_name, mask);
     const BAASRectangle roi = battle_type_info_map.at(battle_type).roi;
@@ -192,10 +179,10 @@ void CostUpdater::_read_max_cost_mask_map(double cost)
         if (res.block_count == 0) {
             res.block_count = static_cast<int>(block.size());
         } else if (res.block_count != static_cast<int>(block.size())) {
-            if (logger) {
-                logger->BAASInfo("Invalid Cost Mask, block count at y = " + std::to_string(y) +
-                        " is " + std::to_string(block.size()) + " , expected " + std::to_string(res.block_count));
-            }
+            BAAS_LOG_ERROR(kLog, "invalid_cost_mask",
+                    "y", y,
+                    "block_count", block.size(),
+                    "expected", res.block_count);
             throw ValueError("Invalid Cost Mask");
         }
         if (res.start_y == 0) {
@@ -222,30 +209,19 @@ void CostUpdater::_read_max_cost_mask_map(double cost)
 
 void CostUpdater::display_cost_info_map() const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    logger->sub_title("Display Cost Info Map");
     for (const auto& [cost, info] : cost_mask_info_map) {
-        logger->BAASInfo("Cost : " + std::to_string(cost));
-        logger->BAASInfo("Block Count:" + std::to_string(info.block_count));
-        logger->BAASInfo("Blocks : ");
-        for (const auto& block : info.blocks) {
-            if (block.empty()) {
-                continue;
-            }
-            std::string tmp;
-            for (const auto& [start, end] : block) {
-                tmp += std::format("({:4d} {:4d})", start, end) + " ";
-            }
-            logger->BAASInfo(tmp);
-        }
-        logger->BAASInfo("Rectangles : ");
-        std::string tmp;
+        std::string rects;
         for (const auto& rect : info.rectangles) {
-            tmp += rect.to_string();
+            rects += rect.to_string();
         }
-        logger->BAASInfo(tmp);
+        BAAS_LOG_DEBUG(kLog, "cost_info_map",
+                "cost", cost,
+                "block_count", info.block_count,
+                "row_count", info.blocks.size(),
+                "rectangles", rects);
     }
 }
 

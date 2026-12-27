@@ -12,8 +12,8 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 
-#include "BAASLogger.h"
 #include "ThreadPool.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
 #include "ocr/OcrLite.h"
@@ -33,6 +33,8 @@ public:
     static BAASOCR& shared();
 
     void shutdown();
+
+    void set_runtime_settings(const BAASOcrRuntimeSettings& settings);
 
     void enable_thread_pool(unsigned int thread_count = 4);
 
@@ -73,7 +75,6 @@ public:
             const std::string& language,
             const cv::Mat& img,
             OcrResult& result,
-            BAASLogger* logger = nullptr,
             const std::string& candidates = std::string()
     ) const;
 
@@ -82,7 +83,6 @@ public:
             const cv::Mat& img,
             TextLine& result,
             const std::string& log_content = "",
-            BAASLogger* logger = nullptr,
             const std::string& candidates = std::string()
     ) const;
 
@@ -123,6 +123,7 @@ private:
     SharedModelCache<CrnnNet> crnn_cache_;
     std::unique_ptr<ThreadPool> pool_;
     bool thread_pool_enabled_ = false;
+    std::optional<BAASOcrRuntimeSettings> runtime_settings_;
 };
 
 BAAS_NAMESPACE_END

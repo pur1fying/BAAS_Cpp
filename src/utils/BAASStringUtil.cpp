@@ -1,264 +1,309 @@
-//
-// Created by pc on 2025/6/8.
-//
-
 #include "utils/BAASStringUtil.h"
 
-using namespace std;
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-string BAASStringUtil::int2hex(int a)
+std::string BAASStringUtil::int2hex(int a)
 {
-    string st;
-    int length = 4;
-    for (int i = 0; i < length; ++i) {
-        st.push_back(static_cast<char>((a >> (length - i - 1) * 4) & 0xF));
-        if (st[i] < 10) st[i] += '0';
-        else st[i] += 'a' - 10;
+    const auto bits = static_cast<std::uint32_t>(a);
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string out(4, '0');
+    for (std::size_t i = 0; i < 4; ++i) {
+        out[i] = kHexDigits[(bits >> ((3u - i) * 4u)) & 0xFu];
     }
-    return st;
-}
-
-string BAASStringUtil::int2binary(int a)
-{
-    string st;
-    for (int i = 0; i < 4; ++i)st += static_cast<char>((a >> (24 - i * 8) & 0xFF));
-    return st;
+    return out;
 }
 
 int BAASStringUtil::hex2int(
-        const string& input,
+        const std::string& input,
         int length
 )
 {
-    int output = 0;
-    for (int i = 0; i < length; ++i) {
-        if (input[i] >= '0' && input[i] <= '9') output = output * 16 + input[i] - '0';
-        else if ((input[i] >= 'A' && input[i] <= 'F') || (input[i] >= 'a' && input[i] <= 'f'))
-            output = output * 16 + (input[i] & 0xF) + 9;
+    if (length <= 0) {
+        return 0;
     }
-    return output;
+    const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(length), input.size());
+    std::uint32_t output = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const char ch = input[i];
+        if (ch >= '0' && ch <= '9') {
+            output = (output * 16u) + static_cast<std::uint32_t>(ch - '0');
+        } else if (ch >= 'A' && ch <= 'F') {
+            output = (output * 16u) + static_cast<std::uint32_t>(ch - 'A' + 10);
+        } else if (ch >= 'a' && ch <= 'f') {
+            output = (output * 16u) + static_cast<std::uint32_t>(ch - 'a' + 10);
+        }
+    }
+    return static_cast<int>(output);
 }
 
 int BAASStringUtil::unsignedBinary2int(
-        const string& input,
+        const std::string& input,
         int length
 )
 {
-    int output = 0;
-    int temp = 1;
-    unsigned int t;
-    for (int i = length - 1; i >= 0; --i) {
-        t = input[i] & 0xFF;
-        output += t * temp;
-        temp *= 256;
+    if (length <= 0) {
+        return 0;
     }
-    return output;
+    const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(length), input.size());
+    std::uint32_t output = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        output = (output << 8u) | static_cast<std::uint8_t>(input[i]);
+    }
+    return static_cast<int>(output);
 }
 
 int BAASStringUtil::binary2int(
-        const string& input,
+        const std::string& input,
         int length
 )
 {
-    int res = 0;
-    int mask = 0xFF;
-    for (int i = 0; i < length; ++i) {
-        res |= (mask << (24 - i * 8) & (input[i] << (24 - i * 8)));
+    if (length <= 0) {
+        return 0;
     }
-    return res;
+    const std::size_t count = std::min<std::size_t>(
+            static_cast<std::size_t>(length),
+            std::min<std::size_t>(input.size(), 4u)
+    );
+    std::uint32_t res = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t byte = static_cast<std::uint8_t>(input[i]);
+        res |= (byte << ((3u - i) * 8u));
+    }
+    return static_cast<int>(res);
 }
 
-
-string BAASStringUtil::changeEndian(int a)
+std::string BAASStringUtil::changeEndian(int a)
 {
-    string st;
-    for (int i = 0; i < 4; ++i)st.push_back(a >> (i * 8) & 0xFF);
-    return st;
-}
-
-string BAASStringUtil::int2String(int a)
-{
-    if (a == 0) return "0";
-    string st = "";
-    while (a) {
-        st += a % 10 + '0';
-        a /= 10;
+    const auto bits = static_cast<std::uint32_t>(a);
+    std::string out;
+    out.reserve(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        out.push_back(static_cast<char>((bits >> (i * 8u)) & 0xFFu));
     }
-    return st;
-}
-
-
-void BAASStringUtil::stringReplace(
-        const std::string& OLD,
-        const std::string& NEW,
-        string& src,
-        string& dst
-)
-{
-    if (&src != &dst) {
-        dst = src;
-    }
-    int start = 0;
-    while ((start = int(dst.find(OLD, start))) != string::npos) {
-        dst.replace(start, OLD.length(), NEW);
-        start += int(NEW.length());
-    }
+    return out;
 }
 
 void BAASStringUtil::stringReplace(
-        const string& OLD,
-        const string& NEW,
-        string& tar
+        const std::string& old_str,
+        const std::string& new_str,
+        std::string& target
 )
 {
-    int start = 0;
-    while ((start = int(tar.find(OLD, start))) != string::npos) {
-        tar.replace(start, OLD.length(), NEW);
-        start += int(NEW.length());
+    if (old_str.empty()) {
+        return;
+    }
+    std::size_t start = 0;
+    while ((start = target.find(old_str, start)) != std::string::npos) {
+        target.replace(start, old_str.length(), new_str);
+        start += new_str.length();
     }
 }
 
 void BAASStringUtil::stringSplit(
-        const string& src,
-        const string& separator,
-        vector<std::string>& dst
+        const std::string& src,
+        const std::string& separator,
+        std::vector<std::string>& dst
 )
 {
     dst.clear();
-    int currentStart, currentEnd;
-    currentStart = 0;
-    currentEnd = int(src.find(separator, currentStart));
-    while (currentEnd != string::npos) {
-        dst.push_back(src.substr(currentStart, currentEnd - currentStart));
-        currentStart = currentEnd + int(separator.length());
-        currentEnd = int(src.find(separator, currentStart));
+    if (src.empty()) {
+        return;
     }
-    if (currentStart != currentEnd) {
-        dst.push_back(src.substr(currentStart, currentEnd - currentStart));
+    if (separator.empty()) {
+        dst.push_back(src);
+        return;
+    }
+    std::size_t current_start = 0;
+    std::size_t current_end = src.find(separator, current_start);
+    while (current_end != std::string::npos) {
+        dst.push_back(src.substr(current_start, current_end - current_start));
+        current_start = current_end + separator.length();
+        current_end = src.find(separator, current_start);
+    }
+    dst.push_back(src.substr(current_start));
+}
+
+void BAASStringUtil::stringSplit(
+        const std::string& src,
+        char separator,
+        std::vector<std::string>& dst
+)
+{
+    dst.clear();
+    std::size_t current_start = 0;
+    std::size_t current_end = src.find(separator, current_start);
+    while (current_end != std::string::npos) {
+        if (current_start != current_end) {
+            dst.push_back(src.substr(current_start, current_end - current_start));
+        }
+        current_start = current_end + 1;
+        current_end = src.find(separator, current_start);
+    }
+    if (current_start < src.size()) {
+        dst.push_back(src.substr(current_start));
     }
 }
 
 void BAASStringUtil::stringJoin(
-        const vector<std::string>& src,
-        const string& joiner,
-        string& dst
+        const std::vector<std::string>& src,
+        const std::string& joiner,
+        std::string& dst
 )
 {
     dst.clear();
-    for (int i = 0; i < src.size(); i++) {
+    for (std::size_t i = 0; i < src.size(); ++i) {
         dst += src[i];
-        if (i != src.size() - 1) {
+        if (i + 1 < src.size()) {
             dst += joiner;
         }
     }
 }
 
-bool BAASStringUtil::count_bit(int num)
-{
-    int count = 0;
-    while (num) {
-        num &= (num - 1);
-        count++;
-    }
-    return count;
-}
-
-void BAASStringUtil::stringSplit(
-        const string& src,
-        const char separator,
-        vector<std::string>& dst
+void BAASStringUtil::re_find_all(
+        const std::string& src,
+        const std::string& pattern,
+        std::vector<std::smatch>& dst
 )
 {
     dst.clear();
-    int currentStart, currentEnd;
-    currentStart = 0;
-    currentEnd = int(src.find(separator, currentStart));
-    while (currentEnd != string::npos) {
-        if (currentStart != currentEnd)dst.push_back(src.substr(currentStart, currentEnd - currentStart));
-        currentStart = currentEnd + 1;
-        currentEnd = int(src.find(separator, currentStart));
-    }
-    if (currentStart != currentEnd) {
-        dst.push_back(src.substr(currentStart, currentEnd - currentStart));
-    }
-}
-
-
-bool BAASStringUtil::allNumberChar(const string& src)
-{
-    auto it = src.begin();
-    if (*it == '-') it++;
-    for (; it != src.end(); it++) {
-        if ((*it < '0' or *it > '9') && *it != '.') return false;
-    }
-    return true;
-}
-
-void BAASStringUtil::re_find_all(
-        const string& src,
-        const string& pattern,
-        vector<std::smatch>& dst
-)
-{
-    std::regex regex_pattern(pattern);
-    std::string::const_iterator search_start(src.cbegin());
-
+    const std::regex regex_pattern(pattern);
+    auto search_start = src.cbegin();
     std::smatch match;
     while (std::regex_search(search_start, src.cend(), match, regex_pattern)) {
         dst.push_back(match);
-        search_start = match.suffix().first;
+        if (match.length() == 0) {
+            if (match.suffix().first == src.cend()) {
+                break;
+            }
+            search_start = match.suffix().first + 1;
+        } else {
+            search_start = match.suffix().first;
+        }
     }
 }
 
 void BAASStringUtil::re_find_all(
-        const string& src,
-        const string& pattern,
-        vector<std::string>& dst
+        const std::string& src,
+        const std::string& pattern,
+        std::vector<std::string>& dst
 )
 {
     dst.clear();
-
-    std::regex regex_pattern(pattern);
+    const std::regex regex_pattern(pattern);
+    auto search_start = src.cbegin();
     std::smatch match;
-    std::string::const_iterator search_start(src.cbegin());
-
     while (std::regex_search(search_start, src.cend(), match, regex_pattern)) {
-        dst.push_back(match[1].str());
-        search_start = match.suffix().first;
+        dst.push_back(match.size() > 1 ? match[1].str() : match[0].str());
+        if (match.length() == 0) {
+            if (match.suffix().first == src.cend()) {
+                break;
+            }
+            search_start = match.suffix().first + 1;
+        } else {
+            search_start = match.suffix().first;
+        }
     }
 }
 
 void BAASStringUtil::re_find(
-        const string& src,
-        const string& pattern,
-        string &dst
+        const std::string& src,
+        const std::string& pattern,
+        std::string& dst
 )
 {
-    std::regex regex_pattern(pattern);
+    const std::regex regex_pattern(pattern);
     std::smatch match;
-    std::regex_search(src, match, regex_pattern);
-    if (match.size() > 1) dst = match[1].str();
-    else dst = "";
+    if (std::regex_search(src, match, regex_pattern)) {
+        dst = match.size() > 1 ? match[1].str() : match[0].str();
+    } else {
+        dst.clear();
+    }
 }
 
 bool BAASStringUtil::re_match(
-        const string& src,
-        const string& pattern
+        const std::string& src,
+        const std::string& pattern
 )
 {
-    std::regex regex_pattern(pattern);
+    const std::regex regex_pattern(pattern);
     return std::regex_match(src, regex_pattern);
 }
 
-uint32_t BAASStringUtil::st2u32(const string& src)
+bool BAASStringUtil::str2wstr(
+        const std::string& in,
+        std::wstring& out
+)
 {
-    uint32_t ret;
-    memcpy(&ret, src.data(), sizeof(uint32_t));
-    return ret;
+    out.clear();
+    if (in.empty()) {
+        return true;
+    }
+
+    std::u16string u16;
+    if (!BAASTextUtil::utf8_to_utf16le(in, u16).ok) {
+        return false;
+    }
+
+    if constexpr (sizeof(wchar_t) == 2) {
+        out.assign(u16.begin(), u16.end());
+        return true;
+    } else {
+        out.reserve(u16.size());
+        std::size_t i = 0;
+        while (i < u16.size()) {
+            const std::uint32_t unit = static_cast<std::uint32_t>(u16[i]);
+            if (unit >= 0xD800u && unit <= 0xDBFFu && i + 1 < u16.size()) {
+                const std::uint32_t low = static_cast<std::uint32_t>(u16[i + 1]);
+                const std::uint32_t cp =
+                        0x10000u + (((unit - 0xD800u) << 10u) | (low - 0xDC00u));
+                out.push_back(static_cast<wchar_t>(cp));
+                i += 2;
+            } else {
+                out.push_back(static_cast<wchar_t>(unit));
+                ++i;
+            }
+        }
+        return true;
+    }
 }
 
+bool BAASStringUtil::wstr2str(
+        const std::wstring& in,
+        std::string& out
+)
+{
+    out.clear();
+    if (in.empty()) {
+        return true;
+    }
+
+    std::u16string u16;
+    if constexpr (sizeof(wchar_t) == 2) {
+        u16.assign(in.begin(), in.end());
+    } else {
+        u16.reserve(in.size());
+        for (const wchar_t wc : in) {
+            const std::uint32_t cp = static_cast<std::uint32_t>(wc);
+            if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                return false;
+            }
+            if (cp <= 0xFFFFu) {
+                u16.push_back(static_cast<char16_t>(cp));
+            } else {
+                const std::uint32_t v = cp - 0x10000u;
+                u16.push_back(static_cast<char16_t>(0xD800u | (v >> 10u)));
+                u16.push_back(static_cast<char16_t>(0xDC00u | (v & 0x3FFu)));
+            }
+        }
+    }
+
+    return BAASTextUtil::utf16le_to_utf8(u16, out).ok;
+}
 
 BAAS_NAMESPACE_END
-

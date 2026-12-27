@@ -12,10 +12,7 @@ BAAS_NAMESPACE_BEGIN
 
 class SkillNameUpdater : public BaseDataUpdater {
 public:
-    SkillNameUpdater(
-            BAASLogger* logger,
-            BattleCatalog& catalog
-    );
+    explicit SkillNameUpdater(BattleCatalog& catalog);
 
     UpdaterResult update(const UpdaterRoundRequest& req) override;
 

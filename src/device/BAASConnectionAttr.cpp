@@ -11,8 +11,15 @@
 #include "RuntimePaths.h"
 #include "config/BAASStaticConfig.h"
 #include "device/BAASConnection.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.connection");
+
+} // namespace
 
 DeviceConnectConfig DeviceConnectConfig::from_user_config(const BAASUserConfig& cfg)
 {
@@ -25,22 +32,16 @@ DeviceConnectConfig DeviceConnectConfig::from_user_config(const BAASUserConfig& 
     return out;
 }
 
-BAASConnectionAttr::BAASConnectionAttr(
-        const DeviceConnectConfig& cfg,
-        BAASLogger* explicit_logger
-)
+BAASConnectionAttr::BAASConnectionAttr(const DeviceConnectConfig& cfg)
     : connect_cfg_(cfg),
-      logger(explicit_logger != nullptr ? explicit_logger : BAASGlobalLogger),
       serial(cfg.serial)
 {
-    if (logger != nullptr) {
-        logger->BAASInfo("Adb Binary : " + adb_binary());
-    }
+    BAAS_LOG_INFO(kLog, "device.adb_binary", "path", adb_binary());
     serial_check();
 }
 
 BAASConnectionAttr::BAASConnectionAttr(const BAASUserConfig& cfg)
-    : BAASConnectionAttr(DeviceConnectConfig::from_user_config(cfg), cfg.get_logger())
+    : BAASConnectionAttr(DeviceConnectConfig::from_user_config(cfg))
 {
 }
 
@@ -50,10 +51,7 @@ BAASConnectionAttr::BAASConnectionAttr(BAASUserConfig* cfg)
         throw ValueError("BAASConnectionAttr received null BAASUserConfig pointer.");
     }
     connect_cfg_ = DeviceConnectConfig::from_user_config(*cfg);
-    logger = cfg->get_logger() != nullptr ? cfg->get_logger() : BAASGlobalLogger;
-    if (logger != nullptr) {
-        logger->BAASInfo("Adb Binary : " + adb_binary());
-    }
+    BAAS_LOG_INFO(kLog, "device.adb_binary", "path", adb_binary());
     serial = connect_cfg_.serial;
     serial_check();
 }
@@ -62,10 +60,7 @@ BAASConnectionAttr::BAASConnectionAttr(const std::string& cfg_path)
 {
     const BAASUserConfig local_cfg(cfg_path);
     connect_cfg_ = DeviceConnectConfig::from_user_config(local_cfg);
-    logger = local_cfg.get_logger() != nullptr ? local_cfg.get_logger() : BAASGlobalLogger;
-    if (logger != nullptr) {
-        logger->BAASInfo("Adb Binary : " + adb_binary());
-    }
+    BAAS_LOG_INFO(kLog, "device.adb_binary", "path", adb_binary());
     serial = connect_cfg_.serial;
     serial_check();
 }
@@ -90,12 +85,10 @@ void BAASConnectionAttr::serial_check()
 {
     const std::string old = serial;
     revise_serial();
-    if (old != serial && logger != nullptr) {
-        logger->BAASWarn("Serial [ " + old + " ] is revised to [ " + serial + " ]");
+    if (old != serial) {
+        BAAS_LOG_WARN(kLog, "device.serial_revised", "old", old, "revised", serial);
     }
-    if (logger != nullptr) {
-        logger->BAASInfo("Serial : " + serial);
-    }
+    BAAS_LOG_INFO(kLog, "device.serial", "serial", serial);
 }
 
 std::string BAASConnectionAttr::revise_serial_value(std::string value)

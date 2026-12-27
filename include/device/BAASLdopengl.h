@@ -77,7 +77,6 @@ private:
     static std::map<int, std::shared_ptr<BAASLdopengl>> connections;
 
     LDPlayerInfo emu_info;
-    BAASLogger* logger = nullptr;
     std::string ldplayer_install_path;
     int instance_id = -1;
     std::pair<int, int> resolution = {0, 0};

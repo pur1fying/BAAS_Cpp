@@ -5,10 +5,16 @@
 #include <utility>
 #include <vector>
 
-#include "BAASLogger.h"
 #include "feature/BAASFeature.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("feature.cache");
+
+} // namespace
 
 FeatureCache::FeatureCache(const FeatureContext& initial_context)
 {
@@ -112,17 +118,22 @@ bool FeatureCache::appear(
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!BAASFeature::contains(feature_name)) {
-        if (show_log && BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Feature [ " + feature_name + " ] not found");
+        if (show_log) {
+            BAAS_LOG_ERROR(kLog, "feature.not_found", "name", feature_name);
         }
         return false;
     }
 
     FeatureState& state = ensure_state_unlocked(feature_name);
     if (state.round_feature_appear_state.has_value()) {
-        if (show_log && BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo(
-                    "Feature [ " + feature_name + " ] already checked, use cached result"
+        if (show_log) {
+            BAAS_LOG_DEBUG(
+                    kLog,
+                    "feature.cache_hit",
+                    "name",
+                    feature_name,
+                    "result",
+                    *state.round_feature_appear_state
             );
         }
         return *state.round_feature_appear_state;
@@ -141,17 +152,15 @@ bool FeatureCache::appear(
         try {
             self_result = feature.appear(eval_ctx, output);
         } catch (const nlohmann::json::exception& error) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError(
-                        "Feature [ " + feature_name + " ] compare error : " + std::string(error.what())
-                );
-            }
+            BAAS_LOG_ERROR(kLog, "feature.compare_error", "name", feature_name, "error", error.what());
             throw BAASFeatureError(
                     "Feature [ " + feature_name + " ] compare error : " + std::string(error.what())
             );
         }
-        if (show_log && BAASGlobalLogger != nullptr && !output.log.empty()) {
-            BAASGlobalLogger->BAASInfo(output.log);
+        if (show_log && !output.log.empty() && kLog.should_log(BAASLogLevel::DEBUG)) {
+            for (const auto& entry : output.log) {
+                BAAS_LOG_DEBUG(kLog, "feature.compare_detail", "name", feature_name, "detail", entry);
+            }
         }
         if (feature.is_primitive() ||
             (self_result && has_or && !has_and) ||

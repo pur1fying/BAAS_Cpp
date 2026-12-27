@@ -4,7 +4,15 @@
 #include <string>
 #include <vector>
 
+#include "log/BAASModuleLogger.h"
+
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("config.user");
+
+} // namespace
 
 const BAASUserConfig* config_template = nullptr;
 
@@ -18,18 +26,14 @@ void BAASUserConfig::config_update()
 
 void BAASUserConfig::config_update(const BAASConfig& reference_template)
 {
-    if (logger != nullptr) {
-        logger->sub_title("User Config Key Update.");
-    }
+    BAAS_LOG_INFO(kLog, "config.user.key_update_start");
     nlohmann::json flat_current = flatten_json(config);
     const nlohmann::json flat_default = flatten_json(reference_template.get_config());
 
     std::vector<std::string> keys_to_remove;
     for (const auto& item : flat_current.items()) {
         if (!flat_default.contains(item.key())) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Remove [ " + item.key() + " ]");
-            }
+            BAAS_LOG_INFO(kLog, "config.user.key_removed", "key", item.key());
             keys_to_remove.push_back(item.key());
         }
     }
@@ -39,9 +43,7 @@ void BAASUserConfig::config_update(const BAASConfig& reference_template)
 
     for (const auto& item : flat_default.items()) {
         if (!flat_current.contains(item.key())) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Add [ " + item.key() + " ]");
-            }
+            BAAS_LOG_INFO(kLog, "config.user.key_added", "key", item.key());
             flat_current[item.key()] = item.value();
         }
     }
@@ -59,9 +61,7 @@ void BAASUserConfig::update_name()
 
 void BAASUserConfig::update_name(const BAASConfig& name_mapping)
 {
-    if (logger != nullptr) {
-        logger->BAASInfo("User Config Name Update");
-    }
+    BAAS_LOG_INFO(kLog, "config.user.name_update_start");
     nlohmann::json flat_current = flatten_json(config);
     for (const auto& item : name_mapping.get_config().items()) {
         assert(item.value().is_string());
@@ -69,11 +69,17 @@ void BAASUserConfig::update_name(const BAASConfig& name_mapping)
         if (flat_current.contains(item.key())) {
             flat_current[target_key] = flat_current[item.key()];
             flat_current.erase(item.key());
-        } else if (!flat_current.contains(target_key) && logger != nullptr) {
-            logger->BAASWarn(
-                    "Didn't find either new( " + target_key + " ) or old( " + item.key() + " ) key in config :"
+        } else if (!flat_current.contains(target_key)) {
+            BAAS_LOG_WARN(
+                    kLog,
+                    "config.user.rename_key_missing",
+                    "old_key",
+                    item.key(),
+                    "new_key",
+                    target_key,
+                    "path",
+                    path
             );
-            logger->Path(path, 3);
         }
     }
     config = unflatten_json(flat_current);

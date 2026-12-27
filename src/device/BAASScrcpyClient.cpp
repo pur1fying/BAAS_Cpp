@@ -8,16 +8,22 @@
 
 #include "BAASGlobals.h"
 #include "device/utils.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.scrcpy");
+
+} // namespace
 
 std::mutex BAASScrcpyClient::clients_mutex;
 std::map<std::string, std::shared_ptr<BAASScrcpyClient>> BAASScrcpyClient::clients;
 
 BAASScrcpyClient::BAASScrcpyClient(BAASConnection* conn)
-    : logger(conn->get_logger()),
-      connection(conn),
+    : connection(conn),
       client_serial_(conn->get_serial())
 {
 }
@@ -151,9 +157,7 @@ bool BAASScrcpyClient::deploy_server()
     try {
         connection->adb_push(scrcpyJarPath.string(), scrcpyJar_REMOTE_DIR.string());
     } catch (const AdbError& e) {
-        if (logger != nullptr) {
-            logger->BAASError(std::string("Fail to push scrcpy-server : ") + e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.push_server_failed", "error", e.what());
         return false;
     }
 
@@ -180,32 +184,24 @@ bool BAASScrcpyClient::deploy_server()
     };
 
     try {
-        if (logger != nullptr) {
-            logger->BAASInfo("Create Server Stream.");
-        }
+        BAAS_LOG_INFO(kLog, "scrcpy.create_server_stream");
         serverStream = device->shellStream(cmd, 3000.0);
         const std::string ret = serverStream->readFully(10);
-        if (logger != nullptr) {
-            logger->BAASInfo("Server response : " + ret);
-        }
+        BAAS_LOG_INFO(kLog, "scrcpy.server_response", "response", ret);
         if (ret.find("Aborted") != std::string::npos) {
             throw ScrcpyError("Aborted");
         }
         if (ret.find("[server] E") != std::string::npos) {
             std::string ret_err;
             serverStream->readUntilClose(ret_err);
-            if (logger != nullptr) {
-                logger->BAASError(ret);
-            }
+            BAAS_LOG_ERROR(kLog, "scrcpy.server_error", "response", ret, "detail", ret_err);
             if (ret.find("match the client") != std::string::npos) {
                 throw ScrcpyError("Server version does not match the client.");
             }
             throw ScrcpyError("Unknown Server Error");
         }
     } catch (const AdbError& e) {
-        if (logger != nullptr) {
-            logger->BAASError(std::string("Fail to start scrcpy server : ") + e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.start_server_failed", "error", e.what());
         return false;
     }
     return true;
@@ -214,61 +210,45 @@ bool BAASScrcpyClient::deploy_server()
 bool BAASScrcpyClient::init_socket()
 {
     std::unique_ptr<BAASAdbConnection> video_stream;
-    if (logger != nullptr) {
-        logger->BAASInfo("Create Video Stream.");
-    }
+    BAAS_LOG_INFO(kLog, "scrcpy.create_video_stream");
     for (int i = 1; i <= 30; ++i) {
         try {
             video_stream = device->createConnection(Network::LOCAL_ABSTRACT, "scrcpy");
             break;
         } catch (const AdbError& e) {
             video_stream.reset();
-            if (logger != nullptr) {
-                logger->BAASInfo(e.what());
-            }
+            BAAS_LOG_DEBUG(kLog, "scrcpy.video_connect_retry", "attempt", i, "error", e.what());
             BAASChronoUtil::sleepMS(100);
         }
     }
     if (!video_stream) {
-        if (logger != nullptr) {
-            logger->BAASError("Can't connect to Scrcpy server after 30 attempts");
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.video_connect_failed", "attempts", 30);
         throw ScrcpyError("Server Connect Error");
     }
 
     std::string buffer = video_stream->readFully(1);
     if (buffer.size() != 1 || buffer[0] != 0) {
-        if (logger != nullptr) {
-            logger->BAASError("Invalid scrcpy server response");
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.invalid_handshake");
         return false;
     }
 
-    if (logger != nullptr) {
-        logger->BAASInfo("Create Control Stream.");
-    }
+    BAAS_LOG_INFO(kLog, "scrcpy.create_control_stream");
     std::unique_ptr<BAASAdbConnection> control_stream =
             device->createConnection(Network::LOCAL_ABSTRACT, "scrcpy");
     device.reset();
 
     buffer = video_stream->readFully(64);
-    if (logger != nullptr) {
-        logger->BAASInfo("Device name : " + buffer);
-    }
+    BAAS_LOG_INFO(kLog, "scrcpy.device_name", "name", buffer);
     buffer = video_stream->readFully(4);
     set_resolution(
             static_cast<std::uint16_t>(BAASStringUtil::unsignedBinary2int(buffer.substr(0, 2), 2)),
             static_cast<std::uint16_t>(BAASStringUtil::unsignedBinary2int(buffer.substr(2, 2), 2))
     );
     const auto resol = get_resolution();
-    if (logger != nullptr) {
-        logger->BAASInfo("Resolution : " + std::to_string(resol.first) + "x" + std::to_string(resol.second));
-    }
+    BAAS_LOG_INFO(kLog, "scrcpy.resolution", "width", resol.first, "height", resol.second);
 
     const bool nonblocking_ok = set_nonblocking(video_stream->getConnection(), true);
-    if (logger != nullptr) {
-        logger->BAASInfo("Set video socket non-blocking : " + std::to_string(nonblocking_ok));
-    }
+    BAAS_LOG_DEBUG(kLog, "scrcpy.video_nonblocking", "ok", nonblocking_ok);
 
     videoSocket = video_stream->releaseSocket();
     controlSocket = control_stream->releaseSocket();
@@ -319,13 +299,18 @@ bool BAASScrcpyClient::screenshot_loop()
                     const auto resol = get_resolution();
                     if (static_cast<std::uint16_t>(width) != resol.first ||
                         static_cast<std::uint16_t>(height) != resol.second) {
-                        if (logger != nullptr) {
-                            logger->BAASInfo(
-                                    "Device Resolution changed : " + std::to_string(resol.first) + "x" +
-                                    std::to_string(resol.second) + " --> " + std::to_string(width) + "x" +
-                                    std::to_string(height)
-                            );
-                        }
+                        BAAS_LOG_INFO(
+                                kLog,
+                                "scrcpy.resolution_changed",
+                                "old_w",
+                                resol.first,
+                                "old_h",
+                                resol.second,
+                                "new_w",
+                                width,
+                                "new_h",
+                                height
+                        );
                         set_resolution(static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height));
                     }
 
@@ -382,16 +367,12 @@ bool BAASScrcpyClient::screenshot_loop()
     } catch (const std::exception& e) {
         ffmpeg_release_resource();
         set_alive(false);
-        if (logger != nullptr) {
-            logger->BAASError(e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.loop_error", "error", e.what());
         return false;
     } catch (...) {
         ffmpeg_release_resource();
         set_alive(false);
-        if (logger != nullptr) {
-            logger->BAASError("Unknown Error in BAASScrcpyClient::screenshot_loop");
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.loop_unknown_error");
         return false;
     }
     return true;
@@ -429,9 +410,7 @@ bool BAASScrcpyClient::screenshot(cv::Mat& output)
 bool BAASScrcpyClient::start()
 {
     if (get_alive()) {
-        if (logger != nullptr) {
-            logger->BAASInfo("Client already started.");
-        }
+        BAAS_LOG_INFO(kLog, "scrcpy.already_started", "serial", client_serial_);
         return true;
     }
 
@@ -443,17 +422,13 @@ bool BAASScrcpyClient::start()
     if (!deploy_server()) {
         device.reset();
         serverStream.reset();
-        if (logger != nullptr) {
-            logger->BAASError("Fail to deploy scrcpy server.");
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.deploy_failed", "serial", client_serial_);
         return false;
     }
     if (!init_socket()) {
         device.reset();
         serverStream.reset();
-        if (logger != nullptr) {
-            logger->BAASError("Cannot connect to scrcpy server.");
-        }
+        BAAS_LOG_ERROR(kLog, "scrcpy.connect_failed", "serial", client_serial_);
         return false;
     }
 
@@ -487,9 +462,7 @@ bool BAASScrcpyClient::stop()
     }
 
     ffmpeg_release_resource();
-    if (logger != nullptr) {
-        logger->BAASInfo("Scrcpy Client Stopped.");
-    }
+    BAAS_LOG_INFO(kLog, "scrcpy.stopped", "serial", client_serial_);
     return true;
 }
 
@@ -526,17 +499,13 @@ void BAASScrcpyClient::try_release_client(std::shared_ptr<BAASScrcpyClient>& cli
         if (it->second.use_count() <= 1) {
             to_stop = std::move(it->second);
             clients.erase(it);
-        } else if (it->second != nullptr && it->second->logger != nullptr) {
-            it->second->logger->BAASInfo(
-                    "Scrcpy instance [ " + key + " ] use count : " + std::to_string(it->second.use_count())
-            );
+        } else if (it->second != nullptr) {
+            BAAS_LOG_DEBUG(kLog, "scrcpy.client_retained", "serial", key, "use_count", it->second.use_count());
         }
     }
 
     if (to_stop != nullptr) {
-        if (to_stop->logger != nullptr) {
-            to_stop->logger->BAASInfo("Stop Scrcpy instance [ " + to_stop->client_serial_ + " ]");
-        }
+        BAAS_LOG_INFO(kLog, "scrcpy.stopping_instance", "serial", to_stop->client_serial_);
         to_stop->stop();
     }
 }
@@ -550,11 +519,18 @@ void BAASScrcpyClient::touch(
 {
     const auto resol = get_resolution();
     if (x < 0 || y < 0 || x >= resol.first || y >= resol.second) {
-        if (logger != nullptr) {
-            logger->BAASError(
-                    "Scrcpy Touch out of screen : ( " + std::to_string(x) + ", " + std::to_string(y) + " )"
-            );
-        }
+        BAAS_LOG_ERROR(
+                kLog,
+                "scrcpy.touch_out_of_bounds",
+                "x",
+                x,
+                "y",
+                y,
+                "width",
+                resol.first,
+                "height",
+                resol.second
+        );
         return;
     }
 

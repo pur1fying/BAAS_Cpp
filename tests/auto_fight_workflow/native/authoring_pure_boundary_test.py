@@ -14,6 +14,10 @@ FORBIDDEN_PATTERNS = [
     re.compile(r'#\s*include\s*[<"]httplib\.h[>"]'),
     re.compile(r'#\s*include\s*[<"]BAAS\.h[>"]'),
     re.compile(r'#\s*include\s*[<"]BAASLogger\.h[>"]'),
+    re.compile(r'#\s*include\s*[<"](?:log/)?BAASLogSystem\.h[>"]'),
+    re.compile(r'#\s*include\s*[<"](?:log/)?BAASModuleLogger\.h[>"]'),
+    re.compile(r'#\s*include\s*[<"](?:log/)?BAASLogTypes\.h[>"]'),
+    re.compile(r'#\s*include\s*[<"](?:utils/)?BAASTextUtil\.h[>"]'),
     re.compile(r'#\s*include\s*[<"]BAASConfig\.h[>"]'),
 ]
 

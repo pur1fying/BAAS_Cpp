@@ -1,6 +1,14 @@
 #include "device/screenshot/ScrcpyScreenshot.h"
 
+#include "log/BAASModuleLogger.h"
+
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.screenshot.scrcpy");
+
+} // namespace
 
 ScrcpyScreenshot::ScrcpyScreenshot(BAASConnection* connection)
     : BaseScreenshot(connection)
@@ -10,17 +18,11 @@ ScrcpyScreenshot::ScrcpyScreenshot(BAASConnection* connection)
 
 void ScrcpyScreenshot::init()
 {
-    if (logger != nullptr) {
-        logger->hr("Screenshot Method ScrcpyScreenshot init.");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.scrcpy.init");
     if (client->get_alive()) {
-        if (logger != nullptr) {
-            logger->BAASInfo("Scrcpy loop already started.");
-        }
+        BAAS_LOG_INFO(kLog, "screenshot.scrcpy.already_running");
     } else {
-        if (logger != nullptr) {
-            logger->BAASInfo("Start Scrcpy loop.");
-        }
+        BAAS_LOG_INFO(kLog, "screenshot.scrcpy.starting");
         client->start();
     }
 }
@@ -44,9 +46,7 @@ void ScrcpyScreenshot::screenshot(cv::Mat& img)
 
 void ScrcpyScreenshot::exit()
 {
-    if (logger != nullptr) {
-        logger->BAASInfo("ScrcpyScreenshot exit.");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.scrcpy.exit");
     BAASScrcpyClient::try_release_client(client);
 }
 

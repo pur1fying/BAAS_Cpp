@@ -11,8 +11,7 @@
 BAAS_NAMESPACE_BEGIN
 
 auto_fight_act::auto_fight_act(BattleActionContext& ctx)
-    : ctx(ctx),
-      logger(ctx.logger())
+    : ctx(ctx)
 {
 }
 

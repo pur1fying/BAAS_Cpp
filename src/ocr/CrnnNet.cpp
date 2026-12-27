@@ -10,12 +10,14 @@
 #include <numeric>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("ocr.crnn");
 
 template <class ForwardIterator>
 std::size_t argmax(
@@ -79,9 +81,7 @@ void CrnnNet::initModel(
 
     std::ifstream in(keysPath);
     if (!in.is_open()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("keys.txt not found: " + keysPath.string());
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.crnn.dict_not_found", "path", keysPath);
         throw PathError("CrnnNet dictionary file not found: " + keysPath.string());
     }
 
@@ -95,9 +95,7 @@ void CrnnNet::initModel(
         }
         keys.push_back(line);
         if (character2Index.find(line) != character2Index.end()) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("keys.txt has duplicate keys");
-            }
+            BAAS_LOG_ERROR(kLog, "ocr.crnn.dict_duplicate_key", "path", keysPath, "key", line);
             return;
         }
         character2Index[line] = keys.size() - 1;

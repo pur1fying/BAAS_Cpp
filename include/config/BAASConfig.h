@@ -4,7 +4,6 @@
 #define CONFIG_TYPE_STATIC_CONFIG 0
 #define CONFIG_TYPE_DEFAULT_CONFIG 1
 #define CONFIG_TYPE_CONFIG_NAME_CHANGE 2
-#define CONFIG_TYPE_DEFAULT_GLOBAL_SETTING 3
 
 #include <array>
 #include <cassert>
@@ -15,8 +14,8 @@
 #include <typeinfo>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "BAASTypes.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -24,15 +23,11 @@ class BAASConfig {
 public:
     BAASConfig() = default;
 
-    explicit BAASConfig(
-            const nlohmann::json& j,
-            BAASLogger* logger = BAASGlobalLogger
-    );
+    explicit BAASConfig(const nlohmann::json& j);
 
-    explicit BAASConfig(
+    BAASConfig(
             const std::filesystem::path& path,
-            BAASLogger* logger,
-            bool create = false
+            bool create
     );
 
     explicit BAASConfig(int config_type);
@@ -118,8 +113,7 @@ public:
 
     inline void getBAASConfig(
             const std::string& key,
-            BAASConfig& output,
-            BAASLogger* out_logger = BAASGlobalLogger
+            BAASConfig& output
     ) const
     {
         assert(!key.empty());
@@ -128,11 +122,11 @@ public:
             if (it == config.end()) {
                 throw_key_error("Key [ " + key + " ] not found.");
             }
-            output = BAASConfig(*it, out_logger);
+            output = BAASConfig(*it);
             return;
         }
         try {
-            output = BAASConfig(config.at(nlohmann::json::json_pointer(key)), out_logger);
+            output = BAASConfig(config.at(nlohmann::json::json_pointer(key)));
         } catch (const std::exception&) {
             throw_key_error("Key [ " + key + " ] not found.");
         }
@@ -255,24 +249,11 @@ public:
             const std::filesystem::path& default_value = ""
     ) const
     {
-        std::string str_path = getString(key, default_value.string());
-#ifdef _WIN32
-        const std::size_t size = str_path.size();
-        if (size == 0) {
+        const std::string str_path = getString(key, BAASTextUtil::path_to_utf8(default_value));
+        if (str_path.empty()) {
             return {};
         }
-        std::wstring wstr_path;
-        const std::size_t expected_utf16_words = simdutf::utf16_length_from_utf8(str_path.c_str(), size);
-        wstr_path.resize(expected_utf16_words);
-        (void)simdutf::convert_utf8_to_utf16le(
-                str_path.c_str(),
-                size,
-                reinterpret_cast<char16_t*>(wstr_path.data())
-        );
-        return std::filesystem::path(wstr_path);
-#else
-        return std::filesystem::path(str_path);
-#endif
+        return BAASTextUtil::utf8_to_path(str_path);
     }
 
     [[nodiscard]] inline bool getBool(
@@ -385,13 +366,7 @@ public:
         if (key[0] != '/') {
             auto it = config.find(key);
             if (it == config.end()) {
-                if (logger != nullptr) {
-                    std::string log = "create key [ " + key + " ]";
-                    if (!path.empty()) {
-                        log += " in config file : [ " + path.string() + " ]";
-                    }
-                    logger->BAASInfo(log);
-                }
+                log_key_created(key);
                 config[key] = value;
             } else if (*it != value) {
                 *it = value;
@@ -463,11 +438,6 @@ public:
 
     void my_unflatten();
 
-    void show(
-            int indent = 4,
-            bool ensure_ascii = false
-    ) const;
-
     void diff(
             const nlohmann::json& j,
             nlohmann::json& result
@@ -489,11 +459,6 @@ public:
         return config_name;
     }
 
-    [[nodiscard]] inline BAASLogger* get_logger() const
-    {
-        return logger;
-    }
-
     [[nodiscard]] inline const std::filesystem::path& get_path() const
     {
         return path;
@@ -507,9 +472,9 @@ public:
 protected:
     void _check_p(const std::filesystem::path& rel_path);
 
-    void _get_logger();
-
     void _init_config();
+
+    void log_key_created(const std::string& key) const;
 
     inline nlohmann::json::iterator findByKey(const std::string& key)
     {
@@ -558,7 +523,6 @@ protected:
         throw TypeError(msg);
     }
 
-    BAASLogger* logger = nullptr;
     nlohmann::json config = nlohmann::json::object();
     std::filesystem::path path;
     std::string config_name;
@@ -566,7 +530,6 @@ protected:
 };
 
 extern const BAASConfig* config_name_change;
-extern std::unique_ptr<const BAASConfig> default_global_setting;
 
 BAAS_NAMESPACE_END
 

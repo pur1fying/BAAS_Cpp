@@ -21,8 +21,8 @@
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "RuntimePaths.h"
+#include "log/BAASLogSystem.h"
 #include "utils/BAASRandomUtil.h"
 
 using baas::AppearThenClickProcedure;
@@ -145,7 +145,7 @@ void test_end_match_and_click_progression()
             json::array({"popup_confirm", 640, 500, 0.5, 0.0, 0.0, 2, 0.0, 1, 5})
         })}
     };
-    AppearThenClickProcedure proc(std::make_unique<BAASConfig>(proc_json, baas::BAASGlobalLogger));
+    AppearThenClickProcedure proc(std::make_unique<BAASConfig>(proc_json));
 
     FakeProcedureContext ctx(200);
     ctx.active_features_.insert("popup_confirm");
@@ -183,7 +183,7 @@ void test_procedure_patch_overrides_and_const_reentrancy()
         })}
     };
     const AppearThenClickProcedure shared_proc(
-            std::make_unique<BAASConfig>(release_json, baas::BAASGlobalLogger)
+            std::make_unique<BAASConfig>(release_json)
     );
 
     // 1. With ProcedurePatch overriding first possible point and tentative click:
@@ -272,7 +272,7 @@ void test_ping_pong_limit_and_timeouts_and_cancellation()
             json::array({"feat_b", 20, 20, 0.0})
         })}
     };
-    AppearThenClickProcedure proc(std::make_unique<BAASConfig>(proc_json, baas::BAASGlobalLogger));
+    AppearThenClickProcedure proc(std::make_unique<BAASConfig>(proc_json));
 
     // 1. Ping-pong between feat_a and feat_b hits max_click_times=4 -> TooManyClicksBetweenTwoClicksError
     {
@@ -321,7 +321,7 @@ void test_ping_pong_limit_and_timeouts_and_cancellation()
             })}
         };
         AppearThenClickProcedure observe_proc(
-                std::make_unique<BAASConfig>(non_click_json, baas::BAASGlobalLogger)
+                std::make_unique<BAASConfig>(non_click_json)
         );
         ctx.active_features_.clear();
         ctx.active_features_.insert("observe_only");
@@ -410,20 +410,17 @@ void test_baas_procedure_registry_loads_procedure_type_from_entry()
 int main()
 {
     try {
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
-        baas::GlobalLogger::getGlobalLogger();
-
         test_end_match_and_click_progression();
         test_procedure_patch_overrides_and_const_reentrancy();
         test_ping_pong_limit_and_timeouts_and_cancellation();
         test_baas_procedure_registry_loads_procedure_type_from_entry();
 
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::cout << "ProcedureExecutionTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& ex) {
         BAASProcedure::clear();
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::cerr << "ProcedureExecutionTest FAILED: " << ex.what() << '\n';
         return 1;
     }

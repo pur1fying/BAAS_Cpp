@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "BAASExceptions.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -16,9 +17,41 @@ std::int64_t current_epoch_ms() noexcept
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
+std::string sanitize_text(const std::string& value)
+{
+    if (BAASTextUtil::validate_utf8(value).ok) {
+        return value;
+    }
+    return BAASTextUtil::sanitize_utf8(value);
+}
+
+void sanitize_json_strings(nlohmann::json& value)
+{
+    if (value.is_string()) {
+        std::string& text = value.get_ref<std::string&>();
+        if (!BAASTextUtil::validate_utf8(text).ok) {
+            text = BAASTextUtil::sanitize_utf8(text);
+        }
+        return;
+    }
+    if (value.is_array()) {
+        for (auto& item : value) {
+            sanitize_json_strings(item);
+        }
+        return;
+    }
+    if (value.is_object()) {
+        for (auto& [key, item] : value.items()) {
+            (void)key;
+            sanitize_json_strings(item);
+        }
+    }
+}
+
 } // namespace
 
 RuntimeEventSink::RuntimeEventSink(
+        Passkey,
         std::ostream* raw_stream,
         std::unique_ptr<std::ofstream> owned_file,
         EventCallback callback,
@@ -29,9 +62,9 @@ RuntimeEventSink::RuntimeEventSink(
     : stream_(raw_stream),
       owned_file_(std::move(owned_file)),
       callback_(std::move(callback)),
-      workflow_id_(std::move(workflow_id)),
-      resource_identity_(std::move(resource_identity)),
-      run_id_(std::move(run_id))
+      workflow_id_(sanitize_text(workflow_id)),
+      resource_identity_(sanitize_text(resource_identity)),
+      run_id_(sanitize_text(run_id))
 {
 }
 
@@ -41,14 +74,15 @@ std::shared_ptr<RuntimeEventSink> RuntimeEventSink::to_stdout(
         std::string run_id
 )
 {
-    return std::shared_ptr<RuntimeEventSink>(new RuntimeEventSink(
+    return std::make_shared<RuntimeEventSink>(
+            Passkey{},
             &std::cout,
             nullptr,
             nullptr,
             std::move(workflow_id),
             std::move(resource_identity),
             std::move(run_id)
-    ));
+    );
 }
 
 std::shared_ptr<RuntimeEventSink> RuntimeEventSink::to_file(
@@ -63,17 +97,20 @@ std::shared_ptr<RuntimeEventSink> RuntimeEventSink::to_file(
     }
     auto file = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc | std::ios::binary);
     if (!file->is_open()) {
-        throw PathError("Failed to open event stream output file: " + path.string());
+        throw PathError(
+                "Failed to open event stream output file: " + BAASTextUtil::path_to_utf8(path)
+        );
     }
     std::ostream* raw = file.get();
-    return std::shared_ptr<RuntimeEventSink>(new RuntimeEventSink(
+    return std::make_shared<RuntimeEventSink>(
+            Passkey{},
             raw,
             std::move(file),
             nullptr,
             std::move(workflow_id),
             std::move(resource_identity),
             std::move(run_id)
-    ));
+    );
 }
 
 std::shared_ptr<RuntimeEventSink> RuntimeEventSink::to_callback(
@@ -83,14 +120,15 @@ std::shared_ptr<RuntimeEventSink> RuntimeEventSink::to_callback(
         std::string run_id
 )
 {
-    return std::shared_ptr<RuntimeEventSink>(new RuntimeEventSink(
+    return std::make_shared<RuntimeEventSink>(
+            Passkey{},
             nullptr,
             nullptr,
             std::move(callback),
             std::move(workflow_id),
             std::move(resource_identity),
             std::move(run_id)
-    ));
+    );
 }
 
 void RuntimeEventSink::set_workflow_identity(
@@ -100,10 +138,10 @@ void RuntimeEventSink::set_workflow_identity(
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (workflow_id_.empty() && !workflow_id.empty()) {
-        workflow_id_ = workflow_id;
+        workflow_id_ = sanitize_text(workflow_id);
     }
     if (resource_identity_.empty() && !resource_identity.empty()) {
-        resource_identity_ = resource_identity;
+        resource_identity_ = sanitize_text(resource_identity);
     }
 }
 
@@ -172,6 +210,7 @@ void RuntimeEventSink::emit_run_failed(
 
 void RuntimeEventSink::emit(const std::string& kind, nlohmann::json payload)
 {
+    sanitize_json_strings(payload);
     std::lock_guard<std::mutex> lock(mutex_);
     nlohmann::json event = {
         {"protocol_version", PROTOCOL_VERSION},
@@ -180,13 +219,13 @@ void RuntimeEventSink::emit(const std::string& kind, nlohmann::json payload)
         {"run_id", run_id_},
         {"seq", ++seq_},
         {"ts_ms", current_epoch_ms()},
-        {"kind", kind},
+        {"kind", sanitize_text(kind)},
     };
     for (auto& [key, val] : payload.items()) {
         event[key] = std::move(val);
     }
     if (stream_ != nullptr) {
-        (*stream_) << event.dump() << '\n';
+        (*stream_) << event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         stream_->flush();
     }
     if (callback_) {

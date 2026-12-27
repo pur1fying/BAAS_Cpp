@@ -24,7 +24,6 @@
 #include <opencv2/imgproc.hpp>
 
 #include "BAASImageResource.h"
-#include "BAASLogger.h"
 #include "ScreenshotFrame.h"
 #include "device/NemuPixelConvert.h"
 #include "utils/BAASImageUtil.h"
@@ -481,7 +480,6 @@ int main(
 )
 {
     try {
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
         const BenchmarkOptions opts = parse_custom_args(argc, argv);
 
 #ifdef _WIN32

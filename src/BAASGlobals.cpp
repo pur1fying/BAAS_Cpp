@@ -1,12 +1,15 @@
 #include "BAASGlobals.h"
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "BAAS_version.h"
+#include "log/BAASModuleLogger.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("runtime.globals");
 
 RuntimePaths g_runtime_paths;
 
@@ -34,10 +37,6 @@ std::string scrcpyJarName;
 
 std::filesystem::path BAAS_OUTPUT_DIR;
 
-std::filesystem::path DEVELOPER_PROJECT_DIR;
-
-std::string CURRENT_TIME_STRING;
-
 const RuntimePaths& runtime_paths() noexcept
 {
     return g_runtime_paths;
@@ -54,7 +53,6 @@ void apply_runtime_paths(const RuntimePaths& paths)
     BAAS_FEATURE_DIR = g_runtime_paths.feature_dir;
     BAAS_PROCEDURE_DIR = g_runtime_paths.procedure_dir;
     BAAS_OCR_MODEL_DIR = g_runtime_paths.ocr_model_dir;
-    DEVELOPER_PROJECT_DIR = g_runtime_paths.developer_project_dir;
     scrcpyJarName = g_runtime_paths.scrcpy_jar_name;
     scrcpyJarPath = g_runtime_paths.scrcpy_jar_path;
     scrcpyJar_REMOTE_DIR = g_runtime_paths.scrcpy_jar_remote_dir;
@@ -62,25 +60,32 @@ void apply_runtime_paths(const RuntimePaths& paths)
 
 void log_git_info()
 {
-    if (BAASGlobalLogger == nullptr) {
-        return;
-    }
-    BAASGlobalLogger->BAASInfo("BAAS     VERSION : " + std::string(BAAS_VERSION));
-    BAASGlobalLogger->sub_title("Build Info");
-    BAASGlobalLogger->BAASInfo("Branch      : " + std::string(GIT_BRANCH));
-    BAASGlobalLogger->BAASInfo("Hash        : " + std::string(GIT_HASH));
-    BAASGlobalLogger->BAASInfo(
-            "Author      : " + std::string(GIT_COMMIT_DATE) +
-            " <" + std::string(GIT_COMMIT_AUTHOR) + ">"
+    BAAS_LOG_INFO(
+            kLog,
+            "build.info",
+            "version",
+            BAAS_VERSION,
+            "branch",
+            GIT_BRANCH,
+            "hash",
+            GIT_HASH,
+            "commit_date",
+            GIT_COMMIT_DATE,
+            "author",
+            GIT_COMMIT_AUTHOR,
+            "commit",
+            GIT_COMMIT_TITLE,
+            "build_time",
+            BUILD_TIME
     );
-    BAASGlobalLogger->BAASInfo("Commit      : " + std::string(GIT_COMMIT_TITLE));
-    BAASGlobalLogger->BAASInfo("Build time  : " + std::string(BUILD_TIME));
 }
 
 void init_path(const std::filesystem::path& res_dir)
 {
     if (!res_dir.empty() && !std::filesystem::exists(res_dir)) {
-        throw PathError("Resource directory [ " + res_dir.string() + " ] not exist.");
+        throw PathError(
+                "Resource directory [ " + BAASTextUtil::path_to_utf8(res_dir) + " ] not exist."
+        );
     }
     apply_runtime_paths(RuntimePaths::from_project_dir(res_dir));
 }

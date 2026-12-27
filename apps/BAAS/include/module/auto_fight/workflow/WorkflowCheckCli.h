@@ -8,6 +8,19 @@
 
 BAAS_NAMESPACE_BEGIN
 
+struct WorkflowCheckRunOptions {
+    std::string server;
+    std::string language;
+    std::string error_mode = "all";
+    bool use_stdin = false;
+    std::string workflow_file;
+};
+
+int run_workflow_check(
+        const WorkflowCheckRunOptions& options,
+        const std::string& baas_cpp_commit
+);
+
 int run_workflow_check_cli(
         const std::vector<std::string>& args,
         const std::string& baas_cpp_commit,

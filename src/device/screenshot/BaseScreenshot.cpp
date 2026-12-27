@@ -9,8 +9,7 @@
 BAAS_NAMESPACE_BEGIN
 
 BaseScreenshot::BaseScreenshot(BAASConnection* conn)
-    : connection(conn),
-      logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger)
+    : connection(conn)
 {
 }
 

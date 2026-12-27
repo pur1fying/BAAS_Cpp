@@ -15,10 +15,7 @@ class BAASAdbDevice;
 
 class BAASConnection : public BAASConnectionAttr {
 public:
-    explicit BAASConnection(
-            const DeviceConnectConfig& cfg,
-            BAASLogger* logger = nullptr
-    );
+    explicit BAASConnection(const DeviceConnectConfig& cfg);
 
     explicit BAASConnection(const BAASUserConfig& cfg);
 

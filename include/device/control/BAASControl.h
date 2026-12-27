@@ -25,8 +25,7 @@ public:
 
     BAASControl(
             std::unique_ptr<BaseControl> custom_backend,
-            double screen_ratio = 1.0,
-            BAASLogger* explicit_logger = nullptr
+            double screen_ratio = 1.0
     );
 
     ~BAASControl();
@@ -136,7 +135,6 @@ public:
     );
 
 private:
-    BAASLogger* logger = nullptr;
     double ratio = 1.0;
     BAASConnection* connection = nullptr;
     std::string control_method;

@@ -23,16 +23,13 @@
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "ThreadPool.h"
 #include "config/BAASStaticConfig.h"
 
 using baas::BAAS_Yolo_v8;
 using baas::BAASOCR;
-using baas::BAASLogger;
 using baas::BAASStaticConfig;
 using baas::DbNet;
-using baas::LoggerMode;
 using baas::OcrResult;
 using baas::OrtRunConfig;
 using baas::OrtSessionRunner;
@@ -674,7 +671,6 @@ void test_only_rec_profile_and_runtime_guards()
                 is_digits ? digits_img : line_img,
                 line_res,
                 "",
-                nullptr,
                 is_digits ? "0123456789" : ""
         );
         if (is_digits) {
@@ -750,9 +746,6 @@ void test_real_ocr_json_angle_net_compatibility()
 
 int main(int argc, char** argv)
 {
-    BAASLogger::set_global_mode(LoggerMode::NULL_SINK);
-    baas::BAASGlobalLogger = baas::GlobalLogger::getGlobalLogger();
-
     test_shared_model_cache_dedup_and_concurrency();
     test_thread_pool_and_shared_model_cache_release();
     test_utf8_unique_characters();

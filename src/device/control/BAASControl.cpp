@@ -14,10 +14,17 @@
 #ifdef _WIN32
 #include "device/control/NemuControl.h"
 #endif // _WIN32
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASRandomUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.control");
+
+} // namespace
 
 const std::set<std::string> BAASControl::available_methods = {
         "adb"
@@ -36,28 +43,19 @@ BAASControl::BAASControl(
         double screen_ratio,
         BAASConnection* conn
 )
-    : logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger),
-      ratio(screen_ratio),
+    : ratio(screen_ratio),
       connection(conn)
 {
     assert(connection != nullptr);
-    if (logger != nullptr) {
-        logger->BAASInfo("Available control methods : ");
-        int cnt = 0;
-        for (const auto& m : available_methods) {
-            logger->BAASInfo(std::to_string(++cnt) + " : " + m);
-        }
-    }
+    BAAS_LOG_DEBUG(kLog, "control.available_methods", "count", available_methods.size());
     set_control_method(method);
 }
 
 BAASControl::BAASControl(
         std::unique_ptr<BaseControl> custom_backend,
-        double screen_ratio,
-        BAASLogger* explicit_logger
+        double screen_ratio
 )
-    : logger(explicit_logger != nullptr ? explicit_logger : BAASGlobalLogger),
-      ratio(screen_ratio)
+    : ratio(screen_ratio)
 {
     set_backend(std::move(custom_backend), false);
 }
@@ -175,9 +173,7 @@ void BAASControl::long_click(
     set_x_y_offset(x, y, type, offset);
     x = static_cast<int>(static_cast<double>(x) * ratio);
     y = static_cast<int>(static_cast<double>(y) * ratio);
-    if (logger != nullptr) {
-        logger->BAASInfo("Long Click (\t" + std::to_string(x) + ",\t" + std::to_string(y) + "\t) ");
-    }
+    BAAS_LOG_INFO(kLog, "control.long_click", "x", x, "y", y, "duration_sec", duration);
     control->long_click(x, y, duration);
 }
 
@@ -229,24 +225,18 @@ void BAASControl::set_control_method(
 )
 {
     if (available_methods.find(method) == available_methods.end()) {
-        if (logger != nullptr) {
-            logger->BAASCritical("Unsupported control method : [ " + method + " ]");
-        }
+        BAAS_LOG_CRIT(kLog, "control.unsupported_method", "method", method);
         throw RequestHumanTakeOver("Unsupported control method: " + method);
     }
 
     if (method == control_method && control != nullptr) {
-        if (logger != nullptr) {
-            logger->BAASInfo("Control method is already set to : [ " + method + " ]");
-        }
+        BAAS_LOG_DEBUG(kLog, "control.method_unchanged", "method", method);
         return;
     }
 
     if (control != nullptr) {
         if (exit_previous && !exited_) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Exiting current control method : [ " + control_method + " ]");
-            }
+            BAAS_LOG_INFO(kLog, "control.method_exit", "method", control_method);
             control->exit();
             exited_ = true;
         }
@@ -292,9 +282,7 @@ void BAASControl::set_x_y_offset(
             break;
         }
         default:
-            if (logger != nullptr) {
-                logger->BAASError("Invalid offset type : " + std::to_string(type));
-            }
+            BAAS_LOG_ERROR(kLog, "control.invalid_offset_type", "type", static_cast<int>(type));
             break;
     }
 }
@@ -314,27 +302,11 @@ void BAASControl::gen_click_log(
         const std::string& description
 )
 {
-    if (logger == nullptr) {
-        return;
+    if (description.empty()) {
+        BAAS_LOG_INFO(kLog, "control.click", "x", x, "y", y, "count", count);
+    } else {
+        BAAS_LOG_INFO(kLog, "control.click", "x", x, "y", y, "count", count, "desc", description);
     }
-    std::string t = std::to_string(x);
-    std::string msg = "Click ( ";
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + ", ";
-    t = std::to_string(y);
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + ")";
-    if (!description.empty()) {
-        msg += " @ " + description;
-    }
-    if (count > 1) {
-        msg += " " + std::to_string(count) + " times ";
-    }
-    logger->BAASInfo(msg);
 }
 
 void BAASControl::gen_swipe_log(
@@ -345,31 +317,20 @@ void BAASControl::gen_swipe_log(
         double duration
 )
 {
-    if (logger == nullptr) {
-        return;
-    }
-    std::string msg = "Swipe From ( ";
-    std::string t = std::to_string(x1);
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + ", ";
-    t = std::to_string(y1);
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + " ) --> ( ";
-    t = std::to_string(x2);
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + ", ";
-    t = std::to_string(y2);
-    for (int i = 0; i < 4 - static_cast<int>(t.size()); ++i) {
-        msg += " ";
-    }
-    msg += t + " ) Duration : " + std::to_string(duration) + " s";
-    logger->BAASInfo(msg);
+    BAAS_LOG_INFO(
+            kLog,
+            "control.swipe",
+            "x1",
+            x1,
+            "y1",
+            y1,
+            "x2",
+            x2,
+            "y2",
+            y2,
+            "duration_sec",
+            duration
+    );
 }
 
 BAAS_NAMESPACE_END

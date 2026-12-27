@@ -5,10 +5,17 @@
 #include <string>
 #include <vector>
 
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.battle_time");
+
+} // namespace
 
 const std::vector<std::string> BattleTimeUpdater::supported_time_formats = {
     "mm:ss.SSS",
@@ -16,11 +23,10 @@ const std::vector<std::string> BattleTimeUpdater::supported_time_formats = {
 };
 
 BattleTimeUpdater::BattleTimeUpdater(
-        BAASLogger* logger,
         IOcrBackend& backend,
         const RecognitionConfig& config
 )
-    : BaseDataUpdater(logger),
+    : BaseDataUpdater(),
       backend_(backend),
       time_format(config.time_format),
       ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
@@ -91,14 +97,15 @@ double BattleTimeUpdater::estimated_time_cost(const UpdaterScheduleFlags&) const
 
 void BattleTimeUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
     if (!snapshot.fight_left_time_ms.has_value()) {
-        logger->BAASInfo("BattleTime : No Value.");
+        BAAS_LOG_TRACE(kLog, "snapshot", "battle_time", "unknown");
     } else {
-        logger->BAASInfo("BattleTime : [ " +
-                BAASStringUtil::format_battle_time_ms(snapshot.fight_left_time_ms.value()) + " ]");
+        BAAS_LOG_TRACE(kLog, "snapshot",
+                "battle_time", BAASStringUtil::format_battle_time_ms(snapshot.fight_left_time_ms.value()),
+                "left_time_ms", snapshot.fight_left_time_ms.value());
     }
 }
 
