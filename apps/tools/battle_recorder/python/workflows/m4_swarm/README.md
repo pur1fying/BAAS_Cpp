@@ -1,4 +1,4 @@
-# BAAS 高效多 Agent 战斗标注流水线（`M4 + Legacy L1/L2 + OPT-01..21`）
+# BAAS 高效多 Agent 战斗标注流水线（`M4 + Legacy L1/L2 + OPT-01..22`）
 
 本目录是经 **128,000+ 去重净帧 / 860,000+ 标注框** 生产压测验证的高效多 Agent 标注工具套件（相较基线 `batch_annotate_workflow.py` `~150–400 帧/小时` 提效 **`20×–60×`**，单路端到端稳定达 **`6,000–14,800 帧/小时`**，6 路并行达 **`35,000–70,000+ 帧/小时`**）。
 
@@ -78,7 +78,17 @@ $env:BAAS_OPT20_WIDE_PAD = "1"   # 强烈建议开启：48/32px 宽武器留白�
 & $PY "$M4\legacy_l2_driver.py" finalize --sample-id $SID --battle-root $env:BAAS_BATTLE_ROOT --out-root "$env:BAAS_WORK_ROOT\legacy_fix"
 ```
 
-### 统一单点安全落盘（`proposal_committer.py`，默认只读 Dry-Run）
+### 流水线 C：全盘通用 `OPT-22` 既有数据四边精修（`opt22_polish_driver.py`，覆盖全部 5 类旧/新批次 + 镜像局）
+适用于对任意既有 `ai_review.json`（`M3_tight_seed` / `M2_hp_anchor` / `skc_m4_v1` / `e_cross_repair_v1` / `legacy_fix_v1`，含交流会/PvP 镜像局与 FRR 6 槽）一键执行 **`4×3 = 12 格/页` 宽留白（`68×44px`）四边精修 + 20% 零改动盲审熔断 + 平滑帧间传播**：
+
+```powershell
+& $PY "$M4\opt22_polish_driver.py" prepare --sample-id $SID --battle-root $env:BAAS_BATTLE_ROOT --out-root "$env:BAAS_WORK_ROOT\opt22_polish" --stride 20 --min-kf-gap 10
+& $PY "$M4\opt22_polish_driver.py" apply --sample-id $SID --edits "$env:BAAS_WORK_ROOT\opt22_polish\$SID\edits.json" --battle-root $env:BAAS_BATTLE_ROOT --out-root "$env:BAAS_WORK_ROOT\opt22_polish"
+& $PY "$M4\opt22_polish_driver.py" verify-apply --sample-id $SID --verdicts "$env:BAAS_WORK_ROOT\opt22_polish\$SID\verdicts.json" --out-root "$env:BAAS_WORK_ROOT\opt22_polish"
+& $PY "$M4\opt22_polish_driver.py" finalize --sample-id $SID --battle-root $env:BAAS_BATTLE_ROOT --out-root "$env:BAAS_WORK_ROOT\opt22_polish"
+```
+
+### 统一单点安全落盘（`proposal_committer.py`）与 ModelScope 断点续传推送（`ms_bulk_push.py`）
 ```powershell
 # 1) 启动本机 baas-annotator 守护进程（或连已运行的 8765）
 # uv run --project <BAAS_Cpp>/apps/tools/battle_recorder/python baas-annotator serve --battle-root $env:BAAS_BATTLE_ROOT --port 8765
@@ -88,6 +98,10 @@ $env:BAAS_OPT20_WIDE_PAD = "1"   # 强烈建议开启：48/32px 宽武器留白�
 
 # 3) 验收通过后正式双 CAS 原地提交（严守 labels.pb 0 字节覆写、0 重叠、自动备份）
 & $PY "$M4\proposal_committer.py" --battle-root $env:BAAS_BATTLE_ROOT --sample-id $SID --jsonl "<final.jsonl>" --commit --backup-root "$env:BAAS_WORK_ROOT\commit_backups"
+
+# 4) 合并多盘数据集推送到 ModelScope（默认只读 dry-run；--commit 执行断点续传分批上传，自动跳过远端已匹配的 .mcap）
+& $PY "$M4\ms_bulk_push.py" --battle-root "<merged-battle-root>"
+& $PY "$M4\ms_bulk_push.py" --battle-root "<merged-battle-root>" --commit --receipt "<push_receipt.json>"
 ```
 
 ### 可选无状态低流量批处理（`OPT-21` `stateless_vision_batch.py`）
@@ -125,3 +139,4 @@ $env:BAAS_OPT20_WIDE_PAD = "1"   # 强烈建议开启：48/32px 宽武器留白�
 | **OPT-19** | `m1_verify_grid.py` / `legacy_*_driver.py` | `<0.2s` 全 KF 零改动身体自检（`[OPT19_NOHP]` 仅限我方、`[OPT19_TINY]`、`[OPT19_SPIKE]`），补齐零改动漏检盲区。 |
 | **OPT-20** | `m1_render_delta_grid.py` / `legacy_*_driver.py` | 宽武器留白 `pad_x=48, pad_y=32`（`±40px` 游标尺）确保狙击枪/轨道炮/发射器完整入镜；L2 混合平滑 Delta / `>30px` 绝对坐标插值；同类唯一最近邻回退（`<=90px`）；精确 `_is_true_hp_dup`（`IoU>=0.70` 或 `IoU>=0.65 & |dyc|<=2px`）；`verdicts.json` 严格键名白名单 + `override_body/hp` 残差直修。 |
 | **OPT-21** | `prompts/OPT21_LOW_BANDWIDTH_SOP.md` / `stateless_vision_batch.py` | **防上下文雪球低流量规程**：看图子 Agent `2–3` 批 / `<=15–20` 图阅后即焚轮换（`10×–20×` 降流）、Q82 单合图 `<=450 KB`、无状态 `google-genai` `store=False` 批处理脚本（`30×–100×` 降流至 `<100 KB/s`）。 |
+| **OPT-22** | `opt22_body_audit.py` / `opt22_polish_driver.py` / `m1_render_delta_grid.py` / `m1_verify_grid.py` | **高清低密度宽留白四边精修 + `ZERO_EDIT` 盲审熔断**：彻底废除 48/80 宫格身体图，统一升级为 `4×3 = 12 格/页`（上限 `16 格/页`，`380×340 px`）+ 宽留白 `pad_x=68, pad_y=44`（`±60px` 刻度），完整覆盖恶魔/龙/兽尾、光环紧贴零悬空、鞋底、翅膀与长枪管；新增高精度时序/宽缩水/结构血条体检 + `20%` 未改动格盲审 `CHK` 注入与 `>= 15%` Body-Audit 熔断器；`opt22_polish_driver.py` 兼容全盘 5 类流水线与镜像局。 |

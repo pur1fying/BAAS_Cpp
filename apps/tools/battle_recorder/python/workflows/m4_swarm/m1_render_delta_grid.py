@@ -78,24 +78,25 @@ def make_vernier_delta_cell(
 ) -> np.ndarray:
     """Render one nearest-neighbor zoomed vernier cell with exterior cyan guides & 5..25px ticks (OPT-05)."""
     x1, y1, x2, y2 = [int(v) for v in box_xyxy]
-    opt20_wide = os.environ.get("BAAS_OPT20_WIDE_PAD", "").strip().lower() in ("1", "true", "yes")
+    # OPT-22: Wide-pad (`pad_x=68, pad_y=44`, 380x340 cell, +-60px ticks) is NOW the default for body cells
+    # so 50+ px devil/dragon tails (Hikari/Renge), floating halos, shoes, and long gun barrels never clip out of view!
+    opt22_wide = (not is_bar) and (os.environ.get("BAAS_OPT22_WIDE_PAD", "1").strip().lower() not in ("0", "false", "no"))
     if cell_size is not None:
         w_cell, h_cell = int(cell_size[0]), int(cell_size[1])
-    elif (not is_bar) and opt20_wide:
-        w_cell, h_cell = 344, 278
+    elif opt22_wide:
+        w_cell, h_cell = 380, 340
     else:
         w_cell, h_cell = (248, 74) if is_bar else (216, 220)
-    hdr_h = 17
+    hdr_h = 20 if opt22_wide else 17
     bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-    # OPT-05: 30px body pad; OPT-20 (`BAAS_OPT20_WIDE_PAD=1`): 48px horiz / 32px vert for full gun barrels!
     if is_bar:
         pad_x = pad_y = 14
-    elif opt20_wide:
-        pad_x, pad_y = 48, 32
+    elif opt22_wide:
+        pad_x, pad_y = 68, 44
     else:
         pad_x = pad_y = 30
 
-    scale = min((w_cell - 8) / float(bw + pad_x * 2), (h_cell - hdr_h - 4) / float(bh + pad_y * 2), 3.5 if is_bar else (2.15 if opt20_wide else 2.9))
+    scale = min((w_cell - 8) / float(bw + pad_x * 2), (h_cell - hdr_h - 4) / float(bh + pad_y * 2), 3.5 if is_bar else (2.6 if opt22_wide else 2.9))
     dx = w_cell / 2.0 - 0.5 * (x1 + x2) * scale
     dy = (h_cell + hdr_h) / 2.0 - 0.5 * (y1 + y2) * scale
 
@@ -143,10 +144,10 @@ def make_vernier_delta_cell(
     gx2 = int(round(x2 * scale + dx)) - 1
     gy2 = int(round(y2 * scale + dy)) - 1
 
-    # OPT-05: 5 / 10 / 15 / 20 / 25 px vernier ticks; OPT-20 extends to ±40px
+    # OPT-22: +-5..+-60px vernier ticks so long tails/weapons are accurately measurable
     tick_offs = (-15, -10, -5, 5, 10, 15) if is_bar else (
-        (-40, -30, -20, -15, -10, -5, 5, 10, 15, 20, 30, 40)
-        if opt20_wide
+        (-60, -50, -40, -30, -20, -15, -10, -5, 5, 10, 15, 20, 30, 40, 50, 60)
+        if opt22_wide
         else (-25, -20, -15, -10, -5, 5, 10, 15, 20, 25)
     )
     for anchor, sign in ((gx1, 1), (gx2, -1)):
@@ -471,8 +472,9 @@ def render_delta_grids_for_boxes(
             )
         return pages
 
-    body_pages = _pack_pages(body_cells, body_entries, "body", cols=8, rows=6)
-    hp_pages = _pack_pages(hp_cells, hp_entries, "hp", cols=7, rows=14)
+    # OPT-22: Low-density 4x3 = 12 body cells/page (replaces blind-spot 48/p!)
+    body_pages = _pack_pages(body_cells, body_entries, "body", cols=4, rows=3)
+    hp_pages = _pack_pages(hp_cells, hp_entries, "hp", cols=5, rows=8)
     elapsed = time.perf_counter() - t0
     finished_utc = utc_now_iso()
 
@@ -876,7 +878,7 @@ def render_m4_stratified_rest_grids(
             is_bar=False,
             neighbor_xyxys=item["neighbor_xyxys"],
             risk_badge=item["badge_str"],
-            cell_size=(216, 220),
+            cell_size=(380, 340),
         )
         t1_cells.append(cell)
         body_entries.append(
@@ -887,7 +889,7 @@ def render_m4_stratified_rest_grids(
                 "cls_name": item["cls_name"],
                 "letter": item["letter"],
                 "side": item["side"],
-                "tier": "tier1_48",
+                "tier": "tier1_12",
                 "xyxy": item["xyxy"],
                 "triggers": item["triggers"],
                 "triplet_path": item["triplet_path"],
@@ -895,7 +897,7 @@ def render_m4_stratified_rest_grids(
         )
     for item in t2_body_items:
         n_idx = len(body_entries)
-        lbl = f"{n_idx} f{item['frame_idx']} [{item['letter']}]{item['cls_name'][:9]}"
+        lbl = f"{n_idx} f{item['frame_idx']} [{item['letter']}]{item['cls_name'][:11]}"
         cell = make_vernier_delta_cell(
             _get_fimg(item["frame_idx"]),
             item["xyxy"],
@@ -903,7 +905,7 @@ def render_m4_stratified_rest_grids(
             is_bar=False,
             neighbor_xyxys=item["neighbor_xyxys"],
             risk_badge="",
-            cell_size=(192, 192),
+            cell_size=(360, 320),
         )
         t2_cells.append(cell)
         body_entries.append(
@@ -914,7 +916,7 @@ def render_m4_stratified_rest_grids(
                 "cls_name": item["cls_name"],
                 "letter": item["letter"],
                 "side": item["side"],
-                "tier": "tier2_80",
+                "tier": "tier2_16",
                 "xyxy": item["xyxy"],
                 "triggers": item["triggers"],
                 "triplet_path": item["triplet_path"],
@@ -986,12 +988,13 @@ def render_m4_stratified_rest_grids(
             pages.append(p_doc)
         return pages
 
-    body_pages_t1 = _pack_tier_pages(t1_cells, "body", cols=8, rows=6, start_page_idx=0, start_n=0, tier_tag="tier1_48")
+    # OPT-22: Low-density body pages (`4x3 = 12/p` high-risk, `4x4 = 16/p` standard — NEVER 48/80!)
+    body_pages_t1 = _pack_tier_pages(t1_cells, "body", cols=4, rows=3, start_page_idx=0, start_n=0, tier_tag="tier1_12")
     body_pages_t2 = _pack_tier_pages(
-        t2_cells, "body", cols=10, rows=8, start_page_idx=len(body_pages_t1), start_n=len(t1_cells), tier_tag="tier2_80"
+        t2_cells, "body", cols=4, rows=4, start_page_idx=len(body_pages_t1), start_n=len(t1_cells), tier_tag="tier2_16"
     )
     body_pages = body_pages_t1 + body_pages_t2
-    hp_pages = _pack_tier_pages(hp_cells, "hp", cols=7, rows=14, start_page_idx=0, start_n=0, tier_tag="hp_m4a")
+    hp_pages = _pack_tier_pages(hp_cells, "hp", cols=5, rows=8, start_page_idx=0, start_n=0, tier_tag="hp_m4a")
 
     elapsed = time.perf_counter() - t0
     finished_utc = utc_now_iso()

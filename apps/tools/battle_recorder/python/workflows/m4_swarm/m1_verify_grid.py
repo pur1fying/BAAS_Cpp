@@ -55,15 +55,15 @@ def make_compare_cell(
     """Render red-old vs cyan-new comparison cell (OPT-18: larger 310x112 HP cells + bright red alarm banner)."""
     ox1, oy1, ox2, oy2 = [int(v) for v in old_xyxy]
     nx1, ny1, nx2, ny2 = [int(v) for v in (new_xyxy if new_xyxy is not None else old_xyxy)]
-    opt20_wide = (not is_bar) and (os.environ.get("BAAS_OPT20_WIDE_PAD", "").strip().lower() in ("1", "true", "yes"))
-    # OPT-18: Larger 310x112 HP cells (40/page); OPT-20: wider body cells with pad_x=48, pad_y=32!
-    w_c, h_c = (310, 112) if is_bar else ((310, 240) if opt20_wide else (172, 176))
-    hdr_h = 18 if is_bar else 16
-    pad_x = 20 if is_bar else (48 if opt20_wide else 14)
-    pad_y = 20 if is_bar else (32 if opt20_wide else 14)
+    opt22_wide = (not is_bar) and (os.environ.get("BAAS_OPT22_WIDE_PAD", "1").strip().lower() not in ("0", "false", "no"))
+    # OPT-18: 310x112 HP cells (40/page); OPT-22: 380x340 wide-pad body cells (`pad_x=68, pad_y=44`, 12/page)!
+    w_c, h_c = (310, 112) if is_bar else ((380, 340) if opt22_wide else (172, 176))
+    hdr_h = 18 if is_bar else (20 if opt22_wide else 16)
+    pad_x = 20 if is_bar else (68 if opt22_wide else 14)
+    pad_y = 20 if is_bar else (44 if opt22_wide else 14)
     lw, rw = min(ox1, nx1), max(ox2, nx2)
     th, bh = min(oy1, ny1), max(oy2, ny2)
-    max_scale = 3.8 if is_bar else (2.15 if opt20_wide else 3.4)
+    max_scale = 3.8 if is_bar else (2.6 if opt22_wide else 3.4)
     scale = min((w_c - 6) / float(max(1, rw - lw + pad_x * 2)), (h_c - hdr_h - 4) / float(max(1, bh - th + pad_y * 2)), max_scale)
     dx = w_c / 2.0 - 0.5 * (lw + rw) * scale
     dy = (h_c + hdr_h) / 2.0 - 0.5 * (th + bh) * scale
@@ -142,8 +142,9 @@ def build_verify_grids(
     alarm_badges_by_kind_n: Optional[Mapping[str, Mapping[int, str]]] = None,
     opt18_alarms_meta: Optional[Mapping[int, Mapping[str, Any]]] = None,
     opt19_alarms_meta: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    blind_body_audit_frac: float = 0.20,
 ) -> Dict[str, Any]:
-    """Render high-density blind verification pages strictly for edited/dropped/OPT-18/OPT-19-alarmed boxes (zero Stage 1 prose!)."""
+    """Render OPT-22 wide-pad blind verification pages for edited/dropped/alarmed boxes + 20% blind ZERO_EDIT body sample."""
     started_utc = utc_now_iso()
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -167,10 +168,28 @@ def build_verify_grids(
         pages_by_kind: Dict[str, List[Dict[str, Any]]] = {}
         entries_by_kind: Dict[str, List[Dict[str, Any]]] = {}
 
-        # OPT-18: Cap verify_hp density at 5x8 = 40 cells/page (down from 8x15 = 120) for razor-sharp edge legibility!
-        for kind, edit_key, cols, rows in (("body", "body_edits", 10, 8), ("hp", "hp_edits", 5, 8)):
+        # OPT-22: Low-density 4x3 = 12 body cells/page (replaces 80/p blind spot!); OPT-18: 5x8 = 40 HP cells/page!
+        for kind, edit_key, cols, rows in (("body", "body_edits", 4, 3), ("hp", "hp_edits", 5, 8)):
             src_entries = {int(e["n"]): e for e in (d_idx.get(f"{kind}_entries") or ())}
             edits_raw = list(d_eds.get(edit_key) or ())
+            # OPT-22 ZERO_EDIT blind injection: randomly sample `blind_body_audit_frac` of untouched body entries
+            if kind == "body" and blind_body_audit_frac > 0.0 and src_entries:
+                import random as _rand
+
+                edited_ns = {
+                    int(ed["n"]) if isinstance(ed, Mapping) else int(ed[0])
+                    for ed in edits_raw
+                }
+                untouched_ns = sorted(n for n in src_entries.keys() if n not in edited_ns)
+                if untouched_ns:
+                    rng = _rand.Random(f"opt22_m4_blind:{sample_id}")
+                    k_blind = max(1, int(round(len(untouched_ns) * blind_body_audit_frac)))
+                    for bn in sorted(rng.sample(untouched_ns, min(k_blind, len(untouched_ns)))):
+                        edits_raw.append([bn, 0, 0, 0, 0, "OPT22_BLIND_CHK"])
+                        k_badges_mut = dict(badges_map.get(kind) or {})
+                        if bn not in k_badges_mut:
+                            k_badges_mut[bn] = "CHK"
+                        badges_map = {**badges_map, kind: k_badges_mut}
             k_badges = badges_map.get(kind) or {}
             v_entries: List[Dict[str, Any]] = []
             cells: List[np.ndarray] = []
