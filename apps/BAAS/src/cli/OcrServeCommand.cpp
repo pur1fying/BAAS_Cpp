@@ -13,14 +13,21 @@
 #include <unistd.h>
 #endif
 
-#include "BAASLogger.h"
 #include "RuntimePaths.h"
 #include "cli/ProcessControl.h"
 #include "cli/RuntimeInstanceLock.h"
+#include "log/BAASLogSystem.h"
+#include "log/BAASModuleLogger.h"
 #include "module/auto_fight/workflow/AuthoringHash.h"
 #include "ocr_server/OcrServer.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("cli.ocr.serve");
+
+} // namespace
 
 int run_ocr_serve(const CliRequest& request)
 {
@@ -46,9 +53,23 @@ int run_ocr_serve(const CliRequest& request)
     if ((mode != "stderr" && mode != "file" && mode != "null") || (format != "text" && format != "json")) {
         throw std::invalid_argument("Invalid logging option");
     }
-    BAASLogger::set_format(format == "json" ? LogFormat::JSONL : LogFormat::TEXT, "ocr", "");
-    BAASLogger::set_global_mode(mode == "null" ? LoggerMode::NULL_SINK :
-                                mode == "file" ? LoggerMode::FILE_ONLY : LoggerMode::STDERR_ONLY);
+    BAASLogConfig log_cfg;
+    log_cfg.role = "ocr";
+    log_cfg.stderr_format = (format == "json") ? BAASLogFormat::JSONL : BAASLogFormat::TEXT;
+    log_cfg.file_format = log_cfg.stderr_format;
+    if (mode == "null") {
+        log_cfg.mode = BAASLogMode::NULL_SINK;
+    } else if (mode == "file") {
+        log_cfg.mode = BAASLogMode::FILE_ONLY;
+        log_cfg.log_dir = RuntimePaths::from_project_dir(config.project_dir).output_dir;
+    } else {
+        log_cfg.mode = BAASLogMode::STDERR_ONLY;
+    }
+    if (!config.token.empty()) {
+        log_cfg.redact_secrets.push_back(config.token);
+    }
+    BAASLogSystem::init(log_cfg);
+
     const auto id = sha256_hex(path_to_utf8(config.project_dir));
     const auto file = request.options.contains("--runtime-file")
             ? utf8_to_path(request.value("--runtime-file"))
@@ -59,8 +80,8 @@ int run_ocr_serve(const CliRequest& request)
     config.generation = random_ipc_token().substr(0, 24);
     OcrServer server(config);
     const int port = server.start();
-    const auto log = BAASLogger::getGlobalLogger();
-    log->BAASInfo("OCR server ready");
+    const std::string ready_host = config.host == "localhost" ? "127.0.0.1" : config.host;
+    BAAS_LOG_INFO(kLog, "ocr_server.ready", "host", ready_host, "port", port);
 #ifdef _WIN32
     const auto pid = GetCurrentProcessId();
 #else
@@ -71,7 +92,7 @@ int run_ocr_serve(const CliRequest& request)
     ready["role"] = "ocr_serve";
     ready["pid"] = pid;
     ready["instance_id"] = id;
-    ready["host"] = config.host == "localhost" ? "127.0.0.1" : config.host;
+    ready["host"] = ready_host;
     ready["port"] = port;
     ready["url"] = std::string("http://") + (config.host == "::1" ? "[::1]" : "127.0.0.1")
             + ":" + std::to_string(port);
@@ -86,8 +107,8 @@ int run_ocr_serve(const CliRequest& request)
     control.wait();
     const bool healthy = server.running();
     server.stop();
-    log->BAASInfo("OCR server stopped");
-    log->flush();
+    BAAS_LOG_INFO(kLog, "ocr_server.stopped");
+    BAASLogSystem::flush();
     return healthy ? 0 : 1;
 }
 

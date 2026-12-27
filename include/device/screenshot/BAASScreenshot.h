@@ -22,7 +22,6 @@ public:
 
     BAASScreenshot(
             std::unique_ptr<BaseScreenshot> custom_backend,
-            BAASLogger* explicit_logger = nullptr,
             double interval = 0.3
     );
 
@@ -84,7 +83,6 @@ private:
     std::unique_ptr<BaseScreenshot> screenshot_instance;
     std::string screenshot_method;
     BAASConnection* connection = nullptr;
-    BAASLogger* logger = nullptr;
     int interval = 300;
     long long last_screenshot_time = 0;
     bool exited_ = true;

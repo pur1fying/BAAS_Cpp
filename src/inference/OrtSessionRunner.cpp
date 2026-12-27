@@ -7,9 +7,15 @@
 #endif
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("inference.ort");
+
+} // namespace
 
 const Ort::Env& shared_ort_env()
 {
@@ -50,18 +56,18 @@ void OrtSessionRunner::load_session(
         cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchDefault;
         cuda_options.do_copy_in_default_stream = 1;
         session_options.AppendExecutionProvider_CUDA(cuda_options);
-        if (BAASGlobalLogger != nullptr && !config.component_tag.empty()) {
-            BAASGlobalLogger->BAASInfo(config.component_tag + " try to use GPU " + std::to_string(config.gpu_id));
+        if (!config.component_tag.empty()) {
+            BAAS_LOG_INFO(kLog, "ort.provider_gpu", "component", config.component_tag, "gpu_id", config.gpu_id);
         }
-    } else if (BAASGlobalLogger != nullptr && !config.component_tag.empty()) {
-        BAASGlobalLogger->BAASInfo(config.component_tag + " use CPU.");
+    } else if (!config.component_tag.empty()) {
+        BAAS_LOG_INFO(kLog, "ort.provider_cpu", "component", config.component_tag);
     }
 #else
-    if (config.gpu_id >= 0 && BAASGlobalLogger != nullptr && !config.component_tag.empty()) {
-        BAASGlobalLogger->BAASWarn(config.component_tag + " not support GPU.");
+    if (config.gpu_id >= 0 && !config.component_tag.empty()) {
+        BAAS_LOG_WARN(kLog, "ort.gpu_unsupported", "component", config.component_tag, "gpu_id", config.gpu_id);
     }
-    if (BAASGlobalLogger != nullptr && !config.component_tag.empty()) {
-        BAASGlobalLogger->BAASInfo(config.component_tag + " use CPU.");
+    if (!config.component_tag.empty()) {
+        BAAS_LOG_INFO(kLog, "ort.provider_cpu", "component", config.component_tag);
     }
 #endif
 

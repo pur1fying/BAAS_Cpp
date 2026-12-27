@@ -13,10 +13,7 @@ BAAS_NAMESPACE_BEGIN
 
 class AccelerationPhaseUpdater : public BaseDataUpdater {
 public:
-    AccelerationPhaseUpdater(
-            BAASLogger* logger,
-            const FeatureContext& cost_ctx
-    );
+    explicit AccelerationPhaseUpdater(const FeatureContext& cost_ctx);
 
     UpdaterResult update(const UpdaterRoundRequest& req) override;
 

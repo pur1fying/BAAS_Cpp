@@ -3,9 +3,16 @@
 #include <optional>
 
 #include "BAASExceptions.h"
+#include "log/BAASModuleLogger.h"
 #include "module/auto_fight/workflow/ActionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("autofight.action.auto");
+
+} // namespace
 
 auto_handler::auto_handler(
         BattleActionContext& ctx,
@@ -28,9 +35,7 @@ bool auto_handler::execute()
         case AutoOp::OPPOSITE: {
             const std::optional<bool> auto_state = _get_fight_auto_state();
             if (!auto_state.has_value()) {
-                if (logger) {
-                    logger->BAASError("auto_handler failed to detect auto state.");
-                }
+                BAAS_LOG_ERROR(kLog, "auto_state_detect_failed");
                 return false;
             }
             if (auto_state.value()) {

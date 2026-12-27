@@ -18,7 +18,6 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
-#include "BAASLogger.h"
 #include "BattleFrameRecorder.h"
 #include "McapDatasetTools.h"
 #include "McapRos2Writer.h"
@@ -189,7 +188,6 @@ void test_ros2_cdr1_encoder_roundtrip_and_alignment()
 void test_mcap_session_dedup_mmap_and_ros2_reader()
 {
     ScopedTempDir tmp("mcap_session");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_mcap_session");
 
     // Emit duplicate pairs: 0, 0, 1, 1, 2, 2, ...
     auto backend = std::make_unique<SyntheticBackend>(
@@ -201,7 +199,7 @@ void test_mcap_session_dedup_mmap_and_ros2_reader()
                 return make_pattern_frame(pool, cpool, idx / 2, 1280, 720, c, static_cast<std::uint8_t>(c + 3), c);
             }
     );
-    baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+    baas::BAASScreenshot ss(std::move(backend), 0.0);
 
     baas::BattleRecordConfig cfg;
     cfg.dataset_root = tmp.path;
@@ -324,7 +322,6 @@ void test_mcap_session_dedup_mmap_and_ros2_reader()
 void test_mcap_multichunk_and_still()
 {
     ScopedTempDir tmp("mcap_multichunk");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_mcap_multichunk");
 
     // Force multiple chunks by setting 512 KiB chunk size and writing high-entropy 720p frames.
     const std::filesystem::path mcap_path = tmp.path / "multi_0.mcap";
@@ -407,7 +404,6 @@ void test_mcap_multichunk_and_still()
 void test_pack_png_sample_to_mcap_bit_exact()
 {
     ScopedTempDir tmp("pack_png");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_pack");
 
     auto backend = std::make_unique<SyntheticBackend>(
             [](std::uint64_t idx,
@@ -418,7 +414,7 @@ void test_pack_png_sample_to_mcap_bit_exact()
                 return make_pattern_frame(pool, cpool, idx, 1280, 720, c, 40, 80);
             }
     );
-    baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+    baas::BAASScreenshot ss(std::move(backend), 0.0);
 
     // 1. Record a legacy PNG+NPY+JSON still sample.
     baas::BattleRecordConfig cfg;

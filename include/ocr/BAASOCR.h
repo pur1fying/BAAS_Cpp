@@ -12,7 +12,6 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 
-#include "BAASLogger.h"
 #include "ThreadPool.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
@@ -73,7 +72,6 @@ public:
             const std::string& language,
             const cv::Mat& img,
             OcrResult& result,
-            BAASLogger* logger = nullptr,
             const std::string& candidates = std::string()
     ) const;
 
@@ -82,7 +80,6 @@ public:
             const cv::Mat& img,
             TextLine& result,
             const std::string& log_content = "",
-            BAASLogger* logger = nullptr,
             const std::string& candidates = std::string()
     ) const;
 

@@ -4,7 +4,6 @@
 #include <map>
 #include <string>
 
-#include "BAASLogger.h"
 #include "core_defines.h"
 #include "module/auto_fight/BattleSnapshot.h"
 #include "procedure/ProcedureContext.h"
@@ -16,8 +15,6 @@ public:
     using NameIndexMap = std::map<std::string, int>;
 
     virtual ~BattleActionContext() = default;
-
-    [[nodiscard]] virtual BAASLogger* logger() const noexcept = 0;
 
     [[nodiscard]] virtual const NameIndexMap& skill_name_indices() const noexcept = 0;
 
@@ -61,7 +58,6 @@ public:
 
 protected:
     BattleActionContext& ctx;
-    BAASLogger* logger = nullptr;
     std::string desc;
 };
 

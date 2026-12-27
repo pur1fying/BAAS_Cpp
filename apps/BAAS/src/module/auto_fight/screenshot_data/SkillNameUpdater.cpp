@@ -10,24 +10,28 @@
 #include <opencv2/imgproc.hpp>
 
 #include "config/BAASStaticConfig.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-SkillNameUpdater::SkillNameUpdater(
-        BAASLogger* logger,
-        BattleCatalog& catalog
-)
-    : BaseDataUpdater(logger),
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.skill_name");
+
+} // namespace
+
+SkillNameUpdater::SkillNameUpdater(BattleCatalog& catalog)
+    : BaseDataUpdater(),
       catalog_(catalog)
 {
     each_skill_match_template_region = static_config->get<std::vector<BAASRectangle>>(
             "/BAAS/auto_fight/Skill/slot/match_template_regions"
     );
     if (static_cast<int>(each_skill_match_template_region.size()) != catalog.slot_count) {
-        if (this->logger) {
-            this->logger->BAASError("SkillNameUpdater: each_skill_match_template_region size not match");
-        }
+        BAAS_LOG_ERROR(kLog, "slot_region_count_mismatch",
+                "region_count", each_skill_match_template_region.size(),
+                "slot_count", catalog.slot_count);
         return;
     }
     _threshold = static_config->getDouble("/BAAS/auto_fight/Skill/threshold");
@@ -150,20 +154,19 @@ std::string SkillNameUpdater::data_name() const
 
 void SkillNameUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
-    logger->sub_title("Slot Skill Name State");
-    for (const auto& skill : snapshot.skills) {
+    for (std::size_t i = 0; i < snapshot.skills.size(); ++i) {
+        const auto& skill = snapshot.skills[i];
         if (!skill.index.has_value()) {
-            logger->BAASInfo("[ No Value ]");
+            BAAS_LOG_TRACE(kLog, "snapshot.slot", "slot", i, "skill", "unknown");
             continue;
         }
-        if (skill.is_active.value()) {
-            logger->BAASInfo("[  Active  ] " + catalog_.all_possible_skills[skill.index.value()].name);
-        } else {
-            logger->BAASInfo("[ InActive ] " + catalog_.all_possible_skills[skill.index.value()].name);
-        }
+        BAAS_LOG_TRACE(kLog, "snapshot.slot",
+                "slot", i,
+                "skill", catalog_.all_possible_skills[skill.index.value()].name,
+                "active", skill.is_active.value_or(false));
     }
 }
 

@@ -5,7 +5,6 @@
 #include <optional>
 #include <string>
 
-#include "BAASLogger.h"
 #include "BAASTypes.h"
 #include "feature/FeatureContext.h"
 #include "utils/BAASChronoUtil.h"
@@ -59,11 +58,6 @@ public:
             double post_wait,
             const std::string& description
     ) = 0;
-
-    [[nodiscard]] virtual BAASLogger* logger() const noexcept
-    {
-        return BAASGlobalLogger;
-    }
 
     [[nodiscard]] virtual bool show_compare_log() const noexcept
     {

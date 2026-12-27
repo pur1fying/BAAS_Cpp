@@ -6,6 +6,9 @@
 #if defined(OPENCV_ALL_HPP) || defined(OPENCV_CORE_HPP) || defined(CV_VERSION)
 #error "BAASConfig headers must not transitively include OpenCV!"
 #endif
+#if defined(SPDLOG_VERSION) || defined(SPDLOG_H)
+#error "BAASConfig headers must not transitively include spdlog!"
+#endif
 
 #include <array>
 #include <atomic>
@@ -26,9 +29,10 @@
 #include "BAASExceptions.h"
 #include "BAASExternalIPC.h"
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "RuntimePaths.h"
 #include "ThreadPool.h"
+#include "log/BAASLogSystem.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASRandomUtil.h"
 
 namespace {
@@ -168,27 +172,31 @@ void test_logger_null_and_stderr_modes_create_no_output_dir()
     ScopedCurrentPath cwd_guard(temp_dir.path());
 
     baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(temp_dir.path()));
-    baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
 
-    baas::BAASLogger* global_log = baas::GlobalLogger::getGlobalLogger();
-    REQUIRE(global_log != nullptr, "getGlobalLogger must return non-null logger");
-    REQUIRE(global_log == baas::BAASGlobalLogger, "BAASGlobalLogger must alias unified BAASLogger");
-    REQUIRE(global_log->mode() == baas::LoggerMode::NULL_SINK, "Global logger mode must be NULL_SINK");
+    const auto probe_log = baas::baas_get_logger("test.infra");
+    {
+        baas::BAASLogConfig null_cfg;
+        null_cfg.mode = baas::BAASLogMode::NULL_SINK;
+        null_cfg.role = "test";
+        baas::BAASLogSystemGuard guard(null_cfg);
+        REQUIRE(baas::BAASLogSystem::is_initialized(), "BAASLogSystem must report initialized in NULL_SINK mode");
+        BAAS_LOG_INFO(probe_log, "suppressed.info", "path", temp_dir.path());
+        BAAS_LOG_WARN(probe_log, "suppressed.warn");
+        BAAS_LOG_ERROR(probe_log, "suppressed.error");
+        baas::BAASLogSystem::flush();
+    }
 
-    global_log->BAASInfo("suppressed info");
-    global_log->BAASWarn("suppressed warn");
-    global_log->BAASError("suppressed error");
-    global_log->hr(std::string(120, 'X'));
-    global_log->sub_title("unit_test_subtitle");
-    global_log->Path(temp_dir.path());
-
-    baas::BAASLogger* sub_log = baas::BAASLogger::get("profile_alpha");
-    REQUIRE(sub_log != nullptr, "Named logger must be non-null");
-    sub_log->BAASInfo("named suppressed info");
-
-    baas::BAASLogger stderr_log(baas::LoggerMode::STDERR_ONLY, "stderr_probe");
-    stderr_log.set_enable(0b00);
-    stderr_log.BAASInfo("muted stderr probe");
+    {
+        baas::BAASLogConfig stderr_cfg;
+        stderr_cfg.mode = baas::BAASLogMode::STDERR_ONLY;
+        stderr_cfg.stderr_format = baas::BAASLogFormat::TEXT;
+        stderr_cfg.default_level = baas::BAASLogLevel::OFF;
+        stderr_cfg.stderr_level = baas::BAASLogLevel::OFF;
+        stderr_cfg.role = "stderr_probe";
+        baas::BAASLogSystemGuard guard(stderr_cfg);
+        BAAS_LOG_INFO(probe_log, "muted.stderr_probe");
+        baas::BAASLogSystem::flush();
+    }
 
     REQUIRE(
             !std::filesystem::exists(temp_dir.path() / "output"),
@@ -200,8 +208,6 @@ void test_baas_config_remove_replace_types_and_parse_errors()
 {
     ScopedTempDir temp_dir("baas_config_test");
     baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(temp_dir.path()));
-    baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
-    baas::GlobalLogger::getGlobalLogger();
 
     // 1. Deep remove() preserves sibling keys, parent objects, and sibling branches.
     nlohmann::json initial = {
@@ -219,7 +225,7 @@ void test_baas_config_remove_replace_types_and_parse_errors()
         }},
         {"arr", {10, 20, 30}}
     };
-    baas::BAASConfig cfg(initial, baas::BAASGlobalLogger);
+    baas::BAASConfig cfg(initial);
 
     cfg.remove("/emulator/nested/drop_me");
     REQUIRE(!cfg.contains("/emulator/nested/drop_me"), "Removed deep key must be absent");
@@ -348,7 +354,7 @@ void test_baas_config_remove_replace_types_and_parse_errors()
     REQUIRE_THROWS(
             baas::ValueError,
             [&]() {
-                baas::BAASConfig broken(broken_file, baas::BAASGlobalLogger, false);
+                baas::BAASConfig broken(broken_file, false);
                 (void)broken;
             },
             "malformed JSON file parse"
@@ -357,9 +363,6 @@ void test_baas_config_remove_replace_types_and_parse_errors()
 
 void test_concurrent_config_update()
 {
-    baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
-    baas::GlobalLogger::getGlobalLogger();
-
     const nlohmann::json template_json = {
         {"name", "default"},
         {"emulator", {
@@ -376,8 +379,8 @@ void test_concurrent_config_update()
         {"/emulator/old_serial", "/emulator/serial"}
     };
 
-    const baas::BAASUserConfig shared_template(template_json, baas::BAASGlobalLogger);
-    const baas::BAASConfig shared_renames(rename_json, baas::BAASGlobalLogger);
+    const baas::BAASUserConfig shared_template(template_json);
+    const baas::BAASConfig shared_renames(rename_json);
     baas::config_template = &shared_template;
     baas::config_name_change = &shared_renames;
 
@@ -401,7 +404,7 @@ void test_concurrent_config_update()
                             {"stale_flag", true}
                         }}
                     };
-                    baas::BAASUserConfig user_cfg(user_json, baas::BAASGlobalLogger);
+                    baas::BAASUserConfig user_cfg(user_json);
                     user_cfg.update_name();
                     user_cfg.config_update();
 
@@ -635,11 +638,11 @@ int main()
         test_concurrent_config_update();
         test_thread_pool_rapid_submit_and_shutdown();
         test_external_ipc_shm_roundtrip_and_error_safety();
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::cout << "InfraAndConfigTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& ex) {
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::cerr << "InfraAndConfigTest FAILED: " << ex.what() << '\n';
         return 1;
     }

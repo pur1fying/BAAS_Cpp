@@ -6,14 +6,18 @@
 #include <vector>
 
 #include "BAASExceptions.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
 
-AutoStateUpdater::AutoStateUpdater(
-        BAASLogger* logger,
-        const FeatureContext& cost_ctx
-)
-    : BaseDataUpdater(logger),
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.auto_state");
+
+} // namespace
+
+AutoStateUpdater::AutoStateUpdater(const FeatureContext& cost_ctx)
+    : BaseDataUpdater(),
       _time_cost(0.0)
 {
     const std::vector<std::string> feature_names = {
@@ -24,9 +28,7 @@ AutoStateUpdater::AutoStateUpdater(
     };
     for (const auto& feature_name : feature_names) {
         if (!BAASFeature::contains(feature_name)) {
-            if (this->logger) {
-                this->logger->BAASError("AutoStateUpdater Required Feature [ " + feature_name + " ] not exist.");
-            }
+            BAAS_LOG_ERROR(kLog, "required_feature_missing", "feature", feature_name);
             throw ValueError("Required Feature [ " + feature_name + " ] not exist.");
         }
         const BaseFeature& feature = BAASFeature::get_feature(feature_name);
@@ -42,9 +44,7 @@ UpdaterResult AutoStateUpdater::update(const UpdaterRoundRequest& req)
     for (std::size_t i = 0; i < auto_features.size(); ++i) {
         const BaseFeature& feature = auto_features[i].get();
         if (feature.appear(ctx, match_output)) {
-            if (logger) {
-                logger->BAASInfo(feature.get_name() + "  matched");
-            }
+            BAAS_LOG_TRACE(kLog, "feature_matched", "feature", feature.get_name());
             return AutoStateUpdateResult{i != 0};
         }
     }
@@ -63,15 +63,13 @@ std::string AutoStateUpdater::data_name() const
 
 void AutoStateUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
     if (!snapshot.auto_state.has_value()) {
-        logger->BAASInfo("Auto      : [  UnKnown ]");
-    } else if (snapshot.auto_state.value()) {
-        logger->BAASInfo("Auto      : [    On    ]");
+        BAAS_LOG_TRACE(kLog, "snapshot", "auto_state", "unknown");
     } else {
-        logger->BAASInfo("Auto      : [    OFF   ]");
+        BAAS_LOG_TRACE(kLog, "snapshot", "auto_state", snapshot.auto_state.value());
     }
 }
 

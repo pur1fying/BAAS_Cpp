@@ -7,10 +7,17 @@
 #include <vector>
 
 #include "BAASGlobals.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASStringUtil.h"
 #include "utils/BAASSystemUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.ldopengl");
+
+} // namespace
 
 std::mutex BAASLdopengl::connections_mutex;
 std::map<int, std::shared_ptr<BAASLdopengl>> BAASLdopengl::connections;
@@ -29,16 +36,14 @@ std::shared_ptr<BAASLdopengl> BAASLdopengl::get_instance(BAASConnection* connect
 }
 
 BAASLdopengl::BAASLdopengl(const std::string& installPath)
-    : logger(BAASGlobalLogger),
-      ldplayer_install_path(installPath),
+    : ldplayer_install_path(installPath),
       serial("127.0.0.1:5555")
 {
     init_dll();
 }
 
 BAASLdopengl::BAASLdopengl(BAASConnection* connection)
-    : logger(connection->get_logger()),
-      ldplayer_install_path(connection->emulator_folder_path()),
+    : ldplayer_install_path(connection->emulator_folder_path()),
       serial(connection->get_serial())
 {
     init_dll();
@@ -66,22 +71,16 @@ BAASLdopengl::~BAASLdopengl()
 void BAASLdopengl::detect_ldplayer_instance()
 {
     instance_id = BAASConnectionAttr::LDPlayer_serial2instance_id(serial);
-    if (logger != nullptr) {
-        logger->BAASInfo("LDPlayer instance id : " + std::to_string(instance_id));
-    }
+    BAAS_LOG_INFO(kLog, "ldopengl.detect_instance", "instance_id", instance_id);
 
     if (instance_id == -1) {
-        if (logger != nullptr) {
-            logger->BAASError("Invalid LDPlayer serial");
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.invalid_serial", "serial", serial);
         throw LDOpenGLError("serial not valid");
     }
 
     const std::filesystem::path console_exe = std::filesystem::path(ldplayer_install_path) / "ldconsole.exe";
     if (!std::filesystem::exists(console_exe)) {
-        if (logger != nullptr) {
-            logger->BAASError("ldconsole.exe not found in " + ldplayer_install_path);
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.ldconsole_missing", "install_path", ldplayer_install_path);
         throw LDOpenGLError("ldconsole.exe not found");
     }
 
@@ -116,22 +115,25 @@ void BAASLdopengl::detect_ldplayer_instance()
             emu_info.dpi = static_cast<unsigned int>(std::stoul(fields[9]));
 
             resolution = {static_cast<int>(emu_info.height), static_cast<int>(emu_info.width)};
-            if (logger != nullptr) {
-                logger->BAASInfo("LDPlayer instance found : " + std::to_string(emu_info.index));
-                logger->BAASInfo(
-                        "Resolution : " + std::to_string(emu_info.width) + "x" + std::to_string(emu_info.height)
-                );
-                logger->BAASInfo("PID : " + std::to_string(emu_info.playerPid));
-            }
+            BAAS_LOG_INFO(
+                    kLog,
+                    "ldopengl.instance_found",
+                    "index",
+                    emu_info.index,
+                    "width",
+                    emu_info.width,
+                    "height",
+                    emu_info.height,
+                    "pid",
+                    static_cast<std::uint64_t>(emu_info.playerPid)
+            );
             return;
         } catch (const std::exception&) {
             continue;
         }
     }
 
-    if (logger != nullptr) {
-        logger->BAASError("LDPlayer instance [" + std::to_string(instance_id) + "] not found");
-    }
+    BAAS_LOG_ERROR(kLog, "ldopengl.instance_not_found", "instance_id", instance_id);
     throw LDOpenGLError("LDPlayer instance not found");
 }
 
@@ -139,17 +141,12 @@ void BAASLdopengl::init_dll()
 {
     const std::filesystem::path dll_path = std::filesystem::path(ldplayer_install_path) / "ldopengl64.dll";
     if (!std::filesystem::exists(dll_path)) {
-        if (logger != nullptr) {
-            logger->BAASError("ldopengl64.dll not found in " + ldplayer_install_path);
-            logger->BAASInfo("ldopengl requires LDPlayer >= 9.0.75, please check your version");
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.dll_missing", "install_path", ldplayer_install_path);
         throw LDOpenGLError("ldopengl64.dll not found");
     }
     hDllInst = LoadLibraryW(dll_path.c_str());
     if (hDllInst == nullptr) {
-        if (logger != nullptr) {
-            logger->BAASError("dll exists but LoadLibrary failed");
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.load_library_failed", "path", dll_path);
         throw LDOpenGLError("Load ldopengl64.dll failed");
     }
     createShotInstance = reinterpret_cast<CreateShotInstance>(
@@ -158,9 +155,7 @@ void BAASLdopengl::init_dll()
     if (createShotInstance == nullptr) {
         FreeLibrary(hDllInst);
         hDllInst = nullptr;
-        if (logger != nullptr) {
-            logger->BAASError("GetProcAddress failed");
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.get_proc_address_failed", "symbol", "CreateScreenShotInstance");
         throw LDOpenGLError("GetProcAddress failed");
     }
 }
@@ -178,9 +173,7 @@ void BAASLdopengl::screenshot(cv::Mat& image)
 {
     void* ptr = shot_instance != nullptr ? shot_instance->cap() : nullptr;
     if (ptr == nullptr) {
-        if (logger != nullptr) {
-            logger->BAASError("LDOpenGL screenshot failed");
-        }
+        BAAS_LOG_ERROR(kLog, "ldopengl.screenshot_failed");
         throw LDOpenGLError("screenshot failed");
     }
 

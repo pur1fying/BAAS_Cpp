@@ -426,11 +426,11 @@ void OcrServer::dispatch(const httplib::Request& request, httplib::Response& res
     Json output;
     if (route == "/ocr_for_single_line") {
         TextLine line;
-        engine.ocr_for_single_line(lang, image, line, "", nullptr, candidates);
+        engine.ocr_for_single_line(lang, image, line, "", candidates);
         output = {{"text", line.text}, {"char_scores", line.charScores}, {"ocr_time", line.time}};
     } else if (route == "/ocr") {
         OcrResult result;
-        engine.ocr(lang, image, result, nullptr, candidates);
+        engine.ocr(lang, image, result, candidates);
         BAASOCR::ocrResult2json(result, output, static_cast<std::uint8_t>(option(body, "ret_options", 7, 0, 255)));
     } else {
         std::vector<TextBox> boxes;

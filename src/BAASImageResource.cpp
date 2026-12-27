@@ -4,11 +4,17 @@
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "config/BAASConfig.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("resource.image");
+
+} // namespace
 
 BAASImageResource* BAASImageResource::instance = nullptr;
 
@@ -126,17 +132,26 @@ void BAASImageResource::clear()
 
 void BAASImageResource::show() const
 {
-    if (BAASGlobalLogger == nullptr) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
     std::shared_lock<std::shared_mutex> lock(resource_mutex);
-    BAASGlobalLogger->hr("List All Loaded Image Resource");
+    BAAS_LOG_DEBUG(kLog, "resource.image.list_start", "count", images.size());
     for (const auto& [key, item] : images) {
-        BAASGlobalLogger->BAASInfo("[ " + key + " ]");
-        BAASGlobalLogger->BAASInfo("Resolution : " + item.get_size());
-        BAASGlobalLogger->BAASInfo("Region     : " + item.region.to_string());
-        BAASGlobalLogger->BAASInfo("Direction  : " + std::to_string(item.direction));
-        BAASGlobalLogger->BAASInfo("Mean RGB   : " + item.get_mean_rgb());
+        BAAS_LOG_DEBUG(
+                kLog,
+                "resource.image.entry",
+                "key",
+                key,
+                "resolution",
+                item.get_size(),
+                "region",
+                item.region.to_string(),
+                "direction",
+                static_cast<int>(item.direction),
+                "mean_rgb",
+                item.get_mean_rgb()
+        );
     }
 }
 
@@ -201,11 +216,7 @@ void BAASImageResource::load_shared()
         }
     }
 
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo(
-                "Image Resource [ shared ] loaded [ " + std::to_string(total_loaded) + " ] images"
-        );
-    }
+    BAAS_LOG_INFO(kLog, "resource.image.shared_loaded", "count", total_loaded);
 }
 
 void BAASImageResource::load(
@@ -214,20 +225,12 @@ void BAASImageResource::load(
 )
 {
     load_shared();
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo(
-                "Load Image Resource Server : [ " + server + " ] Language : [ " + language + " ]"
-        );
-    }
+    BAAS_LOG_INFO(kLog, "resource.image.load_start", "server", server, "language", language);
     const std::string resource_load_checker = resource_pointer(server, language, "", "");
     {
         std::unique_lock<std::shared_mutex> lock(resource_mutex);
         if (images.find(resource_load_checker) != images.end()) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASInfo(
-                        "Image Resource [ " + server + " ] [ " + language + " ] already loaded"
-                );
-            }
+            BAAS_LOG_DEBUG(kLog, "resource.image.already_loaded", "server", server, "language", language);
             return;
         }
         images.emplace(resource_load_checker, BAASImage());
@@ -236,11 +239,7 @@ void BAASImageResource::load(
     std::filesystem::path info_path;
     resource_path(server, language, "image_info", info_path);
     if (!std::filesystem::exists(info_path)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo(
-                    "Image Resource [ " + server + " ] [ " + language + " ] has no localized overrides; using shared"
-            );
-        }
+        BAAS_LOG_INFO(kLog, "resource.image.using_shared_only", "server", server, "language", language);
         return;
     }
 
@@ -251,12 +250,16 @@ void BAASImageResource::load(
         }
     }
 
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo(
-                "Image Resource [ " + server + " ] [ " + language + " ] loaded [ " +
-                std::to_string(total_loaded) + " ] images"
-        );
-    }
+    BAAS_LOG_INFO(
+            kLog,
+            "resource.image.loaded",
+            "server",
+            server,
+            "language",
+            language,
+            "count",
+            total_loaded
+    );
 }
 
 bool BAASImageResource::is_loaded(
@@ -293,7 +296,7 @@ int BAASImageResource::load_from_json_root(
 )
 {
     int successfully_loaded_cnt = 0;
-    BAASConfig info(json_path, BAASGlobalLogger);
+    BAASConfig info(json_path, false);
     std::string group = info.getString("group");
     std::string rel_path = info.getString("path");
     std::string json_ptr = "/image";
@@ -308,12 +311,7 @@ int BAASImageResource::load_from_json_root(
         std::filesystem::path image_path = group_path / (name + ".png");
         const std::string full_key = key_prefix + group + "." + name;
         if (!BAASImageUtil::load(image_path, image.image)) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError(
-                        "Image [ " + full_key + " ] load failed, reason : not exist or broken"
-                );
-                BAASGlobalLogger->Path(image_path);
-            }
+            BAAS_LOG_ERROR(kLog, "resource.image.load_failed", "key", full_key, "path", image_path);
             continue;
         }
         if (!check_shape(image, log_scope, "", group, name)) {
@@ -358,17 +356,20 @@ bool BAASImageResource::check_shape(
     const int h_true = image.image.rows;
     const int w_true = image.image.cols;
     if (h_record != h_true || w_record != w_true) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError(
-                    "Image [ " + resource_pointer(server, language, group, name) + " ] shape not match"
-            );
-            BAASGlobalLogger->BAASError(
-                    "Recorded Shape : [ " + std::to_string(h_record) + "x" + std::to_string(w_record) + " ]"
-            );
-            BAASGlobalLogger->BAASError(
-                    "True Shape : [ " + std::to_string(h_true) + "x" + std::to_string(w_true) + " ]"
-            );
-        }
+        BAAS_LOG_ERROR(
+                kLog,
+                "resource.image.shape_mismatch",
+                "key",
+                resource_pointer(server, language, group, name),
+                "recorded_h",
+                h_record,
+                "recorded_w",
+                w_record,
+                "actual_h",
+                h_true,
+                "actual_w",
+                w_true
+        );
         return false;
     }
     return true;

@@ -15,12 +15,15 @@
 #include "BAASGlobals.h"
 #include "config/BAASGlobalSetting.h"
 #include "config/BAASStaticConfig.h"
+#include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("ocr.core");
 
 std::size_t utf8_sequence_length(unsigned char lead) noexcept
 {
@@ -102,19 +105,14 @@ void BAASOCR::update_valid_languages()
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     valid_languages_.clear();
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("OCR Valid Languages");
-    }
     if (static_config == nullptr) {
         return;
     }
     const auto j = static_config->get<nlohmann::json>("/ocr_model_name", nlohmann::json::object());
     for (const auto& item : j.items()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo(item.key());
-        }
         valid_languages_.push_back(item.key());
     }
+    BAAS_LOG_DEBUG(kLog, "ocr.valid_languages_updated", "count", valid_languages_.size());
 }
 
 bool BAASOCR::is_valid_language(const std::string& language) const
@@ -148,16 +146,12 @@ int BAASOCR::init_single_locked(
 )
 {
     if (ocr_map_.find(language) != ocr_map_.end()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo("Ocr [ " + language + " ] already inited");
-        }
+        BAAS_LOG_INFO(kLog, "ocr.already_inited", "lang", language);
         return 2;
     }
 
     if (std::find(valid_languages_.begin(), valid_languages_.end(), language) == valid_languages_.end()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Invalid language : " + language);
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.invalid_language", "lang", language);
         return 0;
     }
 
@@ -170,16 +164,24 @@ int BAASOCR::init_single_locked(
     const std::string rec = static_config->getString(key + "rec", "");
     const std::string dict = static_config->getString(key + "dict", "");
 
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("OCR Init");
-        BAASGlobalLogger->BAASInfo("language: " + language);
-        BAASGlobalLogger->BAASInfo("Det     : " + (det.empty() ? std::string("<none / only_rec>") : det));
-        BAASGlobalLogger->BAASInfo("Rec     : " + rec);
-        BAASGlobalLogger->BAASInfo("Key     : " + dict);
-        BAASGlobalLogger->BAASInfo("GPU ID      : " + std::to_string(gpu_id));
-        BAASGlobalLogger->BAASInfo("Num Thread  : " + std::to_string(num_thread));
-        BAASGlobalLogger->BAASInfo("Memory Pool : " + std::to_string(enable_cpu_memory_arena));
-    }
+    BAAS_LOG_INFO(
+            kLog,
+            "ocr.init_start",
+            "lang",
+            language,
+            "det",
+            det.empty() ? std::string("<none>") : det,
+            "rec",
+            rec,
+            "dict",
+            dict,
+            "gpu_id",
+            gpu_id,
+            "num_thread",
+            num_thread,
+            "cpu_arena",
+            enable_cpu_memory_arena
+    );
 
     std::shared_ptr<DbNet> db_net;
     if (!det.empty()) {
@@ -191,13 +193,18 @@ int BAASOCR::init_single_locked(
             return net;
         });
         db_net = std::move(cached_db);
-        if (BAASGlobalLogger != nullptr) {
-            if (db_created) {
-                BAASGlobalLogger->BAASInfo("Det Registered (lazy load)");
-            } else {
-                BAASGlobalLogger->BAASInfo("Det Already Registered");
-            }
-        }
+        BAAS_LOG_DEBUG(
+                kLog,
+                "ocr.det_registered",
+                "lang",
+                language,
+                "det",
+                det,
+                "created",
+                db_created,
+                "use_count",
+                db_net.use_count()
+        );
     }
 
     const std::filesystem::path rec_full = BAAS_OCR_MODEL_DIR / rec;
@@ -211,20 +218,19 @@ int BAASOCR::init_single_locked(
     });
     if (crnn_created) {
         pending.crnn_nets.push_back(crnn_net);
-    } else if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Rec Already Inited");
     }
-
-    if (BAASGlobalLogger != nullptr) {
-        if (db_net != nullptr) {
-            BAASGlobalLogger->BAASInfo("DBNet    : " + det);
-            BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(db_net.use_count()));
-        } else {
-            BAASGlobalLogger->BAASInfo("DBNet    : <disabled>");
-        }
-        BAASGlobalLogger->BAASInfo("CrnnNet  : " + rec);
-        BAASGlobalLogger->BAASInfo("Use count: " + std::to_string(crnn_net.use_count()));
-    }
+    BAAS_LOG_DEBUG(
+            kLog,
+            "ocr.rec_registered",
+            "lang",
+            language,
+            "rec",
+            rec,
+            "created",
+            crnn_created,
+            "use_count",
+            crnn_net.use_count()
+    );
 
     auto ocr_lite = std::make_unique<OcrLite>();
     ocr_lite->set_nets(std::move(db_net), std::move(crnn_net));
@@ -317,15 +323,11 @@ bool BAASOCR::release_single_locked(const std::string& language)
 {
     auto it = ocr_map_.find(language);
     if (it == ocr_map_.end()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Language " + language + " not exist.");
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.release_not_found", "lang", language);
         return false;
     }
 
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("OCR Release : " + language);
-    }
+    BAAS_LOG_INFO(kLog, "ocr.release", "lang", language);
 
     const std::string db_key = it->second->db_model_key();
     const std::string crnn_key = it->second->crnn_model_key();
@@ -361,9 +363,7 @@ std::vector<bool> BAASOCR::release(const std::vector<std::string>& languages)
 
 void BAASOCR::release_all_locked()
 {
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->sub_title("OCR Lite Release All");
-    }
+    BAAS_LOG_INFO(kLog, "ocr.release_all", "count", ocr_map_.size());
     for (auto& [lang, ocr_lite] : ocr_map_) {
         if (ocr_lite != nullptr) {
             ocr_lite->release_nets();
@@ -389,9 +389,7 @@ void BAASOCR::get_text_boxes(
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("OCR for " + language + " not init");
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
         return;
     }
     res->second->get_text_boxes(img, result);
@@ -401,25 +399,22 @@ void BAASOCR::ocr(
         const std::string& language,
         const cv::Mat& img,
         OcrResult& result,
-        BAASLogger* logger,
         const std::string& candidates
 ) const
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
-        if (logger != nullptr) {
-            logger->BAASError("OCR for " + language + " not init");
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
         return;
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
 
-    if (logger != nullptr && !candidates.empty()) {
+    if (!candidates.empty() && kLog.should_log(BAASLogLevel::DEBUG)) {
         std::string temp;
         BAASStringUtil::stringJoin(unique_candidates, "", temp);
-        logger->BAASInfo("Ocr Candidates [ " + temp + " ]");
+        BAAS_LOG_DEBUG(kLog, "ocr.candidates", "lang", language, "candidates", temp);
     }
 
     ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
@@ -442,36 +437,49 @@ void BAASOCR::ocr_for_single_line(
         const cv::Mat& img,
         TextLine& result,
         const std::string& log_content,
-        BAASLogger* logger,
         const std::string& candidates
 ) const
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
-        if (logger != nullptr) {
-            logger->BAASError("OCR language [ " + language + " ] not init.");
-        }
+        BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
         return;
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
-    if (logger != nullptr && !candidates.empty()) {
+    if (!candidates.empty() && kLog.should_log(BAASLogLevel::DEBUG)) {
         std::string temp;
         BAASStringUtil::stringJoin(unique_candidates, "", temp);
-        logger->BAASInfo("Ocr Candidates [ " + temp + " ]");
+        BAAS_LOG_DEBUG(kLog, "ocr.candidates", "lang", language, "candidates", temp);
     }
 
     ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
     res->second->ocr_for_single_line(img, result, unique_candidates, active_pool);
-    if (logger != nullptr) {
-        std::string log = "Ocr ";
-        if (!log_content.empty()) {
-            log += "[ " + log_content + " ] ";
-        }
-        log += " : " + result.text;
-        logger->BAASInfo(log);
-        logger->BAASInfo("Time : " + std::to_string(static_cast<int>(result.time)) + "ms");
+    if (!log_content.empty()) {
+        BAAS_LOG_INFO(
+                kLog,
+                "ocr.single_line_done",
+                "lang",
+                language,
+                "tag",
+                log_content,
+                "text",
+                result.text,
+                "elapsed_ms",
+                result.time
+        );
+    } else {
+        BAAS_LOG_TRACE(
+                kLog,
+                "ocr.single_line_done",
+                "lang",
+                language,
+                "text",
+                result.text,
+                "elapsed_ms",
+                result.time
+        );
     }
 }
 
@@ -486,22 +494,17 @@ void BAASOCR::test_ocr()
         }
     }
 
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->hr("Test OCR");
-    }
+    BAAS_LOG_INFO(kLog, "ocr.test_start", "languages", languages.size());
     const std::filesystem::path base_path = BAAS_OCR_MODEL_DIR / "test_images";
     TextLine result;
     for (const auto& lang : languages) {
         const std::filesystem::path temp = base_path / (lang + ".png");
         if (!std::filesystem::exists(temp)) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("File not found : ");
-                BAASGlobalLogger->Path(temp, 3);
-            }
+            BAAS_LOG_ERROR(kLog, "ocr.test_sample_missing", "lang", lang, "path", temp);
             continue;
         }
         cv::Mat img = read_bgr_image(temp);
-        ocr_for_single_line(lang, img, result, lang, BAASGlobalLogger);
+        ocr_for_single_line(lang, img, result, lang);
     }
 }
 

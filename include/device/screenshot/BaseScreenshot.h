@@ -35,7 +35,6 @@ public:
 protected:
     BAASConnection* connection = nullptr;
     std::mutex screenshot_mtx;
-    BAASLogger* logger = nullptr;
 };
 
 BAAS_NAMESPACE_END

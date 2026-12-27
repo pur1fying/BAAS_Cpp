@@ -98,11 +98,6 @@ public:
         return config.get();
     }
 
-    [[nodiscard]] inline BAASLogger* get_logger() const noexcept
-    {
-        return logger;
-    }
-
     [[nodiscard]] inline BAASScreenshot* get_screenshot() const noexcept
     {
         return screenshot.get();
@@ -266,7 +261,6 @@ private:
     ScreenshotFrame latest_frame_;
     double screen_ratio = 1.0;
 
-    BAASLogger* logger = nullptr;
     std::unique_ptr<BAASUserConfig> config;
     std::unique_ptr<BAASConnection> connection;
     std::unique_ptr<BAASScreenshot> screenshot;

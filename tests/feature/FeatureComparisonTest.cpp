@@ -25,8 +25,8 @@
 
 #include "BAASGlobals.h"
 #include "BAASImageResource.h"
-#include "BAASLogger.h"
 #include "RuntimePaths.h"
+#include "log/BAASLogSystem.h"
 #include "utils/BAASImageUtil.h"
 #include "utils/BAASRandomUtil.h"
 
@@ -360,8 +360,6 @@ int main()
     try {
         std::filesystem::create_directories(scratch / "resource" / "feature");
         baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(scratch));
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::NULL_SINK);
-        baas::GlobalLogger::getGlobalLogger();
         baas::resource = baas::BAASImageResource::get_instance();
         baas::resource->clear();
 
@@ -522,7 +520,7 @@ int main()
 
         BAASFeature::clear();
         baas::resource->clear();
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::error_code ec;
         std::filesystem::remove_all(scratch, ec);
 
@@ -531,7 +529,7 @@ int main()
         return 0;
     } catch (const std::exception& error) {
         BAASFeature::clear();
-        baas::BAASLogger::shutdown_all();
+        baas::BAASLogSystem::shutdown();
         std::error_code ec;
         std::filesystem::remove_all(scratch, ec);
         std::cerr << "FeatureComparisonTest FAILED: " << error.what() << '\n';

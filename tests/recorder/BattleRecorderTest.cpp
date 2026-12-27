@@ -19,7 +19,6 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
-#include "BAASLogger.h"
 #include "BattleFrameRecorder.h"
 #include "ScreenshotFrame.h"
 #include "TimelineJournal.h"
@@ -238,8 +237,6 @@ void test_npy_io_roundtrip_all_dtypes()
 
 void test_paced_stream_overrun_and_duplicates()
 {
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_paced");
-
     // Test 1: Skip-to-Next-Slot when capture exceeds 33.333ms (e.g. 55ms delay on call 2)
     {
         auto backend = std::make_unique<SyntheticScreenshotBackend>(
@@ -255,7 +252,7 @@ void test_paced_stream_overrun_and_duplicates()
                     return make_solid_frame(pool, cpool, fid, 1280, 720, val, val, val);
                 }
         );
-        baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+        baas::BAASScreenshot ss(std::move(backend), 0.0);
 
         baas::PacedFrameStreamConfig cfg;
         cfg.target_fps = 30.0;
@@ -296,7 +293,7 @@ void test_paced_stream_overrun_and_duplicates()
                     return baas::ScreenshotFrame::from_published(shared_mat, fid, 0, cpool);
                 }
         );
-        baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+        baas::BAASScreenshot ss(std::move(backend), 0.0);
         baas::PacedFrameStreamConfig cfg;
         cfg.target_fps = 60.0;
         cfg.latest_only = true;
@@ -318,7 +315,6 @@ void test_paced_stream_overrun_and_duplicates()
 void test_recorder_enforce_720p_rejects_1080p()
 {
     ScopedTempDir tmp("reject_1080p");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_reject");
 
     auto backend = std::make_unique<SyntheticScreenshotBackend>(
             [](std::uint64_t,
@@ -328,7 +324,7 @@ void test_recorder_enforce_720p_rejects_1080p()
                 return make_solid_frame(pool, cpool, fid, 1920, 1080, 10, 20, 30);
             }
     );
-    baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+    baas::BAASScreenshot ss(std::move(backend), 0.0);
 
     baas::BattleRecordConfig cfg;
     cfg.dataset_root = tmp.path;
@@ -355,7 +351,6 @@ void test_recorder_enforce_720p_rejects_1080p()
 void test_recorder_session_dedup_and_npy_artifacts()
 {
     ScopedTempDir tmp("session_dedup");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_session");
 
     // Emit pattern: 0, 0, 1, 1, 2, 2, 3, 3, ... (50% exact duplicates)
     auto backend = std::make_unique<SyntheticScreenshotBackend>(
@@ -367,7 +362,7 @@ void test_recorder_session_dedup_and_npy_artifacts()
                 return make_solid_frame(pool, cpool, fid, 1280, 720, c, static_cast<std::uint8_t>(c + 1), c);
             }
     );
-    baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+    baas::BAASScreenshot ss(std::move(backend), 0.0);
 
     baas::BattleRecordConfig cfg;
     cfg.dataset_root = tmp.path;
@@ -437,7 +432,6 @@ void test_recorder_session_dedup_and_npy_artifacts()
 void test_recorder_ring_clip_and_still()
 {
     ScopedTempDir tmp("ring_still");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_ring_still");
 
     // Ring clip test
     {
@@ -450,7 +444,7 @@ void test_recorder_ring_clip_and_still()
                     return make_solid_frame(pool, cpool, fid, 1280, 720, c, 20, 40);
                 }
         );
-        baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+        baas::BAASScreenshot ss(std::move(backend), 0.0);
 
         baas::BattleRecordConfig cfg;
         cfg.dataset_root = tmp.path;
@@ -489,7 +483,7 @@ void test_recorder_ring_clip_and_still()
                     return make_solid_frame(pool, cpool, fid, 1280, 720, c, c, c);
                 }
         );
-        baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+        baas::BAASScreenshot ss(std::move(backend), 0.0);
 
         baas::BattleRecordConfig cfg;
         cfg.dataset_root = tmp.path;
@@ -513,7 +507,6 @@ void test_recorder_ring_clip_and_still()
 void test_recorder_backpressure_and_res_change_and_recovery()
 {
     ScopedTempDir tmp("edge_cases");
-    baas::BAASLogger null_logger(baas::LoggerMode::NULL_SINK, "test_edges");
 
     // 1. Mid-recording resolution change seals cleanly
     {
@@ -528,7 +521,7 @@ void test_recorder_backpressure_and_res_change_and_recovery()
                     return make_solid_frame(pool, cpool, fid, 1280, 720, static_cast<std::uint8_t>(idx), 50, 60);
                 }
         );
-        baas::BAASScreenshot ss(std::move(backend), &null_logger, 0.0);
+        baas::BAASScreenshot ss(std::move(backend), 0.0);
 
         baas::BattleRecordConfig cfg;
         cfg.dataset_root = tmp.path;

@@ -3,7 +3,6 @@
 
 #include <string>
 
-#include "BAASLogger.h"
 #include "feature/FeatureContext.h"
 #include "module/auto_fight/auto_fight_d.h"
 
@@ -11,7 +10,7 @@ BAAS_NAMESPACE_BEGIN
 
 class BaseDataUpdater {
 public:
-    explicit BaseDataUpdater(BAASLogger* logger);
+    BaseDataUpdater() = default;
 
     virtual ~BaseDataUpdater() = default;
 
@@ -24,9 +23,6 @@ public:
     virtual std::string data_name() const;
 
     virtual void display_data(const BattleSnapshot& snapshot) const;
-
-protected:
-    BAASLogger* logger = nullptr;
 };
 
 BAAS_NAMESPACE_END

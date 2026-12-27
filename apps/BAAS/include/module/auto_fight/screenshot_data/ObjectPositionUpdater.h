@@ -15,7 +15,6 @@ BAAS_NAMESPACE_BEGIN
 class ObjectPositionUpdater : public BaseDataUpdater {
 public:
     ObjectPositionUpdater(
-            BAASLogger* logger,
             const BAASUserConfig* user_config,
             const YoloConfig& config,
             BattleCatalog& catalog,
@@ -54,8 +53,6 @@ private:
     double average_cost = 1e9;
     NMS_option nms_op = NMS_option::GROUP_NMS;
     std::unique_ptr<BAAS_Yolo_v8> _yolo;
-
-    static constexpr auto _display_format = "| {:>15}| {:>12}| {:>5}";
 };
 
 BAAS_NAMESPACE_END

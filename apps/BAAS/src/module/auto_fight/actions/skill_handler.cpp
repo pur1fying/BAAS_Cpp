@@ -5,11 +5,18 @@
 #include <string>
 
 #include "BAASExceptions.h"
+#include "log/BAASModuleLogger.h"
 #include "module/auto_fight/workflow/ActionConfig.h"
 #include "module/auto_fight/workflow/ConditionConfig.h"
 #include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("autofight.action.skill");
+
+} // namespace
 
 skill_handler::skill_handler(
         BattleActionContext& ctx,
@@ -86,18 +93,17 @@ bool skill_handler::_C_decrease_check_loop()
         ctx.ensure_running();
         const long long time_elapsed = BAASChronoUtil::getCurrentTimeMS() - start_t;
         if (time_elapsed >= _cost_cond->get_timeout()) {
-            if (logger) {
-                logger->sub_title("Skill Action C_decrease Check Timeout.");
-            }
+            BAAS_LOG_WARN(kLog, "cost_decrease_check_timeout",
+                    "elapsed_ms", time_elapsed,
+                    "timeout_ms", _cost_cond->get_timeout());
             return false;
         }
         ctx.update_cost_synchronously();
         if (_cost_cond->try_match(ctx.snapshot()).value_or(false)) {
-            if (logger) {
-                logger->sub_title("Skill Action C_decrease Check Passed.");
-                if (ctx.snapshot().cost.has_value()) {
-                    logger->BAASInfo("C After Skill Rel : [ " + std::to_string(*ctx.snapshot().cost) + " ]");
-                }
+            if (ctx.snapshot().cost.has_value()) {
+                BAAS_LOG_INFO(kLog, "cost_decrease_check_passed", "cost_after", *ctx.snapshot().cost);
+            } else {
+                BAAS_LOG_INFO(kLog, "cost_decrease_check_passed");
             }
             return true;
         }
@@ -110,8 +116,8 @@ void skill_handler::_execute_prepare()
         case C_DECREASE:
             _cost_cond->reset_state();
             (void)_cost_cond->try_match(ctx.snapshot());
-            if (logger && ctx.snapshot().cost.has_value()) {
-                logger->BAASInfo("C Before Skill Rel : [ " + std::to_string(*ctx.snapshot().cost) + " ]");
+            if (ctx.snapshot().cost.has_value()) {
+                BAAS_LOG_INFO(kLog, "cost_before_release", "cost", *ctx.snapshot().cost);
             }
             break;
         case NO_CHECK:
@@ -152,9 +158,7 @@ void skill_handler::_get_skill_n_slot_idx(int& slot_idx)
             return;
         }
     }
-    if (logger) {
-        logger->BAASError("Skill [ " + std::to_string(_skill_n_idx) + " ] not found in skills slot.");
-    }
+    BAAS_LOG_ERROR(kLog, "skill_slot_not_found", "skill_index", _skill_n_idx);
     throw RuntimeError("Skill [ " + std::to_string(_skill_n_idx) + " ] not found in skills slot.");
 }
 
@@ -254,16 +258,13 @@ void skill_handler::_get_l_r_slot_idx(int& slot_idx)
 {
     const auto& history = ctx.snapshot().last_rel_skill_slot_idx;
     if (_l_r_idx < 0 || history.size() <= static_cast<std::size_t>(_l_r_idx)) {
-        if (logger) {
-            logger->BAASError("[ l_rel_idx ] out of range.");
-        }
+        BAAS_LOG_ERROR(kLog, "last_release_index_out_of_range",
+                "index", _l_r_idx,
+                "history_size", history.size());
         throw ValueError("[ l_rel_idx ] out of range.");
     }
     slot_idx = history[static_cast<std::size_t>(_l_r_idx)];
-    if (logger) {
-        logger->BAASInfo("l_rel_idx : " + std::to_string(_l_r_idx) +
-                " slot idx : " + std::to_string(slot_idx));
-    }
+    BAAS_LOG_INFO(kLog, "last_release_slot_resolved", "index", _l_r_idx, "slot_idx", slot_idx);
 }
 
 BAAS_NAMESPACE_END

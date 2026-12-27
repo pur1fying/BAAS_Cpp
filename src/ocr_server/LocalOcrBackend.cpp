@@ -22,7 +22,7 @@ TextLine LocalOcrBackend::ocr_for_single_line(
 )
 {
     TextLine result;
-    BAASOCR::shared().ocr_for_single_line(language, image, result, "", nullptr, candidates);
+    BAASOCR::shared().ocr_for_single_line(language, image, result, "", candidates);
     return result;
 }
 
@@ -33,7 +33,7 @@ OcrResult LocalOcrBackend::ocr(
 )
 {
     OcrResult result;
-    BAASOCR::shared().ocr(language, image, result, nullptr, candidates);
+    BAASOCR::shared().ocr(language, image, result, candidates);
     return result;
 }
 

@@ -9,7 +9,6 @@ BAAS_NAMESPACE_BEGIN
 
 base_handler::base_handler(BattleActionContext& ctx, std::string desc)
     : ctx(ctx),
-      logger(ctx.logger()),
       desc(std::move(desc))
 {
 }

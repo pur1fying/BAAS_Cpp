@@ -4,9 +4,16 @@
 
 #include <utility>
 
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.screenshot.nemu");
+
+} // namespace
 
 NemuScreenshot::NemuScreenshot(BAASConnection* connection)
     : BaseScreenshot(connection)
@@ -15,9 +22,7 @@ NemuScreenshot::NemuScreenshot(BAASConnection* connection)
 
 void NemuScreenshot::init()
 {
-    if (logger != nullptr) {
-        logger->hr("Screenshot Method NemuScreenshot init");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.nemu.init");
     nemu_connection = BAASNemu::get_instance(connection);
 }
 
@@ -52,9 +57,7 @@ void NemuScreenshot::screenshot(cv::Mat& output)
 
 void NemuScreenshot::exit()
 {
-    if (logger != nullptr) {
-        logger->BAASInfo("Screenshot Method NemuScreenshot exit");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.nemu.exit");
     // Release shared ownership; BAASNemu disconnects automatically once all holders drop it.
     nemu_connection.reset();
 }

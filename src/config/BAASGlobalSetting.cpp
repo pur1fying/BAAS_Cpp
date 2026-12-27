@@ -5,8 +5,15 @@
 #include <vector>
 
 #include "BAASGlobals.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("config.global_setting");
+
+} // namespace
 
 BAASGlobalSetting* global_setting = nullptr;
 
@@ -29,7 +36,7 @@ void BAASGlobalSetting::reset() noexcept
 BAASGlobalSetting::BAASGlobalSetting(Key)
     : BAASConfig(
               BAAS_CONFIG_DIR / "global_setting.json",
-              BAASGlobalLogger
+              false
       )
 {
     update_global_setting();
@@ -43,9 +50,7 @@ void BAASGlobalSetting::check_global_setting_exist()
     }
     std::filesystem::path global_setting_path = BAAS_CONFIG_DIR / "global_setting.json";
     if (!std::filesystem::exists(global_setting_path)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->sub_title("Write Default Global Setting");
-        }
+        BAAS_LOG_INFO(kLog, "global_setting.write_default", "path", global_setting_path);
         if (global_setting_path.has_parent_path()) {
             std::filesystem::create_directories(global_setting_path.parent_path());
         }
@@ -54,9 +59,7 @@ void BAASGlobalSetting::check_global_setting_exist()
         ofs.close();
     }
     if (!std::filesystem::exists(global_setting_path)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Failed to write default global setting.");
-        }
+        BAAS_LOG_ERROR(kLog, "global_setting.write_default_failed", "path", global_setting_path);
         throw PathError("Global Setting Do Not Exist");
     }
 }
@@ -71,18 +74,14 @@ void BAASGlobalSetting::update_global_setting()
 
 void BAASGlobalSetting::update_global_setting(const BAASConfig& reference_setting)
 {
-    if (logger != nullptr) {
-        logger->BAASInfo("Global config update");
-    }
+    BAAS_LOG_INFO(kLog, "global_setting.update_start");
     nlohmann::json flat_current = flatten_json(config);
     const nlohmann::json flat_default = flatten_json(reference_setting.get_config());
 
     std::vector<std::string> keys_to_remove;
     for (const auto& item : flat_current.items()) {
         if (!flat_default.contains(item.key())) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Remove [ " + item.key() + " ]");
-            }
+            BAAS_LOG_INFO(kLog, "global_setting.key_removed", "key", item.key());
             keys_to_remove.push_back(item.key());
         }
     }
@@ -92,9 +91,7 @@ void BAASGlobalSetting::update_global_setting(const BAASConfig& reference_settin
 
     for (const auto& item : flat_default.items()) {
         if (!flat_current.contains(item.key())) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Add [ " + item.key() + " ]");
-            }
+            BAAS_LOG_INFO(kLog, "global_setting.key_added", "key", item.key());
             flat_current[item.key()] = item.value();
         }
     }

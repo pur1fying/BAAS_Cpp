@@ -148,12 +148,11 @@ if(TARGET_OS_NAME STREQUAL "Android")
     target_link_libraries(BAAS_logging PRIVATE log)
 endif()
 
-# Layer 1 (Wave 1A transitional): Remaining legacy non-OpenCV utilities & BAASLogger until Wave 1B removal.
+# Layer 1 (Wave 1A transitional): Remaining legacy non-OpenCV utilities.
 add_library(
         BAAS_legacy_util
         STATIC
         "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
-        "${BAAS_PROJECT_PATH}/src/BAASLogger.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASChronoUtil.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASNpyIO.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASRandomUtil.cpp"
@@ -161,9 +160,6 @@ add_library(
 )
 set_property(SOURCE "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
         APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h")
-if(WIN32)
-    target_compile_definitions(BAAS_legacy_util PUBLIC SPDLOG_WCHAR_FILENAMES)
-endif()
 _baas_apply_common_compile_options(BAAS_legacy_util)
 target_include_directories(
         BAAS_legacy_util
@@ -176,7 +172,6 @@ target_link_libraries(
         BAAS::CoreTypes
         BAAS::TextUtil
         BAAS::Logging
-        BAAS::spdlog
 )
 if(TARGET_OS_NAME STREQUAL "Windows")
     target_link_libraries(BAAS_legacy_util PUBLIC ws2_32)

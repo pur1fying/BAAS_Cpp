@@ -10,20 +10,16 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASUserConfig : public BAASConfig {
 public:
-    explicit BAASUserConfig(
-            const nlohmann::json& j,
-            BAASLogger* logger = BAASGlobalLogger
-    )
-        : BAASConfig(j, logger)
+    explicit BAASUserConfig(const nlohmann::json& j)
+        : BAASConfig(j)
     {
     }
 
-    explicit BAASUserConfig(
+    BAASUserConfig(
             const std::filesystem::path& path,
-            BAASLogger* logger,
-            bool create = false
+            bool create
     )
-        : BAASConfig(path, logger, create)
+        : BAASConfig(path, create)
     {
     }
 

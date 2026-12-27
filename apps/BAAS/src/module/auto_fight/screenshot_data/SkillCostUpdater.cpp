@@ -6,18 +6,24 @@
 #include <string>
 #include <vector>
 
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.skill_cost");
+
+} // namespace
+
 SkillCostUpdater::SkillCostUpdater(
-        BAASLogger* logger,
         IOcrBackend& backend,
         const std::vector<OcrRegion>& regions,
         const std::string& model,
         float score_threshold
 )
-    : BaseDataUpdater(logger),
+    : BaseDataUpdater(),
       backend_(backend),
       ocr_model_name(model),
       score_threshold_(score_threshold)
@@ -30,15 +36,15 @@ SkillCostUpdater::SkillCostUpdater(
 
 void SkillCostUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
-    logger->sub_title("Slot Skill Cost State");
-    for (const auto& skill : snapshot.skills) {
+    for (std::size_t i = 0; i < snapshot.skills.size(); ++i) {
+        const auto& skill = snapshot.skills[i];
         if (!skill.cost.has_value()) {
-            logger->BAASInfo("[ No Value ]");
+            BAAS_LOG_TRACE(kLog, "snapshot.slot", "slot", i, "cost", "unknown");
         } else {
-            logger->BAASInfo("Cost : [ " + std::to_string(skill.cost.value()) + " ]");
+            BAAS_LOG_TRACE(kLog, "snapshot.slot", "slot", i, "cost", skill.cost.value());
         }
     }
 }
