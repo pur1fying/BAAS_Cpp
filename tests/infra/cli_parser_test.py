@@ -1,6 +1,7 @@
 """Black-box checks for dispatch, stdout, UTF-8 paths, and exclusive protocols."""
 
 from contextlib import contextmanager
+import ctypes
 import errno
 import hashlib
 import http.client
@@ -289,6 +290,180 @@ def check_http(app, cwd, env):
         assert state["active_drafts"] == 0 and state["last_tool"] == "commit_draft"
 
 
+def run_win32_raw_utf16(app, raw_cmdline, cwd):
+    """Spawn app on Windows with raw UTF-16LE command line (may contain lone surrogates)."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    HANDLE = ctypes.c_void_p
+    DWORD = ctypes.c_uint32
+    BOOL = ctypes.c_int
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("nLength", DWORD), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", BOOL)]
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", DWORD), ("lpReserved", ctypes.c_void_p), ("lpDesktop", ctypes.c_void_p),
+            ("lpTitle", ctypes.c_void_p), ("dwX", DWORD), ("dwY", DWORD),
+            ("dwXSize", DWORD), ("dwYSize", DWORD), ("dwXCountChars", DWORD),
+            ("dwYCountChars", DWORD), ("dwFillAttribute", DWORD), ("dwFlags", DWORD),
+            ("wShowWindow", ctypes.c_uint16), ("cbReserved2", ctypes.c_uint16),
+            ("lpReserved2", ctypes.c_void_p), ("hStdInput", HANDLE),
+            ("hStdOutput", HANDLE), ("hStdError", HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", HANDLE), ("hThread", HANDLE), ("dwProcessId", DWORD), ("dwThreadId", DWORD)]
+
+    kernel32.CreatePipe.argtypes = [ctypes.POINTER(HANDLE), ctypes.POINTER(HANDLE), ctypes.c_void_p, DWORD]
+    kernel32.SetHandleInformation.argtypes = [HANDLE, DWORD, DWORD]
+    kernel32.CreateProcessW.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        BOOL, DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    kernel32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
+    kernel32.ReadFile.argtypes = [HANDLE, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD), ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [HANDLE]
+
+    sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, 1)
+    out_r, out_w = HANDLE(), HANDLE()
+    err_r, err_w = HANDLE(), HANDLE()
+    assert kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0)
+    assert kernel32.CreatePipe(ctypes.byref(err_r), ctypes.byref(err_w), ctypes.byref(sa), 0)
+    HANDLE_FLAG_INHERIT = 0x00000001
+    kernel32.SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0)
+    kernel32.SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0)
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(STARTUPINFOW)
+    si.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+    si.hStdOutput = out_w
+    si.hStdError = err_w
+    pi = PROCESS_INFORMATION()
+    buf = ctypes.create_string_buffer((raw_cmdline + "\x00").encode("utf-16-le", errors="surrogatepass"))
+    app_buf = ctypes.create_string_buffer((str(app) + "\x00").encode("utf-16-le"))
+    cwd_buf = ctypes.create_string_buffer((str(cwd) + "\x00").encode("utf-16-le"))
+    try:
+        ok = kernel32.CreateProcessW(
+            ctypes.cast(app_buf, ctypes.c_void_p),
+            ctypes.cast(buf, ctypes.c_void_p),
+            None, None, True, 0, None,
+            ctypes.cast(cwd_buf, ctypes.c_void_p),
+            ctypes.byref(si), ctypes.byref(pi),
+        )
+        assert ok, f"CreateProcessW failed: {ctypes.get_last_error()}"
+        kernel32.CloseHandle(out_w)
+        kernel32.CloseHandle(err_w)
+        out_w = err_w = HANDLE()
+        assert kernel32.WaitForSingleObject(pi.hProcess, 10000) == 0, "Raw UTF-16 process timed out"
+        exit_code = DWORD()
+        assert kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+
+        def drain(handle):
+            chunks = []
+            chunk = ctypes.create_string_buffer(4096)
+            read_n = DWORD()
+            while kernel32.ReadFile(handle, chunk, 4096, ctypes.byref(read_n), None) and read_n.value > 0:
+                chunks.append(chunk.raw[:read_n.value])
+            return b"".join(chunks)
+
+        return int(exit_code.value), drain(out_r), drain(err_r)
+    finally:
+        for h in (out_r, out_w, err_r, err_w, pi.hThread, pi.hProcess):
+            raw_h = h.value if isinstance(h, ctypes.c_void_p) else h
+            if raw_h:
+                kernel32.CloseHandle(raw_h)
+
+
+def check_cli_bug_regressions(app, cwd, env):
+    def run_raw(*args):
+        return subprocess.run([app, *args], capture_output=True, cwd=cwd, env=env, timeout=15)
+
+    # CLI-BUG-02: exclusive MCP conflicts must route via non-blocking report_mcp_failure() (no pipe deadlock).
+    for conflict in ([app, "mcp", "--check"], [app, "--mcp", "--check"], [app, "--check", "--mcp"]):
+        check_full_stderr(conflict, cwd, env)
+
+    # CLI-BUG-03: --check=<val>, --mcp=<val>, --version=<val> rejected directly with zero echo.
+    for args, expected_rc, canary in (
+        (["--check=CANARY_CHK", "--server", "CN", "--language", "zh-cn", "--stdin"], 1, b"CANARY_CHK"),
+        (["--mcp=CANARY_MCP", "--workspace", cwd], 1, b"CANARY_MCP"),
+        (["--version=CANARY_VER"], 2, b"CANARY_VER"),
+    ):
+        res = run_raw(*args)
+        assert res.returncode == expected_rc and not res.stdout, (args, res)
+        assert canary not in res.stderr, (args, res.stderr)
+    check_full_stderr([app, "--mcp=CANARY_MCP", "--workspace", cwd], cwd, env)
+
+    # CLI-BUG-04: mcp stdio + guarded_stdio rejected cleanly.
+    res = run_raw("mcp", "--workspace", cwd, "--transport", "stdio", "--control-mode", "guarded_stdio")
+    assert res.returncode == 1 and not res.stdout
+
+    # CLI-BUG-05: ocr serve rejects non-loopback --host BEFORE BAASAppHost creates any files/dirs.
+    clean_dir = cwd / "ocr_host_reject"
+    clean_dir.mkdir()
+    res = run_raw("ocr", "serve", "--project-dir", clean_dir, "--host", "0.0.0.0",
+                  "--runtime-file", clean_dir / "nested" / "rt.json",
+                  "--log-mode", "file", "--log-dir", clean_dir / "logs")
+    assert res.returncode == 2 and not res.stdout and not list(clean_dir.iterdir()), (res, list(clean_dir.iterdir()))
+
+    # CLI-BUG-06: wrong-OS control fd/handle and UINT64_MAX rejected at parse time (exit 2, zero side effects).
+    if os.name == "nt":
+        for bad_ctrl in (
+            ["fight", "--control-in-fd", "3", "--control-out-fd", "4"],
+            ["ocr", "serve", "--control-in-fd", "3", "--control-out-fd", "4"],
+            ["fight", "--control-in-handle", "1", "--control-out-handle", "18446744073709551615"],
+        ):
+            res = run_raw(*bad_ctrl)
+            assert res.returncode == 2 and not res.stdout, (bad_ctrl, res)
+    else:
+        res = run_raw("fight", "--control-in-handle", "10", "--control-out-handle", "12")
+        assert res.returncode == 2 and not res.stdout
+
+    # CLI-BUG-07: attached short options -t<SECRET> / -h<SECRET> redacted completely.
+    for args, expected_rc, expected_opt, canary in (
+        (["info", "-tCANARY_9A8B7C"], 2, b"Unsupported option: -t", b"CANARY_9A8B7C"),
+        (["info", "-hCANARY_XYZ"], 2, b"Unsupported option: -h", b"CANARY_XYZ"),
+        (["mcp", "--workspace", cwd, "-tCANARY_MCP"], 1, b"Unsupported option: -t", b"CANARY_MCP"),
+    ):
+        res = run_raw(*args)
+        assert res.returncode == expected_rc and not res.stdout, (args, res)
+        assert expected_opt in res.stderr and canary not in res.stderr, (args, res.stderr)
+
+    # CLI-BUG-09 & 15 & Quirk-1: interleaved --check/--mcp, empty positional, and "-0" rejected.
+    for args, expected_rc in (
+        (["--server", "--check", "CN", "--language", "zh-cn", "--stdin"], 1),
+        (["--workspace", "--mcp", cwd, "--transport", "stdio"], 1),
+        (["check", "--server", "CN", "--language", "zh-cn", ""], 1),
+        (["ocr", "serve", "--port", "-0"], 2),
+    ):
+        res = run_raw(*args)
+        assert res.returncode == expected_rc and not res.stdout, (args, res)
+
+    # CLI-BUG-01: Invalid UTF-16 lone surrogate (Windows) / invalid UTF-8 (POSIX) preserves check/mcp rc=1.
+    if os.name == "nt":
+        quoted = f'"{app}"'
+        rc, out, err = run_win32_raw_utf16(app, f"{quoted} check --server CN --language zh-cn \ud83dx", cwd)
+        assert rc == 1 and not out and b"SURROGATE" in err, (rc, out, err)
+        rc, out, err = run_win32_raw_utf16(app, f"{quoted} mcp --workspace \udc00", cwd)
+        assert rc == 1 and not out and b"SURROGATE" in err, (rc, out, err)
+    else:
+        for raw_args in (
+            [os.fsencode(app), b"check", b"--server", b"CN", b"--language", b"zh-cn", b"bad\xff.json"],
+            [os.fsencode(app), b"mcp", b"--workspace", b"bad\xff"],
+        ):
+            res = subprocess.run(raw_args, capture_output=True, cwd=cwd, env=env, timeout=15)
+            assert res.returncode == 1 and not res.stdout, (raw_args, res)
+
+    # Help stream separation across root, group, and all 8 leaf commands.
+    for help_args in (
+        ["--help"], ["-h"], ["ocr", "--help"],
+        ["version", "--help"], ["info", "--help"], ["check", "--help"], ["fight", "--help"],
+        ["ocr", "run", "--help"], ["ocr", "test", "--help"], ["ocr", "serve", "--help"], ["mcp", "--help"],
+    ):
+        res = run_raw(*help_args)
+        assert res.returncode == 0 and not res.stderr and b"Usage:" in res.stdout, (help_args, res)
+
+
 def main():
     app = Path(sys.argv[1]).resolve()
     env = os.environ.copy()
@@ -357,6 +532,7 @@ def main():
         assert failed["results"][0]["error_code"] == "OCR_FAILURE"
         check_stdio_pipes(app, cwd, env)
         check_http(app, cwd, env)
+        check_cli_bug_regressions(app, cwd, env)
 
 
 if __name__ == "__main__":

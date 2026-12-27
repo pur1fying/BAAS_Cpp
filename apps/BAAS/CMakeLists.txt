@@ -2,7 +2,6 @@ BAAS_hr_LOG("APP BAAS")
 
 project(BAAS_APP VERSION ${BAAS_VERSION_NUMERIC})
 
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASCliCore.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAppHost.cmake)
 
 if (MSVC)
@@ -137,6 +136,7 @@ target_link_libraries(
         BAAS_APP
         PRIVATE
         BAAS::CliCore
+        BAAS::WorkflowCheckCli
         BAAS::AppHost
         BAAS_auto_fight_runtime
         BAAS::AutoFightAuthoringNative

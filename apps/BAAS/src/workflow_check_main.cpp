@@ -1,6 +1,3 @@
-#include <iostream>
-#include <string>
-
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -11,7 +8,10 @@
 #include <windows.h>
 #endif
 
-#include "cli/BAASCliCore.h"
+#include <iostream>
+#include <string>
+
+#include "cli/BAASCliArgs.h"
 #include "module/auto_fight/workflow/WorkflowCheckCli.h"
 
 #ifndef BAAS_GIT_COMMIT
