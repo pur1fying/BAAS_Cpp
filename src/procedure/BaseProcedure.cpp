@@ -23,4 +23,9 @@ void BaseProcedure::implement(
     throw RuntimeError("BaseProcedure::implement() should not be called directly");
 }
 
+std::vector<std::string> BaseProcedure::referenced_features() const
+{
+    return {};
+}
+
 BAAS_NAMESPACE_END

@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "config/BAASConfig.h"
 #include "procedure/ProcedureContext.h"
@@ -26,6 +27,8 @@ public:
             const ProcedurePatch* patch = nullptr,
             bool skip_first_screenshot = false
     ) const;
+
+    [[nodiscard]] virtual std::vector<std::string> referenced_features() const;
 
     [[nodiscard]] inline const BAASConfig& get_config() const
     {

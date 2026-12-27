@@ -27,15 +27,10 @@ public:
 
     [[nodiscard]] double self_average_cost(const FeatureContext& context) const override;
 
-    inline void get_template_image(
+    [[nodiscard]] bool get_template_image(
             const FeatureContext& context,
             BAASImage& out
-    ) const
-    {
-        std::string resource_ptr;
-        (void)resource->resolve_key(context.image_resource_prefix, group_name, resource_ptr);
-        resource->get(resource_ptr, out);
-    }
+    ) const;
 
 private:
     std::string template_group;

@@ -37,7 +37,9 @@ CostUpdater::CostUpdater(
 )
     : BaseDataUpdater(),
       battle_type(catalog.battle_type),
-      image_resource_prefix(catalog.image_resource_prefix)
+      image_resource_prefix(catalog.image_resource_prefix),
+      positive_feature_name_("fight_" + catalog.battle_type + "_cost_positive"),
+      negative_feature_name_("fight_" + catalog.battle_type + "_cost_negative")
 {
     _init_static_value(user_config);
 }
@@ -92,13 +94,13 @@ void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
         throw RuntimeError("static_config is not initialized.");
     }
     detect_max_cost_when = user_config != nullptr
-            ? const_cast<BAASUserConfig*>(user_config)->getString("/auto_fight/detect_max_cost_when", "enter_fight")
+            ? user_config->getString("/auto_fight/detect_max_cost_when", "enter_fight")
             : "enter_fight";
     roi_y = static_config->getInt("/BAAS/auto_fight/cost/recognize_y/" + battle_type);
 
     if (detect_max_cost_when == "specify") {
         max_cost = user_config != nullptr
-                ? const_cast<BAASUserConfig*>(user_config)->getDouble("/auto_fight/max_cost", 10.0)
+                ? user_config->getDouble("/auto_fight/max_cost", 10.0)
                 : 10.0;
         _read_max_cost_mask();
         _prepare_current_cost_recognize();
@@ -317,11 +319,49 @@ double CostUpdater::detect_max_cost(const cv::Mat& image, int is_positive, bool 
 
 int CostUpdater::cost_is_positive(const FeatureContext& feature_ctx) const
 {
-    FeatureCache local_cache(feature_ctx);
-    if (local_cache.appear("fight_" + battle_type + "_cost_positive")) {
+    if (feature_ctx.frame.empty()) {
+        return 2;
+    }
+
+    std::lock_guard<std::mutex> lock(feature_cache_mutex_);
+    const std::uint64_t current_gen = BAASFeature::generation();
+    const bool needs_init =
+            !feature_cache_initialized_ ||
+            cached_feature_generation_ != current_gen ||
+            cached_image_prefix_ != feature_ctx.image_resource_prefix ||
+            cached_rgb_key_ != feature_ctx.rgb_feature_key ||
+            cached_screen_ratio_ != feature_ctx.screen_ratio ||
+            cached_show_log_ != feature_ctx.show_log;
+    if (needs_init) {
+        feature_cache_.init(feature_ctx);
+        cached_feature_generation_ = current_gen;
+        cached_image_prefix_ = feature_ctx.image_resource_prefix;
+        cached_rgb_key_ = feature_ctx.rgb_feature_key;
+        cached_screen_ratio_ = feature_ctx.screen_ratio;
+        cached_show_log_ = feature_ctx.show_log;
+        feature_cache_initialized_ = true;
+        feature_cache_init_count_.fetch_add(1, std::memory_order_release);
+    } else {
+        feature_cache_.set_frame_and_reset(feature_ctx.frame);
+    }
+
+    struct ScopedFrameRelease {
+        FeatureCache& cache;
+
+        ~ScopedFrameRelease() noexcept
+        {
+            try {
+                cache.set_frame(ScreenshotFrame{});
+            } catch (...) {
+            }
+        }
+    };
+    const ScopedFrameRelease release_guard{feature_cache_};
+
+    if (feature_cache_.appear(positive_feature_name_)) {
         return 0;
     }
-    if (local_cache.appear("fight_" + battle_type + "_cost_negative")) {
+    if (feature_cache_.appear(negative_feature_name_)) {
         return 1;
     }
     return 2;

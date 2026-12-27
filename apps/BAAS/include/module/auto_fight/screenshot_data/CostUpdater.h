@@ -1,13 +1,18 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_COSTUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_COSTUPDATER_H_
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "config/BAASUserConfig.h"
+#include "feature/FeatureCache.h"
 #include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -55,6 +60,11 @@ public:
 
     double detect_max_cost(const cv::Mat& image, int is_positive);
 
+    [[nodiscard]] std::size_t feature_cache_init_count() const noexcept
+    {
+        return feature_cache_init_count_.load(std::memory_order_acquire);
+    }
+
 private:
     using line = std::pair<int, int>;
     using cost_block = std::vector<line>;
@@ -91,7 +101,19 @@ private:
     std::string image_resource_prefix;
     std::string detect_max_cost_when;
     std::string max_cost_mask_name;
+    std::string positive_feature_name_;
+    std::string negative_feature_name_;
     std::map<double, cost_mask_info> cost_mask_info_map;
+
+    mutable std::mutex feature_cache_mutex_;
+    mutable FeatureCache feature_cache_;
+    mutable bool feature_cache_initialized_ = false;
+    mutable std::uint64_t cached_feature_generation_ = 0;
+    mutable std::string cached_image_prefix_;
+    mutable std::string cached_rgb_key_;
+    mutable double cached_screen_ratio_ = 0.0;
+    mutable bool cached_show_log_ = false;
+    mutable std::atomic<std::size_t> feature_cache_init_count_{0};
 
     double max_cost = 0.0;
     bool last_block_is_half = false;

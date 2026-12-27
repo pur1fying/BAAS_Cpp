@@ -1,9 +1,6 @@
 #include "procedure/AppearThenClickProcedure.h"
 
-#include <cassert>
 #include <cstddef>
-#include <map>
-#include <queue>
 #include <utility>
 
 #include "BAASExceptions.h"
@@ -22,39 +19,15 @@ struct ExecutionState {
     long long start_time = 0;
     long long last_appeared_time = 0;
     long long last_tentative_click_time = 0;
-    std::queue<std::string> last_clicked;
-    std::map<std::string, int> last_clicked_counter;
     std::pair<std::pair<std::string, int>, std::pair<std::string, int>> last_clicked_pair_counter;
 };
 
-void pop_last_clicked_queue(
-        ExecutionState& state,
-        int max_size
-)
-{
-    assert(max_size >= 0);
-    while (static_cast<int>(state.last_clicked.size()) > max_size) {
-        const std::string& front_name = state.last_clicked.front();
-        auto it = state.last_clicked_counter.find(front_name);
-        if (it != state.last_clicked_counter.end()) {
-            --it->second;
-            if (it->second <= 0) {
-                state.last_clicked_counter.erase(it);
-            }
-        }
-        state.last_clicked.pop();
-    }
-}
-
-void insert_last_clicked_queue(
+void record_clicked_pair(
         ExecutionState& state,
         const std::string& feature_name,
         int max_click
 )
 {
-    state.last_clicked.push(feature_name);
-    ++state.last_clicked_counter[feature_name];
-
     auto& first_slot = state.last_clicked_pair_counter.first;
     auto& second_slot = state.last_clicked_pair_counter.second;
 
@@ -275,8 +248,7 @@ void AppearThenClickProcedure::implement(
                                 param.description
                         );
 
-                        insert_last_clicked_queue(state, candidate_name, max_click);
-                        pop_last_clicked_queue(state, max_click);
+                        record_clicked_pair(state, candidate_name, max_click);
 
                         state.last_clicked_time = context.now_ms();
                         state.last_clicked_feature_name = candidate_name;
@@ -290,6 +262,15 @@ void AppearThenClickProcedure::implement(
     if (!context.is_running()) {
         throw HumanTakeOverError("Stop signaled");
     }
+}
+
+std::vector<std::string> AppearThenClickProcedure::referenced_features() const
+{
+    std::vector<std::string> names;
+    names.reserve(end_feature_names.size() + possibles_feature_names.size());
+    names.insert(names.end(), end_feature_names.begin(), end_feature_names.end());
+    names.insert(names.end(), possibles_feature_names.begin(), possibles_feature_names.end());
+    return names;
 }
 
 _click_param AppearThenClickProcedure::_get_click_param(const BAASConfig& parameters)

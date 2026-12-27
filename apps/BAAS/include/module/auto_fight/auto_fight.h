@@ -13,6 +13,7 @@
 #define BEGIN_AUTO_FIGHT_ACTIONS
 #define END_AUTO_FIGHT_ACTIONS
 
+#include <cassert>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -22,7 +23,9 @@
 #include <string>
 #include <vector>
 
-#include "BAAS.h"
+#include <opencv2/core/mat.hpp>
+
+#include "module/auto_fight/BattleSessionContext.h"
 #include "module/auto_fight/BattleUpdaterScheduler.h"
 #include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/WorkflowRoute.h"
@@ -35,6 +38,7 @@
 
 BAAS_NAMESPACE_BEGIN
 
+class BAAS;
 class CostUpdater;
 
 class AutoFight {
@@ -45,6 +49,13 @@ public:
     };
 
     explicit AutoFight(BAAS* baas);
+
+    explicit AutoFight(std::unique_ptr<BattleSessionContext> session);
+
+    AutoFight(
+            std::unique_ptr<BattleSessionContext> session,
+            std::unique_ptr<BattleActionContext> action_context
+    );
 
     AutoFight(
             std::unique_ptr<BattleActionContext> action_context,
@@ -117,9 +128,7 @@ private:
 
     std::vector<std::uint8_t> _collect_sorted_updater_indices(const UpdaterScheduleFlags& flags) const;
 
-    BAAS* baas = nullptr;
-    BAASUserConfig* config = nullptr;
-    HeadlessHooks headless_hooks_;
+    std::unique_ptr<BattleSessionContext> session_;
     std::filesystem::path workflow_path;
     std::string workflow_name;
 

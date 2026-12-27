@@ -445,13 +445,44 @@ void test_concurrent_config_update()
 
 void test_thread_pool_rapid_submit_and_shutdown()
 {
-    // Uninitialized pool destruction must not block or crash.
+    // Pool auto-initializes in constructor; destruction without any submissions must not block or crash.
     {
         baas::ThreadPool idle_pool(3);
     }
 
+    // Auto-initialized pool executes tasks immediately without requiring a separate init() call,
+    // and destructor drains all queued tasks cleanly even without an explicit shutdown() call.
+    {
+        std::atomic<int> completed_on_dtor{0};
+        std::vector<std::future<int>> futures;
+        constexpr int kDtorTasks = 64;
+        futures.reserve(kDtorTasks);
+        {
+            baas::ThreadPool pool(4);
+            for (int i = 0; i < kDtorTasks; ++i) {
+                futures.push_back(pool.submit([i, &completed_on_dtor]() {
+                    completed_on_dtor.fetch_add(1, std::memory_order_relaxed);
+                    return i * 5 + 1;
+                }));
+            }
+            // No explicit pool.shutdown(); ~ThreadPool() must drain every queued task.
+        }
+        REQUIRE(
+                completed_on_dtor.load() == kDtorTasks,
+                "ThreadPool destructor must drain all already-queued tasks cleanly"
+        );
+        for (int i = 0; i < kDtorTasks; ++i) {
+            REQUIRE(
+                    futures[static_cast<std::size_t>(i)].get() == i * 5 + 1,
+                    "Every future submitted before ~ThreadPool() must carry its result"
+            );
+        }
+    }
+
+    // Legacy init() remains an idempotent no-op, and rapid submit + explicit shutdown drains all tasks.
     for (int round = 0; round < 40; ++round) {
         baas::ThreadPool pool(4);
+        pool.init();
         pool.init();
 
         constexpr int kTaskCount = 64;
@@ -464,6 +495,7 @@ void test_thread_pool_rapid_submit_and_shutdown()
         }
 
         pool.shutdown();
+        pool.shutdown();
 
         for (int i = 0; i < kTaskCount; ++i) {
             REQUIRE(
@@ -471,13 +503,29 @@ void test_thread_pool_rapid_submit_and_shutdown()
                     "Every queued ThreadPool task must complete before shutdown finishes"
             );
         }
+
+        // Submitting after shutdown() must throw RuntimeError and release captured resources immediately.
+        auto rejected_payload = std::make_shared<int>(99);
+        std::weak_ptr<int> rejected_obs(rejected_payload);
+        REQUIRE_THROWS(
+                baas::RuntimeError,
+                [&]() {
+                    (void)pool.submit([payload = std::move(rejected_payload)]() {
+                        return *payload;
+                    });
+                },
+                "ThreadPool::submit after shutdown must throw RuntimeError"
+        );
+        REQUIRE(
+                rejected_obs.expired(),
+                "Rejected submit after shutdown must not leak captured shared_ptr"
+        );
     }
 
     // Idle workers must release captured shared_ptr objects immediately upon task completion
     // (both normal return and exception) without waiting for subsequent tasks or pool shutdown.
     {
         baas::ThreadPool pool(4);
-        pool.init();
 
         std::vector<std::weak_ptr<int>> observers;
         std::vector<std::future<void>> futures;
