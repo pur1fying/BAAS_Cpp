@@ -9,23 +9,25 @@
 
 #include "BAASLocalHttp.h"
 #include "BAAS_version.h"
-#include "RuntimePaths.h"
-#include "cli/RuntimeInstanceLock.h"
+#include "host/BAASRuntimeInstanceLock.h"
 #include "ocr_server/RemoteOcrClient.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-std::unique_ptr<IOcrBackend> connect_ocr(const CliRequest& request)
+std::unique_ptr<IOcrBackend> connect_ocr(
+        const std::string& endpoint_arg,
+        const std::string& runtime_file
+)
 {
-    auto endpoint = request.value(request.command == CliCommand::FIGHT ? "--ocr-server" : "--server-url");
-    const auto file = request.value("--runtime-file");
-    if (endpoint.empty() && file.empty()) {
+    std::string endpoint = endpoint_arg;
+    if (endpoint.empty() && runtime_file.empty()) {
         return {};
     }
     auto token = ipc_token_from_environment();
     nlohmann::json record;
-    if (!file.empty()) {
-        const auto path = utf8_to_path(file);
+    if (!runtime_file.empty()) {
+        const auto path = BAASTextUtil::utf8_to_path(runtime_file);
         if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path) ||
             std::filesystem::file_size(path) > 16384) {
             throw std::runtime_error("Invalid runtime file");
@@ -45,7 +47,7 @@ std::unique_ptr<IOcrBackend> connect_ocr(const CliRequest& request)
     if (token.empty()) {
         throw std::runtime_error("Missing remote OCR credential");
     }
-    return std::make_unique<RemoteOcrClient>(endpoint, token, random_ipc_token(), record);
+    return std::make_unique<RemoteOcrClient>(endpoint, token, baas_random_ipc_token(), record);
 }
 
 BAAS_NAMESPACE_END

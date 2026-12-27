@@ -3,6 +3,7 @@
 #include "BAASExceptions.h"
 #include "BAAS_version.h"
 #include "log/BAASModuleLogger.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -82,7 +83,9 @@ void log_git_info()
 void init_path(const std::filesystem::path& res_dir)
 {
     if (!res_dir.empty() && !std::filesystem::exists(res_dir)) {
-        throw PathError("Resource directory [ " + res_dir.string() + " ] not exist.");
+        throw PathError(
+                "Resource directory [ " + BAASTextUtil::path_to_utf8(res_dir) + " ] not exist."
+        );
     }
     apply_runtime_paths(RuntimePaths::from_project_dir(res_dir));
 }

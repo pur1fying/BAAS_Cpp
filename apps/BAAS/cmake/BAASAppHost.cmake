@@ -45,28 +45,6 @@ function(_baas_app_host_apply_strict_options target_name)
     endif()
 endfunction()
 
-# Layer 1: Pure read-only OCR runtime settings loader (zero OpenCV / zero BAAS.h / zero ORT).
-add_library(
-        BAAS_ocr_runtime_settings
-        STATIC
-        "${BAAS_PROJECT_PATH}/src/config/BAASOcrRuntimeSettings.cpp"
-)
-add_library(BAAS::OcrRuntimeSettings ALIAS BAAS_ocr_runtime_settings)
-_baas_app_host_apply_strict_options(BAAS_ocr_runtime_settings)
-target_include_directories(
-        BAAS_ocr_runtime_settings
-        PUBLIC
-        "${BAAS_PROJECT_PATH}/include"
-)
-target_link_libraries(
-        BAAS_ocr_runtime_settings
-        PUBLIC
-        BAAS::CoreTypes
-        BAAS::TextUtil
-        PRIVATE
-        BAAS::Logging
-)
-
 get_filename_component(_baas_app_dir "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 # Layer 4: Process host shell, control channel, crash reporting, lock & watchdog

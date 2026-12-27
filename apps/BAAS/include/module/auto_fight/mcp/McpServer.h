@@ -1,13 +1,12 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_MCP_MCPSERVER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_MCP_MCPSERVER_H_
 
-#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
-#include <vector>
 
+#include "cli/BAASMcpCommand.h"
 #include "core_defines.h"
 #include "module/auto_fight/authoring/DraftStore.h"
 #include "module/auto_fight/authoring/FileCommitter.h"
@@ -16,27 +15,16 @@
 
 BAAS_NAMESPACE_BEGIN
 
-struct McpCliOptions {
-    std::string transport = "stdio"; // "stdio" | "http"
-    std::filesystem::path workspace_dir;
-    std::string host = "127.0.0.1";
-    int port = 0;
-    int parent_pid = 0;
-    bool show_help = false;
-    bool require_auth = false;
-    bool no_auth = false;
-};
-
-[[nodiscard]] bool is_mcp_loopback_host(const std::string& host) noexcept;
-
-[[nodiscard]] bool parse_mcp_cli_options(
-        const std::vector<std::string>& utf8_args,
-        McpCliOptions& out_options,
-        std::string& out_error
-);
-
 class McpWorkspaceSession {
+    struct Passkey {};
+
 public:
+    McpWorkspaceSession(
+            Passkey,
+            PathPolicy policy,
+            std::string baas_cpp_commit
+    );
+
     static std::unique_ptr<McpWorkspaceSession> create(
             const std::filesystem::path& workspace_dir,
             const std::string& baas_cpp_commit,
@@ -55,11 +43,6 @@ public:
     }
 
 private:
-    McpWorkspaceSession(
-            PathPolicy policy,
-            std::string baas_cpp_commit
-    );
-
     void report_change(
             const std::string& operation,
             const std::string& relative_path,
@@ -80,7 +63,7 @@ private:
 int report_mcp_failure(const std::string& message);
 
 int run_auto_fight_mcp_server(
-        const std::vector<std::string>& utf8_args,
+        const BAASMcpOptions& opts,
         const std::string& baas_cpp_commit,
         bool legacy
 );

@@ -1,47 +1,22 @@
-#include <filesystem>
+#include <iostream>
 #include <string>
-#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
-#include <shellapi.h>
 #endif
 
+#include "cli/BAASCliCore.h"
 #include "module/auto_fight/workflow/WorkflowCheckCli.h"
 
 #ifndef BAAS_GIT_COMMIT
 #define BAAS_GIT_COMMIT "unknown"
 #endif
-
-namespace {
-
-std::vector<std::string> collect_utf8_args(int argc, char** argv)
-{
-    std::vector<std::string> args;
-#ifdef _WIN32
-    int wargc = 0;
-    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-    if (wargv != nullptr) {
-        args.reserve(static_cast<std::size_t>(wargc));
-        for (int i = 0; i < wargc; ++i) {
-            const auto u8 = std::filesystem::path(wargv[i]).u8string();
-            args.emplace_back(u8.begin(), u8.end());
-        }
-        LocalFree(wargv);
-        return args;
-    }
-#endif
-    args.reserve(static_cast<std::size_t>(argc));
-    for (int i = 0; i < argc; ++i) {
-        args.emplace_back(argv[i]);
-    }
-    return args;
-}
-
-} // namespace
 
 int main(int argc, char** argv)
 {
@@ -50,8 +25,14 @@ int main(int argc, char** argv)
     SetConsoleCP(CP_UTF8);
 #endif
 
+    const baas::BAASCliArgCollectResult collected = baas::baas_collect_utf8_args(argc, argv);
+    if (!collected.ok) {
+        std::cerr << collected.error_message << '\n';
+        return 1;
+    }
+
     return baas::run_workflow_check_cli(
-            collect_utf8_args(argc, argv),
+            collected.args,
             std::string(BAAS_GIT_COMMIT),
             "baas_workflow_check"
     );

@@ -13,6 +13,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "ThreadPool.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
 #include "ocr/OcrLite.h"
@@ -32,6 +33,8 @@ public:
     static BAASOCR& shared();
 
     void shutdown();
+
+    void set_runtime_settings(const BAASOcrRuntimeSettings& settings);
 
     void enable_thread_pool(unsigned int thread_count = 4);
 
@@ -120,6 +123,7 @@ private:
     SharedModelCache<CrnnNet> crnn_cache_;
     std::unique_ptr<ThreadPool> pool_;
     bool thread_pool_enabled_ = false;
+    std::optional<BAASOcrRuntimeSettings> runtime_settings_;
 };
 
 BAAS_NAMESPACE_END

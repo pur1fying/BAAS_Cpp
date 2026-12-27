@@ -87,7 +87,11 @@ public:
     );
 
 private:
+    struct Passkey {};
+
+public:
     RuntimeEventSink(
+            Passkey,
             std::ostream* raw_stream,
             std::unique_ptr<std::ofstream> owned_file,
             EventCallback callback,
@@ -96,6 +100,7 @@ private:
             std::string run_id
     );
 
+private:
     void emit(const std::string& kind, nlohmann::json payload);
 
     std::mutex mutex_;

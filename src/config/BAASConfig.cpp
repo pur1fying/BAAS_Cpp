@@ -66,9 +66,6 @@ BAASConfig::BAASConfig(int type_id)
         case CONFIG_TYPE_CONFIG_NAME_CHANGE:
             path /= "config_name_change.json";
             break;
-        case CONFIG_TYPE_DEFAULT_GLOBAL_SETTING:
-            path /= "global_setting.json";
-            break;
         default:
             throw ValueError("Invalid config type : [ " + std::to_string(type_id) + " ].");
     }
@@ -281,6 +278,5 @@ void BAASConfig::_init_config()
 }
 
 const BAASConfig* config_name_change = nullptr;
-std::unique_ptr<const BAASConfig> default_global_setting;
 
 BAAS_NAMESPACE_END

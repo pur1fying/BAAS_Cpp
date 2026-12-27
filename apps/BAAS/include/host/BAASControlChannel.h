@@ -63,6 +63,7 @@ struct BAASControlChannelConfig {
     std::intptr_t in_handle = -1;
     std::intptr_t out_handle = -1;
     bool take_handle_ownership = true;
+    bool cancel_on_pipe_eof = false;
     std::string role = "app";
     std::size_t max_p0_queue = 256;
     std::size_t max_p1_queue = 2048;

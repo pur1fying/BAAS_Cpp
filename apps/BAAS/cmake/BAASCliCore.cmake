@@ -20,6 +20,7 @@ add_library(BAAS_cli_core STATIC ${BAAS_CLI_CORE_SOURCES})
 add_library(BAAS::CliCore ALIAS BAAS_cli_core)
 
 target_compile_features(BAAS_cli_core PUBLIC cxx_std_20)
+set_target_properties(BAAS_cli_core PROPERTIES BAAS_STRICT_WARNINGS ON)
 if(MSVC)
     target_compile_options(
             BAAS_cli_core
@@ -43,11 +44,24 @@ target_include_directories(
         "${CMAKE_BINARY_DIR}"
 )
 
-target_link_libraries(
-        BAAS_cli_core
-        PUBLIC
-        BAAS::CoreTypes
-)
+if(TARGET BAAS::CoreTypes)
+    target_link_libraries(
+            BAAS_cli_core
+            PUBLIC
+            BAAS::CoreTypes
+    )
+else()
+    target_link_libraries(
+            BAAS_cli_core
+            PUBLIC
+            BAAS::nlohmann_json
+    )
+    get_target_property(_baas_cli_json_includes BAAS::nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
+    if(_baas_cli_json_includes)
+        string(REPLACE "$<CONFIG:Release>" "$<CONFIG:Debug>" _baas_cli_json_debug_includes "${_baas_cli_json_includes}")
+        target_include_directories(BAAS_cli_core SYSTEM PUBLIC ${_baas_cli_json_includes} ${_baas_cli_json_debug_includes})
+    endif()
+endif()
 
 if(WIN32)
     target_link_libraries(BAAS_cli_core PRIVATE shell32)
@@ -82,6 +96,7 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     set_target_properties(
             BAASCliCoreTest
             PROPERTIES
+            BAAS_STRICT_WARNINGS ON
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/bin"
     )
     target_compile_features(BAASCliCoreTest PRIVATE cxx_std_20)

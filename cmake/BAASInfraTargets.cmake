@@ -148,6 +148,28 @@ if(TARGET_OS_NAME STREQUAL "Android")
     target_link_libraries(BAAS_logging PRIVATE log)
 endif()
 
+# Layer 1: Pure read-only OCR runtime settings loader (zero OpenCV, /W3).
+add_library(
+        BAAS_ocr_runtime_settings
+        STATIC
+        "${BAAS_PROJECT_PATH}/src/config/BAASOcrRuntimeSettings.cpp"
+)
+add_library(BAAS::OcrRuntimeSettings ALIAS BAAS_ocr_runtime_settings)
+_baas_apply_strict_compile_options(BAAS_ocr_runtime_settings)
+target_include_directories(
+        BAAS_ocr_runtime_settings
+        PUBLIC
+        "${BAAS_PROJECT_PATH}/include"
+)
+target_link_libraries(
+        BAAS_ocr_runtime_settings
+        PUBLIC
+        BAAS::CoreTypes
+        BAAS::TextUtil
+        PRIVATE
+        BAAS::Logging
+)
+
 # Layer 1 (Wave 1A transitional): Remaining legacy non-OpenCV utilities.
 add_library(
         BAAS_legacy_util
@@ -216,7 +238,6 @@ add_library(
         STATIC
         "${BAAS_PROJECT_PATH}/src/config/BAASConfig.cpp"
         "${BAAS_PROJECT_PATH}/src/config/BAASStaticConfig.cpp"
-        "${BAAS_PROJECT_PATH}/src/config/BAASGlobalSetting.cpp"
         "${BAAS_PROJECT_PATH}/src/config/BAASUserConfig.cpp"
         "${BAAS_PROJECT_PATH}/src/config/Server.cpp"
         "${BAAS_PROJECT_PATH}/src/BAASImageResource.cpp"
@@ -227,4 +248,5 @@ target_link_libraries(
         BAAS_config_and_resource
         PUBLIC
         BAAS::Util
+        BAAS::OcrRuntimeSettings
 )

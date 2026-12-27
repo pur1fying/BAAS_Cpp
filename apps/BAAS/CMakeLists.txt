@@ -3,13 +3,14 @@ BAAS_hr_LOG("APP BAAS")
 project(BAAS_APP VERSION ${BAAS_VERSION_NUMERIC})
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASCliCore.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAppHost.cmake)
 
 if (MSVC)
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/MP>")
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/MP>")
-    add_compile_options(/W0)
+    add_compile_options("$<$<NOT:$<BOOL:$<TARGET_PROPERTY:BAAS_STRICT_WARNINGS>>>:/W0>")
 endif()
 
 option(BAAS_BUNDLE_ADB "Copy adb binaries into bin/" ON)
@@ -41,14 +42,12 @@ baas_copy_local_runtime_resources(
 option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
 message(STATUS "BAAS_APP Use CUDA : ${BAAS_APP_USE_CUDA}")
 
+# Layer 3: Business/runtime auto-fight modules ONLY (zero L4 CLI/Host/MCP/HTTP).
 set(
         BAAS_APP_MODULE_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/cli/ProcessControl.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/cli/RuntimeInstanceLock.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeEventSink.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/RuntimeState.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/mcp/McpServer.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/auto_fight.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/ActionFactory.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/actions/acc_handler.cpp"
@@ -102,13 +101,7 @@ target_link_libraries(
         BAAS::Runtime
         BAAS::YoloEngine
         BAAS::AutoFightWorkflowNative
-        BAAS::AutoFightAuthoringNative
-        BAAS::LocalHttp
 )
-
-if(WIN32)
-    target_link_libraries(BAAS_auto_fight_runtime PRIVATE bcrypt advapi32)
-endif()
 
 if(BUILD_BAAS_DEV_TOOLS)
     target_compile_definitions(
@@ -118,21 +111,17 @@ if(BUILD_BAAS_DEV_TOOLS)
     )
 endif()
 
+# Layer 4: Thin BAAS_APP executable composing CliCore, AppHost, L3 Runtime, OCR, and MCP.
 add_executable(
         BAAS_APP
         main.cpp
-        src/cli/VersionCommand.cpp
-        src/cli/CrashReport.cpp
-        src/cli/CliParser.cpp
-        src/cli/InfoCommand.cpp
         src/cli/OcrCommand.cpp
         src/cli/OcrServeCommand.cpp
         src/cli/OcrConnection.cpp
+        src/module/auto_fight/mcp/McpServer.cpp
 )
 
 set_property(SOURCE
-        src/cli/VersionCommand.cpp
-        src/cli/InfoCommand.cpp
         src/cli/OcrCommand.cpp
         src/cli/OcrConnection.cpp
         APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h"
@@ -147,13 +136,16 @@ endif()
 target_link_libraries(
         BAAS_APP
         PRIVATE
+        BAAS::CliCore
+        BAAS::AppHost
         BAAS_auto_fight_runtime
+        BAAS::AutoFightAuthoringNative
+        BAAS::LocalHttp
         BAAS::OcrServer
         BAAS::RemoteOcrClient
 )
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/${TARGET_OS_NAME}.cmake)
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASAppHost.cmake)
 
 if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_test(
@@ -180,13 +172,9 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
     set(_baas_autofight_test_dir "${CMAKE_BINARY_DIR}/tests/bin")
     add_executable(CrashReportProbe
             "${BAAS_PROJECT_PATH}/tests/infra/CrashReportProbe.cpp"
-            src/cli/CrashReport.cpp
     )
-    target_include_directories(CrashReportProbe PRIVATE include "${BAAS_PROJECT_PATH}/include")
-    if(WIN32)
-        target_sources(CrashReportProbe PRIVATE src/cli/RuntimeInstanceLock.cpp)
-        target_link_libraries(CrashReportProbe PRIVATE BAAS::nlohmann_json advapi32 bcrypt)
-    endif()
+    _baas_app_host_apply_strict_options(CrashReportProbe)
+    target_link_libraries(CrashReportProbe PRIVATE BAAS::AppHost)
     set_target_properties(CrashReportProbe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_baas_autofight_test_dir}")
     add_test(
             NAME CrashReportTest

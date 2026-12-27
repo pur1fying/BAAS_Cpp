@@ -4,7 +4,6 @@
 #define CONFIG_TYPE_STATIC_CONFIG 0
 #define CONFIG_TYPE_DEFAULT_CONFIG 1
 #define CONFIG_TYPE_CONFIG_NAME_CHANGE 2
-#define CONFIG_TYPE_DEFAULT_GLOBAL_SETTING 3
 
 #include <array>
 #include <cassert>
@@ -531,7 +530,6 @@ protected:
 };
 
 extern const BAASConfig* config_name_change;
-extern std::unique_ptr<const BAASConfig> default_global_setting;
 
 BAAS_NAMESPACE_END
 

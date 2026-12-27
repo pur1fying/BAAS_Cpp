@@ -58,17 +58,20 @@ if(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS)
 endif()
 
 if(NOT EMSCRIPTEN)
+    include("${BAAS_PROJECT_PATH}/apps/BAAS/cmake/BAASCliCore.cmake")
     add_library(BAAS_auto_fight_workflow_native STATIC
             "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowCheckCli.cpp"
             "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowFileParser.cpp")
     add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
-    target_link_libraries(BAAS_auto_fight_workflow_native PUBLIC BAAS::AutoFightWorkflowCore)
+    target_link_libraries(BAAS_auto_fight_workflow_native
+            PUBLIC BAAS::AutoFightWorkflowCore
+            PRIVATE BAAS::CliCore)
 endif()
 
 if(NOT EMSCRIPTEN AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_executable(baas_workflow_check
             "${BAAS_PROJECT_PATH}/apps/BAAS/src/workflow_check_main.cpp")
-    target_link_libraries(baas_workflow_check PRIVATE BAAS::AutoFightWorkflowNative)
+    target_link_libraries(baas_workflow_check PRIVATE BAAS::AutoFightWorkflowNative BAAS::CliCore)
     if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
         target_compile_definitions(baas_workflow_check PRIVATE BAAS_GIT_COMMIT="${GIT_COMMIT_HASH}")
     else()

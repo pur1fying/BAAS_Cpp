@@ -13,7 +13,7 @@
 #include <utility>
 
 #include "BAASGlobals.h"
-#include "config/BAASGlobalSetting.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
 #include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
@@ -65,6 +65,13 @@ void BAASOCR::shutdown()
     std::unique_lock<std::shared_mutex> lock(mutex_);
     release_all_locked();
     disable_thread_pool_locked();
+    runtime_settings_.reset();
+}
+
+void BAASOCR::set_runtime_settings(const BAASOcrRuntimeSettings& settings)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    runtime_settings_ = settings;
 }
 
 void BAASOCR::enable_thread_pool(unsigned int thread_count)
@@ -246,15 +253,19 @@ std::vector<int> BAASOCR::init(
 )
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (!gpu_id.has_value()) {
-        gpu_id = global_setting != nullptr ? global_setting->ocr_gpu_id() : -1;
-    }
-    if (!num_thread.has_value()) {
-        num_thread = global_setting != nullptr ? global_setting->ocr_num_thread() : 4;
-    }
-    if (!enable_cpu_memory_arena.has_value()) {
-        enable_cpu_memory_arena =
-                global_setting != nullptr ? global_setting->ocr_enable_cpu_memory_arena() : false;
+    if (!gpu_id.has_value() || !num_thread.has_value() || !enable_cpu_memory_arena.has_value()) {
+        const BAASOcrRuntimeSettings defaults = runtime_settings_.has_value()
+                ? *runtime_settings_
+                : BAASOcrRuntimeSettings::load_or_default(runtime_paths());
+        if (!gpu_id.has_value()) {
+            gpu_id = defaults.gpu_id;
+        }
+        if (!num_thread.has_value()) {
+            num_thread = defaults.num_thread;
+        }
+        if (!enable_cpu_memory_arena.has_value()) {
+            enable_cpu_memory_arena = defaults.enable_cpu_memory_arena;
+        }
     }
 
     PendingModelBatch pending;

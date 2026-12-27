@@ -2,16 +2,15 @@
 
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <utility>
 
-#include <nlohmann/json.hpp>
-
 #include "RuntimePaths.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "log/BAASLogSystem.h"
 #include "log/BAASModuleLogger.h"
+#include "ocr/BAASOCR.h"
 #include "ocr_server/OcrServer.h"
 
 namespace {
@@ -48,14 +47,15 @@ extern "C" void start_server(const char* res_dir)
         ensure_android_logging();
         baas::OcrServerConfig config;
         config.project_dir = baas::utf8_to_path(res_dir);
-        std::ifstream input(config.project_dir / "config/global_setting.json");
-        if (!input) {
-            input.open(config.project_dir / "resource/global_setting.json");
+        const auto settings = baas::BAASOcrRuntimeSettings::load_from_paths(
+                baas::RuntimePaths::from_project_dir(config.project_dir)
+        );
+        if (!settings.loaded_from_file) {
+            return;
         }
-        const auto settings = nlohmann::json::parse(input);
-        const auto& endpoint = settings.at("ocr").at("server");
-        config.host = endpoint.value("host", "127.0.0.1");
-        config.port = endpoint.value("port", 1145);
+        baas::BAASOCR::shared().set_runtime_settings(settings);
+        config.host = settings.server.host;
+        config.port = settings.server.port;
         if (config.port <= 0 || config.port > 65535) {
             return;
         }

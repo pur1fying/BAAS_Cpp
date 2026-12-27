@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -12,17 +13,35 @@
 
 #include "BAASGlobals.h"
 #include "BAAS_version.h"
+#include "RuntimePaths.h"
 #include "cli/OcrConnection.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
-#include "ocr_server/LocalOcrBackend.h"
 #include "ocr/BAASOCR.h"
+#include "ocr_server/LocalOcrBackend.h"
 #include "utils/BAASImageUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+struct LocalOcrScopeGuard {
+    bool active = false;
+
+    ~LocalOcrScopeGuard() noexcept
+    {
+        if (active) {
+            try {
+                BAASOCR::shared().shutdown();
+                BAASStaticConfig::reset();
+            } catch (...) {
+            }
+        }
+    }
+};
 
 double elapsed_ms(Clock::time_point start)
 {
@@ -36,8 +55,23 @@ void prepare_language(const std::string& lang, int gpu_id)
     }
 }
 
-int run_suite(const CliRequest& request, const std::string& selected, int gpu_id)
+void validate_gpu_availability(int gpu_id)
 {
+#ifndef __CUDA__
+    if (gpu_id >= 0) {
+        throw std::invalid_argument("CUDA is unavailable in this build");
+    }
+#else
+    (void)gpu_id;
+#endif
+}
+
+} // namespace
+
+int run_ocr_test_command(const BAASOcrTestOptions& options)
+{
+    validate_gpu_availability(options.gpu_id);
+
     static const std::map<std::string, std::string> samples = {
         {"en-us", "I love Aris"},
         {"ja-jp", "アリスが大好きです"},
@@ -45,13 +79,23 @@ int run_suite(const CliRequest& request, const std::string& selected, int gpu_id
         {"zh-cn", "我爱爱丽丝"},
         {"zh-tw", "我愛愛麗絲"}
     };
+    const std::string& selected = options.lang.empty() ? std::string("all") : options.lang;
     if (selected != "all" && !samples.contains(selected)) {
         throw std::invalid_argument("Unsupported test language");
     }
+
+    LocalOcrScopeGuard ocr_guard;
     const auto start = Clock::now();
     try {
-        init_path(RuntimePaths::resolve_project_dir(utf8_to_path(request.value("--project-dir"))));
+        const auto resolved = RuntimePaths::resolve_project_dir(
+                BAASTextUtil::utf8_to_path(options.project.project_dir)
+        );
+        init_path(resolved);
+        ocr_guard.active = true;
         static_config = BAASStaticConfig::getStaticConfig();
+        BAASOCR::shared().set_runtime_settings(
+                BAASOcrRuntimeSettings::load_or_default(runtime_paths())
+        );
         BAASOCR::shared().update_valid_languages();
     } catch (const std::exception&) {
         const nlohmann::json failure = {
@@ -63,6 +107,7 @@ int run_suite(const CliRequest& request, const std::string& selected, int gpu_id
         std::cout << failure.dump() << '\n';
         return 1;
     }
+
     bool success = true;
     std::set<std::string> detectors;
     auto results = nlohmann::json::array();
@@ -78,7 +123,7 @@ int run_suite(const CliRequest& request, const std::string& selected, int gpu_id
         };
         auto timer = Clock::now();
         try {
-            prepare_language(lang, gpu_id);
+            prepare_language(lang, options.gpu_id);
             timer = Clock::now();
             const auto image = read_bgr_image(path);
             const auto detector = static_config->getString("/ocr_model_name/" + lang + "/det", "");
@@ -108,9 +153,10 @@ int run_suite(const CliRequest& request, const std::string& selected, int gpu_id
         success = success && row.at("ok").get<bool>();
         results.push_back(std::move(row));
     }
+
     const nlohmann::json report = {
         {"schema_version", 1}, {"protocol_version", 1}, {"version", BAAS_VERSION},
-        {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", gpu_id < 0 ? "cpu" : "cuda"},
+        {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", options.gpu_id < 0 ? "cpu" : "cuda"},
         {"suite_id", "ocr-models-v2.0.0-five-v1"}, {"ok", success},
         {"results", std::move(results)}, {"total_ms", elapsed_ms(start)}
     };
@@ -118,51 +164,48 @@ int run_suite(const CliRequest& request, const std::string& selected, int gpu_id
     return success ? 0 : 1;
 }
 
-} // namespace
-
-int run_ocr_command(const CliRequest& request)
+int run_ocr_run_command(const BAASOcrRunOptions& options)
 {
-    const bool suite = request.command == CliCommand::OCR_TEST;
-    const auto lang = request.value("--lang", suite ? "all" : "");
-    const int gpu_id = request.number("--gpu-id", -1, -1, 65535);
-#ifndef __CUDA__
-    if (gpu_id >= 0) {
-        throw std::invalid_argument("CUDA is unavailable in this build");
-    }
-#endif
-    if (!suite && (lang.empty() || !request.options.contains("--image"))) {
+    validate_gpu_availability(options.gpu_id);
+    if (options.lang.empty() || options.image.empty()) {
         throw std::invalid_argument("ocr run requires --lang and --image");
     }
-    if (suite) {
-        return run_suite(request, lang, gpu_id);
-    }
-    auto backend = connect_ocr(request);
+
+    LocalOcrScopeGuard ocr_guard;
+    auto backend = connect_ocr(options.ocr_client.server_url, options.ocr_client.runtime_file);
     if (backend) {
-        if (request.options.contains("--gpu-id")) {
+        if (options.has_gpu_id) {
             throw std::invalid_argument("Remote GPU selection is managed by the server");
         }
-        backend->init_languages({lang});
+        backend->init_languages({options.lang});
     } else {
-        init_path(RuntimePaths::resolve_project_dir(utf8_to_path(request.value("--project-dir"))));
+        const auto resolved = RuntimePaths::resolve_project_dir(
+                BAASTextUtil::utf8_to_path(options.project.project_dir)
+        );
+        init_path(resolved);
+        ocr_guard.active = true;
         static_config = BAASStaticConfig::getStaticConfig();
+        BAASOCR::shared().set_runtime_settings(
+                BAASOcrRuntimeSettings::load_or_default(runtime_paths())
+        );
         BAASOCR::shared().update_valid_languages();
-        prepare_language(lang, gpu_id);
+        prepare_language(options.lang, options.gpu_id);
         backend = std::make_unique<LocalOcrBackend>();
     }
-    const auto image = read_bgr_image(utf8_to_path(request.value("--image")));
-    const auto candidates = request.value("--candidates");
+
+    const auto image = read_bgr_image(BAASTextUtil::utf8_to_path(options.image));
     nlohmann::json output;
     std::string text;
-    if (request.options.contains("--single-line")) {
-        const auto line = backend->ocr_for_single_line(lang, image, candidates);
+    if (options.single_line) {
+        const auto line = backend->ocr_for_single_line(options.lang, image, options.candidates);
         text = line.text;
         output = {{"text", text}, {"char_scores", line.charScores}, {"ocr_time", line.time}};
     } else {
-        const auto result = backend->ocr(lang, image, candidates);
+        const auto result = backend->ocr(options.lang, image, options.candidates);
         text = result.strRes;
         BAASOCR::ocrResult2json(result, output);
     }
-    std::cout << (request.options.contains("--json") ? output.dump() : text) << '\n';
+    std::cout << (options.output.json ? output.dump() : text) << '\n';
     return 0;
 }
 

@@ -28,6 +28,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -177,6 +178,8 @@ struct BAASControlChannel::Impl {
     int writer_wake_write_fd = -1;
 #endif
     bool owns_handles = true;
+    bool cancel_on_pipe_eof = false;
+    bool in_is_pipe = false;
 
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
@@ -541,6 +544,7 @@ struct BAASControlChannel::Impl {
         std::string rx_buffer;
         std::array<char, 4096> chunk{};
         bool discarding_oversized_line = false;
+        bool reached_eof = false;
 
         while (!stop_requested.load(std::memory_order_acquire)) {
             std::size_t bytes_read = 0;
@@ -557,6 +561,7 @@ struct BAASControlChannel::Impl {
                     nullptr
             );
             if (!ok || got == 0) {
+                reached_eof = true;
                 break;
             }
             bytes_read = static_cast<std::size_t>(got);
@@ -573,12 +578,14 @@ struct BAASControlChannel::Impl {
                 if (errno == EINTR) {
                     continue;
                 }
+                reached_eof = true;
                 break;
             }
             if (wake_read_fd >= 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
                 break;
             }
             if (fds[0].revents & (POLLERR | POLLNVAL)) {
+                reached_eof = true;
                 break;
             }
             if (fds[0].revents & (POLLIN | POLLHUP)) {
@@ -587,9 +594,11 @@ struct BAASControlChannel::Impl {
                     if (errno == EINTR) {
                         continue;
                     }
+                    reached_eof = true;
                     break;
                 }
                 if (got == 0) {
+                    reached_eof = true;
                     break;
                 }
                 bytes_read = static_cast<std::size_t>(got);
@@ -628,6 +637,22 @@ struct BAASControlChannel::Impl {
                 BAAS_LOG_WARN(kControlLog, "control.frame_decode_error", "error", decoded.error_message);
                 if (mode != BAASControlTransportMode::LEGACY_V1_STDIO) {
                     send_rpc_error(nullptr, kJsonRpcInvalidRequest, decoded.error_message);
+                }
+            }
+        }
+
+        if (reached_eof && cancel_on_pipe_eof && in_is_pipe &&
+            !stop_requested.load(std::memory_order_acquire)) {
+            if (control_token) {
+                try {
+                    control_token->request_cancel("pipe_eof");
+                } catch (...) {
+                }
+            }
+            if (on_shutdown_requested) {
+                try {
+                    on_shutdown_requested("pipe_eof");
+                } catch (...) {
                 }
             }
         }
@@ -842,6 +867,8 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
     }
 
     impl_->mode = config.mode;
+    impl_->cancel_on_pipe_eof = config.cancel_on_pipe_eof;
+    impl_->in_is_pipe = false;
     impl_->role = config.role.empty() ? std::string("app") : std::move(config.role);
     impl_->max_p0_queue = config.max_p0_queue == 0 ? 256U : config.max_p0_queue;
     impl_->max_p1_queue = config.max_p1_queue == 0 ? 2048U : config.max_p1_queue;
@@ -887,7 +914,8 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
         impl_->in_handle = duplicate_non_inheritable(raw_in);
         impl_->out_handle = duplicate_non_inheritable(raw_out);
         impl_->owns_handles = true;
-        if (!is_valid_win_handle(impl_->in_handle) || !is_valid_win_handle(impl_->out_handle)) {
+        if (config.mode != BAASControlTransportMode::LEGACY_V1_STDIO &&
+            (!is_valid_win_handle(impl_->in_handle) || !is_valid_win_handle(impl_->out_handle))) {
             impl_->close_handles();
             throw RuntimeError("Failed to duplicate stdio handles for control channel");
         }
@@ -905,6 +933,8 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
             }
         }
     }
+    impl_->in_is_pipe = is_valid_win_handle(impl_->in_handle) &&
+                        (GetFileType(impl_->in_handle) == FILE_TYPE_PIPE);
 #else
     (void)std::signal(SIGPIPE, SIG_IGN);
     if (!create_nonblocking_cloexec_pipe(impl_->wake_read_fd, impl_->wake_write_fd) ||
@@ -934,7 +964,8 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
         impl_->in_fd = ::fcntl(src_in, F_DUPFD_CLOEXEC, 3);
         impl_->out_fd = ::fcntl(src_out, F_DUPFD_CLOEXEC, 3);
         impl_->owns_handles = true;
-        if (impl_->in_fd < 0 || impl_->out_fd < 0) {
+        if (config.mode != BAASControlTransportMode::LEGACY_V1_STDIO &&
+            (impl_->in_fd < 0 || impl_->out_fd < 0)) {
             impl_->close_handles();
             throw RuntimeError("Failed to duplicate stdio descriptors for control channel");
         }
@@ -943,9 +974,15 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
             (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
         }
     }
-    const int out_flags = ::fcntl(impl_->out_fd, F_GETFL, 0);
-    if (out_flags >= 0) {
-        (void)::fcntl(impl_->out_fd, F_SETFL, out_flags | O_NONBLOCK);
+    if (impl_->in_fd >= 0) {
+        struct stat st{};
+        impl_->in_is_pipe = (::fstat(impl_->in_fd, &st) == 0 && S_ISFIFO(st.st_mode));
+    }
+    if (impl_->out_fd >= 0) {
+        const int out_flags = ::fcntl(impl_->out_fd, F_GETFL, 0);
+        if (out_flags >= 0) {
+            (void)::fcntl(impl_->out_fd, F_SETFL, out_flags | O_NONBLOCK);
+        }
     }
 #endif
 

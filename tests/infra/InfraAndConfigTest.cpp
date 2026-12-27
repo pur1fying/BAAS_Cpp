@@ -1,5 +1,5 @@
 #include "config/BAASConfig.h"
-#include "config/BAASGlobalSetting.h"
+#include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
 #include "config/BAASUserConfig.h"
 
