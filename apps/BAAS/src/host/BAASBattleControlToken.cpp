@@ -44,6 +44,26 @@ void BAASBattleControlToken::throw_if_cancelled() const
     throw BAASRunCancelledError(reason.empty() ? std::string("Run cancelled") : reason);
 }
 
+void BAASBattleControlToken::wait_until_cancelled() const
+{
+    if (cancelled_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this]() { return cancelled_.load(std::memory_order_acquire); });
+}
+
+bool BAASBattleControlToken::wait_until_cancelled_for(std::chrono::milliseconds timeout) const
+{
+    if (cancelled_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [this]() {
+        return cancelled_.load(std::memory_order_acquire);
+    });
+}
+
 void BAASBattleControlToken::request_pause() noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
