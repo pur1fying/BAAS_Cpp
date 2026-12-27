@@ -84,7 +84,7 @@ private:
     std::string screenshot_method;
     BAASConnection* connection = nullptr;
     int interval = 300;
-    long long last_screenshot_time = 0;
+    std::int64_t last_screenshot_time = 0;
     bool exited_ = true;
 
     FramePool native_pool_{4};

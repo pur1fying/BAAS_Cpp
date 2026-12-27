@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "device/screenshot/BaseScreenshot.h"
 
@@ -27,6 +28,12 @@ public:
     void exit() override;
 
     bool is_lossy() override;
+
+    // Decode raw PNG payload bytes (preserving exact binary bytes including trailing 0x0A/0x0D).
+    [[nodiscard]] static bool decode_png_bytes(
+            const std::string& raw_bytes,
+            cv::Mat& dst
+    );
 };
 
 BAAS_NAMESPACE_END

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 
@@ -135,6 +136,11 @@ public:
     );
 
 private:
+    void init_locked();
+
+    void exit_locked();
+
+    mutable std::mutex action_mutex_;
     double ratio = 1.0;
     BAASConnection* connection = nullptr;
     std::string control_method;

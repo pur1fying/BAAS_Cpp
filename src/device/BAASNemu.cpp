@@ -182,6 +182,9 @@ BAASNemu::InstanceKey BAASNemu::make_instance_key(
 
 std::shared_ptr<BAASNemu> BAASNemu::get_instance(BAASConnection* connection)
 {
+    if (connection == nullptr) {
+        throw NemuIpcError("BAASNemu::get_instance received null connection");
+    }
     const std::string mm_path = connection->emulator_folder_path();
     const int id = MuMu_serial2instance_id(connection->get_serial());
     const InstanceKey key = make_instance_key(mm_path, id);
@@ -446,6 +449,10 @@ int BAASNemu::get_resolution_locked(
         std::pair<int, int>& out_resolution
 ) const
 {
+    if (lib_ == nullptr || lib_->nemu_capture_display == nullptr ||
+        target_connection_id <= 0 || target_display_id < 0) {
+        return -1;
+    }
     return lib_->nemu_capture_display(
             target_connection_id,
             static_cast<unsigned int>(target_display_id),
@@ -546,11 +553,49 @@ void BAASNemu::swipe(
     up_locked();
 }
 
+bool BAASNemu::validate_touch_target(
+        int target_connection_id,
+        int target_display_id,
+        int x,
+        int y,
+        std::pair<int, int> target_resolution,
+        int finger_id
+) noexcept
+{
+    if (target_connection_id <= 0 || target_display_id < 0) {
+        return false;
+    }
+    if (finger_id < 0 || finger_id >= kMaxTouchContacts) {
+        return false;
+    }
+    if (x < 0 || y < 0) {
+        return false;
+    }
+    if (target_resolution.first > 0 && target_resolution.second > 0) {
+        if (x >= target_resolution.first || y >= target_resolution.second) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void BAASNemu::down_locked(
         int x,
         int y
 ) const
 {
+    if (lib_ == nullptr || lib_->nemu_input_event_touch_down == nullptr) {
+        throw NemuIpcError("nemu_input_event_touch_down symbol is not initialized");
+    }
+    if (!validate_touch_target(connection_id, display_id, x, y, resolution, 0)) {
+        throw NemuIpcError(
+                "Invalid Nemu touch_down target (conn_id=" + std::to_string(connection_id) +
+                ", display_id=" + std::to_string(display_id) +
+                ", x=" + std::to_string(x) +
+                ", y=" + std::to_string(y) +
+                ", resolution=" + std::to_string(resolution.first) + "x" + std::to_string(resolution.second) + ")"
+        );
+    }
     if (lib_->nemu_input_event_touch_down(connection_id, display_id, x, y) != 0) {
         throw NemuIpcError("nemu_input_event_touch_down failed");
     }
@@ -572,6 +617,12 @@ void BAASNemu::down(BAASPoint point)
 
 void BAASNemu::up_locked() const
 {
+    if (lib_ == nullptr || lib_->nemu_input_event_touch_up == nullptr) {
+        throw NemuIpcError("nemu_input_event_touch_up symbol is not initialized");
+    }
+    if (connection_id <= 0 || display_id < 0) {
+        throw NemuIpcError("Invalid Nemu touch_up state (not connected or invalid display_id)");
+    }
     if (lib_->nemu_input_event_touch_up(connection_id, display_id) != 0) {
         throw NemuIpcError("nemu_input_event_touch_up failed");
     }

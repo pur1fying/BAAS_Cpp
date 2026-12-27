@@ -1,6 +1,5 @@
 #include "device/control/BAASControl.h"
 
-#include <cassert>
 #include <cmath>
 #include <numbers>
 #include <utility>
@@ -46,7 +45,9 @@ BAASControl::BAASControl(
     : ratio(screen_ratio),
       connection(conn)
 {
-    assert(connection != nullptr);
+    if (connection == nullptr) {
+        throw ValueError("BAASControl received null BAASConnection pointer.");
+    }
     BAAS_LOG_DEBUG(kLog, "control.available_methods", "count", available_methods.size());
     set_control_method(method);
 }
@@ -62,6 +63,7 @@ BAASControl::BAASControl(
 
 BAASControl::~BAASControl()
 {
+    std::lock_guard<std::mutex> lock(action_mutex_);
     if (control != nullptr && !exited_) {
         try {
             control->exit();
@@ -71,10 +73,27 @@ BAASControl::~BAASControl()
     }
 }
 
-void BAASControl::init()
+void BAASControl::init_locked()
 {
+    if (control == nullptr) {
+        throw RuntimeError("BAASControl has no active control backend.");
+    }
     control->init();
     exited_ = false;
+}
+
+void BAASControl::exit_locked()
+{
+    if (control != nullptr && !exited_) {
+        control->exit();
+        exited_ = true;
+    }
+}
+
+void BAASControl::init()
+{
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    init_locked();
 }
 
 void BAASControl::click(
@@ -93,6 +112,10 @@ void BAASControl::click(
         const std::string& description
 )
 {
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    if (control == nullptr) {
+        throw RuntimeError("BAASControl has no active control backend.");
+    }
     set_x_y_offset(x, y, type, offset);
     x = static_cast<int>(static_cast<double>(x) * ratio);
     y = static_cast<int>(static_cast<double>(y) * ratio);
@@ -126,6 +149,10 @@ void BAASControl::click(
         const std::string& description
 )
 {
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    if (control == nullptr) {
+        throw RuntimeError("BAASControl has no active control backend.");
+    }
     gen_click_log(x, y, count, description);
 
     if (offset > 0) {
@@ -170,6 +197,10 @@ void BAASControl::long_click(
         int offset
 )
 {
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    if (control == nullptr) {
+        throw RuntimeError("BAASControl has no active control backend.");
+    }
     set_x_y_offset(x, y, type, offset);
     x = static_cast<int>(static_cast<double>(x) * ratio);
     y = static_cast<int>(static_cast<double>(y) * ratio);
@@ -194,6 +225,10 @@ void BAASControl::swipe(
         double duration
 )
 {
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    if (control == nullptr) {
+        throw RuntimeError("BAASControl has no active control backend.");
+    }
     gen_swipe_log(x1, y1, x2, y2, duration);
     x1 = static_cast<int>(static_cast<double>(x1) * ratio);
     y1 = static_cast<int>(static_cast<double>(y1) * ratio);
@@ -210,13 +245,14 @@ void BAASControl::set_backend(
     if (!custom_backend) {
         throw ValueError("BAASControl::set_backend received null backend.");
     }
+    std::lock_guard<std::mutex> lock(action_mutex_);
     if (control != nullptr && exit_previous && !exited_) {
         control->exit();
         exited_ = true;
     }
     control_method = "custom";
     control = std::move(custom_backend);
-    init();
+    init_locked();
 }
 
 void BAASControl::set_control_method(
@@ -229,6 +265,7 @@ void BAASControl::set_control_method(
         throw RequestHumanTakeOver("Unsupported control method: " + method);
     }
 
+    std::lock_guard<std::mutex> lock(action_mutex_);
     if (method == control_method && control != nullptr) {
         BAAS_LOG_DEBUG(kLog, "control.method_unchanged", "method", method);
         return;
@@ -257,7 +294,7 @@ void BAASControl::set_control_method(
         control = std::make_unique<NemuControl>(connection);
     }
 #endif // _WIN32
-    init();
+    init_locked();
 }
 
 void BAASControl::set_x_y_offset(
@@ -289,10 +326,8 @@ void BAASControl::set_x_y_offset(
 
 void BAASControl::exit()
 {
-    if (control != nullptr && !exited_) {
-        control->exit();
-        exited_ = true;
-    }
+    std::lock_guard<std::mutex> lock(action_mutex_);
+    exit_locked();
 }
 
 void BAASControl::gen_click_log(

@@ -95,6 +95,17 @@ public:
 
     void update_resolution();
 
+    static constexpr int kMaxTouchContacts = 10;
+
+    [[nodiscard]] static bool validate_touch_target(
+            int connection_id,
+            int display_id,
+            int x,
+            int y,
+            std::pair<int, int> resolution,
+            int finger_id = 0
+    ) noexcept;
+
     [[nodiscard]] std::pair<int, int> get_screen_resolution() const;
 
 private:

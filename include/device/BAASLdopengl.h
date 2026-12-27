@@ -56,34 +56,56 @@ public:
 
     ~BAASLdopengl();
 
+    BAASLdopengl(const BAASLdopengl&) = delete;
+    BAASLdopengl& operator=(const BAASLdopengl&) = delete;
+
     void screenshot(cv::Mat& image);
 
     void detect_ldplayer_instance();
 
-    [[nodiscard]] inline int get_instance_id() const noexcept
-    {
-        return instance_id;
-    }
+    [[nodiscard]] int get_instance_id() const;
 
-    [[nodiscard]] inline std::pair<int, int> get_screen_resolution() const noexcept
-    {
-        return resolution;
-    }
+    [[nodiscard]] std::pair<int, int> get_screen_resolution() const;
 
 private:
-    void init_dll();
+    struct HModuleDeleter {
+        void operator()(HMODULE handle) const noexcept
+        {
+            if (handle != nullptr) {
+                FreeLibrary(handle);
+            }
+        }
+    };
+
+    struct ShotInstanceDeleter {
+        void operator()(IScreenShotClass* instance) const noexcept
+        {
+            if (instance != nullptr) {
+                instance->release();
+            }
+        }
+    };
+
+    using ScopedModule = std::unique_ptr<std::remove_pointer_t<HMODULE>, HModuleDeleter>;
+    using ScopedShotInstance = std::unique_ptr<IScreenShotClass, ShotInstanceDeleter>;
+
+    void init_dll_locked();
+
+    void detect_ldplayer_instance_locked();
 
     static std::mutex connections_mutex;
     static std::map<int, std::shared_ptr<BAASLdopengl>> connections;
 
+    mutable std::mutex op_mutex_;
     LDPlayerInfo emu_info;
     std::string ldplayer_install_path;
     int instance_id = -1;
     std::pair<int, int> resolution = {0, 0};
-    HINSTANCE hDllInst = nullptr;
-    CreateShotInstance createShotInstance = nullptr;
     std::string serial;
-    IScreenShotClass* shot_instance = nullptr;
+    // Member destruction order guarantees shot_instance_ releases before FreeLibrary on dll_handle_.
+    ScopedModule dll_handle_;
+    CreateShotInstance createShotInstance = nullptr;
+    ScopedShotInstance shot_instance_;
 };
 
 BAAS_NAMESPACE_END

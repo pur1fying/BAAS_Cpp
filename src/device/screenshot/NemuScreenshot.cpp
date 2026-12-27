@@ -41,7 +41,7 @@ ScreenshotFrame NemuScreenshot::capture(
     return ScreenshotFrame::from_published(
             native_pool.publish(std::move(slot)),
             frame_id,
-            BAASChronoUtil::getCurrentTimeMS(),
+            BAASChronoUtil::monotonic_ms(),
             canonical_pool
     );
 }

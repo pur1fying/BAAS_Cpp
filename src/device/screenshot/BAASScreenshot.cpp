@@ -1,7 +1,6 @@
 #include "device/screenshot/BAASScreenshot.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <utility>
 
@@ -44,9 +43,11 @@ BAASScreenshot::BAASScreenshot(
         double initial_interval
 )
     : connection(conn),
-      last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
+      last_screenshot_time(BAASChronoUtil::monotonic_ms())
 {
-    assert(connection != nullptr);
+    if (connection == nullptr) {
+        throw ValueError("BAASScreenshot received null BAASConnection pointer.");
+    }
     BAAS_LOG_DEBUG(kLog, "screenshot.available_methods", "count", available_methods.size());
     set_screenshot_method(method);
     set_interval(initial_interval);
@@ -56,7 +57,7 @@ BAASScreenshot::BAASScreenshot(
         std::unique_ptr<BaseScreenshot> custom_backend,
         double initial_interval
 )
-    : last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
+    : last_screenshot_time(BAASChronoUtil::monotonic_ms())
 {
     set_backend(std::move(custom_backend), false);
     set_interval(initial_interval);
@@ -75,21 +76,30 @@ BAASScreenshot::~BAASScreenshot()
 
 void BAASScreenshot::init()
 {
+    if (!screenshot_instance) {
+        throw RuntimeError("BAASScreenshot has no active screenshot backend.");
+    }
     screenshot_instance->init();
     exited_ = false;
 }
 
 ScreenshotFrame BAASScreenshot::capture()
 {
+    if (!screenshot_instance) {
+        throw RuntimeError("BAASScreenshot has no active screenshot backend.");
+    }
     ensure_interval();
     const std::uint64_t fid = next_frame_id_.fetch_add(1, std::memory_order_relaxed);
     ScreenshotFrame frame = screenshot_instance->capture(native_pool_, canonical_pool_, fid);
-    last_screenshot_time = BAASChronoUtil::getCurrentTimeMS();
+    last_screenshot_time = BAASChronoUtil::monotonic_ms();
     return frame;
 }
 
 ScreenshotFrame BAASScreenshot::immediate_capture()
 {
+    if (!screenshot_instance) {
+        throw RuntimeError("BAASScreenshot has no active screenshot backend.");
+    }
     const std::uint64_t fid = next_frame_id_.fetch_add(1, std::memory_order_relaxed);
     return screenshot_instance->capture(native_pool_, canonical_pool_, fid);
 }
@@ -108,10 +118,14 @@ void BAASScreenshot::immediate_screenshot(cv::Mat& img)
 
 void BAASScreenshot::ensure_interval() const
 {
-    const long long current_time = BAASChronoUtil::getCurrentTimeMS();
-    const int difference = interval - static_cast<int>(current_time - last_screenshot_time);
-    if (difference > 0) {
-        BAASChronoUtil::sleepMS(difference);
+    if (interval <= 0) {
+        return;
+    }
+    const std::int64_t current_time = BAASChronoUtil::monotonic_ms();
+    const std::int64_t elapsed = current_time - last_screenshot_time;
+    const std::int64_t remaining = static_cast<std::int64_t>(interval) - elapsed;
+    if (remaining > 0) {
+        BAASChronoUtil::sleepMS(static_cast<int>(remaining));
     }
 }
 
@@ -147,6 +161,9 @@ void BAASScreenshot::exit()
 
 bool BAASScreenshot::is_lossy()
 {
+    if (!screenshot_instance) {
+        throw RuntimeError("BAASScreenshot has no active screenshot backend.");
+    }
     return screenshot_instance->is_lossy();
 }
 

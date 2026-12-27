@@ -12,6 +12,7 @@
 #include "config/BAASStaticConfig.h"
 #include "device/BAASConnection.h"
 #include "log/BAASModuleLogger.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -28,7 +29,9 @@ DeviceConnectConfig DeviceConnectConfig::from_user_config(const BAASUserConfig& 
     out.package_name = cfg.getString("/emulator/package_name", "auto");
     out.server = cfg.getString("/emulator/server", "auto");
     out.language = cfg.getString("/emulator/language", "auto");
-    out.emulator_folder_path = cfg.getPath("/emulator/emulator_folder_path", "").string();
+    out.emulator_folder_path = BAASTextUtil::path_to_utf8(
+            cfg.getPath("/emulator/emulator_folder_path", "")
+    );
     return out;
 }
 
@@ -58,7 +61,7 @@ BAASConnectionAttr::BAASConnectionAttr(BAASUserConfig* cfg)
 
 BAASConnectionAttr::BAASConnectionAttr(const std::string& cfg_path)
 {
-    const BAASUserConfig local_cfg(cfg_path);
+    const BAASUserConfig local_cfg(BAASTextUtil::utf8_to_path(cfg_path));
     connect_cfg_ = DeviceConnectConfig::from_user_config(local_cfg);
     BAAS_LOG_INFO(kLog, "device.adb_binary", "path", adb_binary());
     serial = connect_cfg_.serial;
@@ -69,11 +72,11 @@ std::string BAASConnectionAttr::adb_binary()
 {
     const std::filesystem::path& runtime_adb = runtime_paths().adb_path;
     if (!runtime_adb.empty() && std::filesystem::exists(runtime_adb)) {
-        return runtime_adb.string();
+        return BAASTextUtil::path_to_utf8(runtime_adb);
     }
     if (static_config != nullptr) {
         for (const auto& candidate : static_config->adb_binary_dirs()) {
-            if (!candidate.empty() && std::filesystem::exists(candidate)) {
+            if (!candidate.empty() && std::filesystem::exists(BAASTextUtil::utf8_to_path(candidate))) {
                 return candidate;
             }
         }
