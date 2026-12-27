@@ -25,8 +25,6 @@ public:
             BAASLogLevel level
     );
 
-    static void clear_level_filters();
-
     static void flush() noexcept;
 
     [[nodiscard]] static bool emergency_flush_to(const std::filesystem::path& output_path) noexcept;

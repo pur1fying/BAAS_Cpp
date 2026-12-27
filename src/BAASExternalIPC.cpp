@@ -2,8 +2,9 @@
 
 #include <cstdint>
 #include <cstring>
-#include <iostream>
 #include <filesystem>
+
+#include "log/BAASModuleLogger.h"
 
 #ifdef _WIN32
     #include <windows.h>
@@ -317,7 +318,8 @@ void* Shared_Memory::get_shared_memory(
     } catch (const Shared_Memory_Error&) {
         return nullptr;
     } catch (const std::exception& e) {
-        std::cerr << e.what() << std::endl;
+        static const auto kLog = baas_get_logger("ipc.shm");
+        BAAS_LOG_ERROR(kLog, "ipc.shm.get_failed", "name", name, "error", e.what());
         return nullptr;
     }
 }

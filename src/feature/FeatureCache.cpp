@@ -127,7 +127,7 @@ bool FeatureCache::appear(
     FeatureState& state = ensure_state_unlocked(feature_name);
     if (state.round_feature_appear_state.has_value()) {
         if (show_log) {
-            BAAS_LOG_DEBUG(
+            BAAS_LOG_INFO(
                     kLog,
                     "feature.cache_hit",
                     "name",
@@ -157,9 +157,9 @@ bool FeatureCache::appear(
                     "Feature [ " + feature_name + " ] compare error : " + std::string(error.what())
             );
         }
-        if (show_log && !output.log.empty() && kLog.should_log(BAASLogLevel::DEBUG)) {
+        if (show_log && !output.log.empty() && kLog.should_log(BAASLogLevel::INFO)) {
             for (const auto& entry : output.log) {
-                BAAS_LOG_DEBUG(kLog, "feature.compare_detail", "name", feature_name, "detail", entry);
+                BAAS_LOG_INFO(kLog, "feature.compare_detail", "name", feature_name, "detail", entry);
             }
         }
         if (feature.is_primitive() ||
