@@ -1,17 +1,43 @@
 #include "config/BAASConfig.h"
 
+#include <charconv>
+#include <cstddef>
 #include <fstream>
-#include <vector>
+#include <string>
 
 #include "BAASGlobals.h"
 #include "log/BAASModuleLogger.h"
-#include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
 
 const auto kLog = baas_get_logger("config");
+
+bool parse_rfc6901_array_index(
+        const std::string& token,
+        std::size_t& out_index
+) noexcept
+{
+    if (token.empty()) {
+        return false;
+    }
+    if (token.size() > 1 && token[0] == '0') {
+        return false;
+    }
+    if (token[0] < '0' || token[0] > '9') {
+        return false;
+    }
+    std::size_t value = 0;
+    const char* const begin = token.data();
+    const char* const end = begin + token.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    out_index = value;
+    return true;
+}
 
 } // namespace
 
@@ -93,7 +119,7 @@ BAASConfig::BAASConfig(const std::filesystem::path& rel_path)
 }
 
 BAASConfig::BAASConfig(const std::string& rel_path)
-    : BAASConfig(std::filesystem::path(rel_path))
+    : BAASConfig(BAASTextUtil::utf8_to_path(rel_path))
 {
 }
 
@@ -107,62 +133,41 @@ void BAASConfig::save()
     }
     std::ofstream file(path, std::ios::out | std::ios::trunc);
     if (!file.is_open()) {
-        throw PathError("Failed to open config file for writing : [ " + path.string() + " ]");
+        throw PathError("Failed to open config file for writing : [ " + BAASTextUtil::path_to_utf8(path) + " ]");
     }
     file << config.dump(4);
 }
 
 void BAASConfig::remove(const std::string& key)
 {
-    assert(!key.empty());
     if (key.empty()) {
         throw_key_error("Key cannot be empty.");
     }
-    if (key.find('/') == std::string::npos) {
+    if (key[0] != '/') {
         auto it = findByKey(key);
         config.erase(it);
         return;
     }
 
-    std::vector<std::string> keys;
-    BAASStringUtil::stringSplit(key, '/', keys);
-    if (keys.empty()) {
+    nlohmann::json::json_pointer ptr;
+    try {
+        ptr = nlohmann::json::json_pointer(key);
+    } catch (const nlohmann::json::parse_error& e) {
+        throw_key_error("Key [ " + key + " ] invalid pointer : " + std::string(e.what()));
+    }
+    if (ptr.empty()) {
+        throw_key_error("Key [ " + key + " ] cannot remove root.");
+    }
+
+    const std::string leaf = ptr.back();
+    const nlohmann::json::json_pointer parent = ptr.parent_pointer();
+    nlohmann::json* tar = nullptr;
+    try {
+        tar = parent.empty() ? &config : &config.at(parent);
+    } catch (const std::exception&) {
         throw_key_error("Key [ " + key + " ] not found.");
     }
 
-    nlohmann::json* tar = &config;
-    const int last_idx = static_cast<int>(keys.size()) - 1;
-    for (int i = 0; i < last_idx; ++i) {
-        if (tar->is_object()) {
-            auto it = tar->find(keys[i]);
-            if (it == tar->end()) {
-                throw_key_error("Key [ " + key + " ] not found.");
-            }
-            tar = &(*it);
-        } else if (tar->is_array()) {
-            std::size_t idx = 0;
-            std::size_t parsed_chars = 0;
-            try {
-                int parsed = std::stoi(keys[i], &parsed_chars);
-                if (parsed_chars != keys[i].size() || parsed < 0) {
-                    throw_key_error("Invalid array index in key [ " + key + " ].");
-                }
-                idx = static_cast<std::size_t>(parsed);
-            } catch (const BAASException&) {
-                throw;
-            } catch (const std::exception& e) {
-                throw_key_error(e.what());
-            }
-            if (idx >= tar->size()) {
-                throw_key_error("Array index out of range in key [ " + key + " ].");
-            }
-            tar = &((*tar)[idx]);
-        } else {
-            throw_key_error("Key [ " + key + " ] not found.");
-        }
-    }
-
-    const std::string& leaf = keys[last_idx];
     if (tar->is_object()) {
         auto it = tar->find(leaf);
         if (it == tar->end()) {
@@ -171,20 +176,8 @@ void BAASConfig::remove(const std::string& key)
         tar->erase(it);
     } else if (tar->is_array()) {
         std::size_t idx = 0;
-        std::size_t parsed_chars = 0;
-        try {
-            int parsed = std::stoi(leaf, &parsed_chars);
-            if (parsed_chars != leaf.size() || parsed < 0) {
-                throw_key_error("Invalid array index in key [ " + key + " ].");
-            }
-            idx = static_cast<std::size_t>(parsed);
-        } catch (const BAASException&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw_key_error(e.what());
-        }
-        if (idx >= tar->size()) {
-            throw_key_error("Array index out of range in key [ " + key + " ].");
+        if (!parse_rfc6901_array_index(leaf, idx) || idx >= tar->size()) {
+            throw_key_error("Invalid or out-of-range array index in key [ " + key + " ].");
         }
         tar->erase(idx);
     } else {
@@ -211,48 +204,8 @@ nlohmann::json BAASConfig::unflatten_json(const nlohmann::json& flat)
     return flat.unflatten();
 }
 
-void BAASConfig::my_flatten()
-{
-    config = flatten_json(config);
-}
-
-void BAASConfig::my_unflatten()
-{
-    config = unflatten_json(config);
-}
-
-void BAASConfig::diff(
-        const nlohmann::json& j,
-        nlohmann::json& result
-) const
-{
-    result = nlohmann::json::diff(j, config);
-}
-
-void BAASConfig::clear() noexcept
-{
-    config.clear();
-}
-
-void BAASConfig::replace_all(const nlohmann::json& new_config)
-{
-    config = new_config;
-}
-
-void BAASConfig::log_key_created(const std::string& key) const
-{
-    if (path.empty()) {
-        BAAS_LOG_INFO(kLog, "config.key_created", "key", key);
-    } else {
-        BAAS_LOG_INFO(kLog, "config.key_created", "key", key, "path", path);
-    }
-}
-
 void BAASConfig::_check_p(const std::filesystem::path& rel_path)
 {
-    config_name = BAASTextUtil::path_to_utf8(rel_path.parent_path());
-    config_type = BAASTextUtil::path_to_utf8(rel_path.filename());
-
     if (rel_path.filename().extension() != ".json") {
         throw ValueError("Config file must be a json file : [ " + BAASTextUtil::path_to_utf8(rel_path) + " ]");
     }

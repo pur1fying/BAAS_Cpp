@@ -415,6 +415,284 @@ def main():
                 quiet_http.kill()
                 quiet_http.wait(timeout=5.0)
 
+        # 5. Stage 3 split-transport, HTTP timeout, malformed body, /status, and BLOAT-9 tool helper checks.
+        split_ws = ws / f"split_{sentinel_token}"
+        split_ws.mkdir()
+        split_http = subprocess.Popen(
+            [
+                str(baas_app), "mcp", "--transport", "http", "--host", "127.0.0.1",
+                "--port", "0", "--workspace", str(split_ws),
+            ],
+            cwd=str(ws),
+            env=env_with_token,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            split_port_holder = []
+            split_stderr_lines = []
+            split_ready = threading.Event()
+
+            def read_split_stderr():
+                while True:
+                    line = split_http.stderr.readline().decode("utf-8", "replace")
+                    if not line:
+                        break
+                    assert sentinel_token not in line, "Raw BAAS_IPC_TOKEN leaked on split HTTP MCP stderr"
+                    split_stderr_lines.append(line)
+                    m = re.search(r"MCP_HTTP_LISTENING\s+http://127\.0\.0\.1:(\d+)/mcp", line)
+                    if m and not split_port_holder:
+                        split_port_holder.append(int(m.group(1)))
+                        split_ready.set()
+
+            t_split = threading.Thread(target=read_split_stderr, daemon=True)
+            t_split.start()
+            assert split_ready.wait(timeout=5.0) and split_port_holder, "Timed out waiting for split HTTP MCP"
+            split_port = split_port_holder[0]
+
+            def http_raw_request(method, path, body=b"", headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", split_port, timeout=5.0)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    return resp.status, raw
+                finally:
+                    conn.close()
+
+            auth_bearer = {"Authorization": f"Bearer {sentinel_token}"}
+            auth_x_hdr = {"X-BAAS-Token": sentinel_token, "Content-Type": "application/json"}
+
+            # 5a. /healthz, /status, and /mcp auth & loopback boundary checks.
+            st, body = http_raw_request("GET", "/healthz")
+            assert st == 200 and json.loads(body) == {"ok": True}, (st, body)
+            st, _ = http_raw_request("GET", "/status")
+            assert st == 401, f"Expected 401 on unauthenticated /status, got {st}"
+            st, _ = http_raw_request("GET", "/status", headers={**auth_bearer, "Host": "evil.example"})
+            assert st == 403, f"Expected 403 on bad Host /status, got {st}"
+            st, body = http_raw_request("GET", "/status", headers=auth_bearer)
+            assert st == 200, (st, body)
+            status_doc = json.loads(body)
+            assert status_doc["type"] == "mcp_status" and status_doc["status"]["transport"] == "http"
+            assert status_doc["status"]["running"] is True
+            st, _ = http_raw_request("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+            assert st == 401, f"Expected 401 on unauthenticated POST /mcp, got {st}"
+
+            # 5b. Malformed JSON bodies, empty body, non-object JSON, notification 202, unknown tool, and 413 cap.
+            st, body = http_raw_request("POST", "/mcp", body=b"{not valid json", headers=auth_x_hdr)
+            assert st == 200, (st, body)
+            err_doc = json.loads(body)
+            assert err_doc["id"] is None and err_doc["error"]["code"] == -32700, err_doc
+
+            st, body = http_raw_request("POST", "/mcp", body=b"", headers=auth_x_hdr)
+            assert st == 200, (st, body)
+            err_doc = json.loads(body)
+            assert err_doc["id"] is None and err_doc["error"]["code"] == -32700, err_doc
+
+            st, body = http_raw_request("POST", "/mcp", body=b"[1, 2, 3]", headers=auth_x_hdr)
+            assert st == 200, (st, body)
+            err_doc = json.loads(body)
+            assert err_doc["id"] is None and err_doc["error"]["code"] == -32600, err_doc
+
+            st, body = http_raw_request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8"),
+                headers=auth_x_hdr,
+            )
+            assert st == 202 and body == b"", (st, body)
+
+            st, body = http_raw_request(
+                "POST",
+                "/mcp",
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "tools/call",
+                    "params": {"name": "no_such_tool"},
+                }).encode("utf-8"),
+                headers=auth_x_hdr,
+            )
+            assert st == 200, (st, body)
+            err_doc = json.loads(body)
+            assert err_doc["id"] == 501 and err_doc["error"]["code"] == -32601, err_doc
+
+            oversize_conn = http.client.HTTPConnection("127.0.0.1", split_port, timeout=5.0)
+            try:
+                oversize_conn.putrequest("POST", "/mcp")
+                oversize_conn.putheader("Host", f"127.0.0.1:{split_port}")
+                oversize_conn.putheader("X-BAAS-Token", sentinel_token)
+                oversize_conn.putheader("Content-Type", "application/json")
+                oversize_conn.putheader("Content-Length", str(20 * 1024 * 1024))
+                oversize_conn.endheaders()
+                oversize_resp = oversize_conn.getresponse()
+                oversize_resp.read()
+                assert oversize_resp.status == 413, f"Expected 413 for oversized payload, got {oversize_resp.status}"
+            finally:
+                oversize_conn.close()
+
+            # 5c. HTTP read timeout (stalled partial POST must be closed by server and not wedge subsequent requests).
+            t_start = time.monotonic()
+            with socket.create_connection(("127.0.0.1", split_port), timeout=5.0) as slow_sock:
+                slow_sock.settimeout(8.0)
+                partial_req = (
+                    f"POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{split_port}\r\n"
+                    f"X-BAAS-Token: {sentinel_token}\r\n"
+                    f"Content-Length: 1024\r\n\r\n"
+                    f'{{"jsonrpc": '
+                ).encode("utf-8")
+                slow_sock.sendall(partial_req)
+                try:
+                    slow_reply = slow_sock.recv(4096)
+                except ConnectionResetError:
+                    slow_reply = b""
+            elapsed = time.monotonic() - t_start
+            assert 1.5 <= elapsed < 7.5, (
+                f"Expected MCP HTTP read timeout (~3s), got {elapsed:.2f}s (reply={slow_reply!r})"
+            )
+
+            # Server must immediately remain responsive after dropping stalled client.
+            st, body = http_raw_request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 502, "method": "ping"}).encode("utf-8"),
+                headers=auth_x_hdr,
+            )
+            assert st == 200 and json.loads(body) == {"jsonrpc": "2.0", "id": 502, "result": {}}, (st, body)
+
+            # 5d. Consolidated tool-helper & workspace-change notification checks over HTTP.
+            def http_tool_call(req_id, tool_name, arguments):
+                st_c, raw_c = http_raw_request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    }).encode("utf-8"),
+                    headers=auth_x_hdr,
+                )
+                assert st_c == 200, (st_c, raw_c)
+                parsed_c = json.loads(raw_c)
+                check_no_smart_keys(parsed_c)
+                return parsed_c["result"]
+
+            c_res = http_tool_call(510, "create_workflow", {"relative_path": "split/stage3.json", "start_state": "s0"})
+            assert c_res["isError"] is False and c_res["structuredContent"]["ok"] is True
+
+            v_ok = http_tool_call(511, "validate_workflow", {"relative_path": "split/stage3.json"})
+            assert v_ok["isError"] is False and v_ok["structuredContent"]["has_errors"] is False
+
+            v_bad = http_tool_call(512, "validate_workflow", {"relative_path": "../escape.json"})
+            assert v_bad["isError"] is True
+            assert v_bad["structuredContent"]["error"]["code"] == "PARENT_TRAVERSAL_REJECTED"
+
+            sc_ok = http_tool_call(513, "get_contextual_schema", {"relative_path": "split/stage3.json"})
+            assert sc_ok["isError"] is False and "schema" in sc_ok["structuredContent"]
+
+            sc_bad = http_tool_call(514, "get_contextual_schema", {"draft_id": "missing_draft"})
+            assert sc_bad["isError"] is True and sc_bad["structuredContent"]["error"]["code"] == "DRAFT_NOT_FOUND"
+
+            sha_bad = http_tool_call(
+                515,
+                "apply_file_operations",
+                {
+                    "relative_path": "split/stage3.json",
+                    "expected_sha256": "0" * 64,
+                    "operations": [{"op": "create_state", "name": "s1"}],
+                },
+            )
+            assert sha_bad["isError"] is True and sha_bad["structuredContent"]["applied"] is False
+            assert sha_bad["structuredContent"]["error"]["code"] == "REVISION_CONFLICT"
+
+            miss_ops = http_tool_call(516, "apply_file_operations", {"relative_path": "split/stage3.json"})
+            assert miss_ops["isError"] is True and miss_ops["structuredContent"]["error"]["code"] == "MISSING_OPERATIONS"
+
+            app_ok = http_tool_call(
+                517,
+                "apply_file_operations",
+                {
+                    "relative_path": "split/stage3.json",
+                    "operations": [{"op": "create_state", "name": "s1"}],
+                },
+            )
+            assert app_ok["isError"] is False and app_ok["structuredContent"]["applied"] is True
+
+            ren_ok = http_tool_call(
+                518,
+                "rename_workflow",
+                {"source_relative_path": "split/stage3.json", "target_relative_path": "split/stage3_renamed.json"},
+            )
+            assert ren_ok["isError"] is False
+
+            del_res = http_tool_call(
+                519,
+                "delete_workflow",
+                {"relative_path": "split/stage3_renamed.json", "confirm_delete": True},
+            )
+            assert del_res["isError"] is False and del_res["structuredContent"]["deleted"] is True
+
+            split_http.stdin.write(b"stop\n")
+            split_http.stdin.close()
+            assert split_http.wait(timeout=5.0) == 0
+            t_split.join(timeout=2.0)
+
+            ws_events = []
+            for ln in split_stderr_lines:
+                if ln.startswith("{"):
+                    doc = json.loads(ln)
+                    if doc.get("type") == "workspace_changed":
+                        ws_events.append(doc)
+            assert [e["op"] for e in ws_events] == [
+                "create_workflow",
+                "apply_file_operations",
+                "rename_workflow",
+                "delete_workflow",
+            ], ws_events
+        finally:
+            if split_http.poll() is None:
+                split_http.kill()
+                split_http.wait(timeout=5.0)
+
+        # 5e. Split stdio transport: CRLF framing, empty line skip, and workspace_changed event emission.
+        stdio_split_input = (
+            b"\r\n\n"
+            + json.dumps({
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "tools/call",
+                "params": {"name": "create_workflow", "arguments": {"relative_path": "stdio_split.json"}},
+            }).encode("utf-8")
+            + b"\r\n\r\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 602, "method": "ping"}).encode("utf-8")
+            + b"\r\n"
+        )
+        stdio_split = subprocess.run(
+            [str(baas_app), "mcp", "--transport", "stdio", "--workspace", str(split_ws)],
+            cwd=str(ws),
+            env=env_with_token,
+            input=stdio_split_input,
+            capture_output=True,
+            timeout=10.0,
+        )
+        assert stdio_split.returncode == 0, stdio_split
+        stdio_out_lines = [json.loads(ln) for ln in stdio_split.stdout.decode("utf-8").splitlines() if ln.strip()]
+        assert len(stdio_out_lines) == 2, stdio_out_lines
+        assert stdio_out_lines[0]["id"] == 601 and stdio_out_lines[0]["result"]["isError"] is False
+        assert stdio_out_lines[1] == {"jsonrpc": "2.0", "id": 602, "result": {}}
+        stdio_err_text = stdio_split.stderr.decode("utf-8", "replace")
+        assert sentinel_token not in stdio_err_text
+        stdio_err_docs = [json.loads(ln) for ln in stdio_err_text.splitlines() if ln.strip()]
+        assert any(d.get("type") == "mcp_status" and d["status"]["transport"] == "stdio" for d in stdio_err_docs)
+        assert any(
+            d.get("type") == "workspace_changed" and d.get("op") == "create_workflow"
+            and d.get("relative_path") == "stdio_split.json"
+            for d in stdio_err_docs
+        ), stdio_err_docs
+
     print("BAAS_APP --mcp stdio and loopback HTTP end-to-end verification passed.")
 
 

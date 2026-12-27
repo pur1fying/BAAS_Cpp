@@ -40,7 +40,7 @@ endfunction()
 if(TARGET BAAS::httplib)
     add_library(BAAS_local_http STATIC "${BAAS_PROJECT_PATH}/src/BAASLocalHttp.cpp")
     add_library(BAAS::LocalHttp ALIAS BAAS_local_http)
-    _baas_apply_common_compile_options(BAAS_local_http)
+    _baas_apply_strict_compile_options(BAAS_local_http)
     target_include_directories(BAAS_local_http PUBLIC "${BAAS_PROJECT_PATH}/include")
     target_link_libraries(BAAS_local_http PUBLIC BAAS::httplib)
     if(WIN32)
@@ -144,7 +144,7 @@ if(NOT TARGET_OS_NAME STREQUAL "Android")
             "${BAAS_PROJECT_PATH}/src/BAASExternalIPC.cpp"
     )
     add_library(BAAS::Ipc ALIAS BAAS_ipc)
-    _baas_apply_common_compile_options(BAAS_ipc)
+    _baas_apply_strict_compile_options(BAAS_ipc)
     target_compile_definitions(
             BAAS_ipc
             PUBLIC
@@ -196,7 +196,7 @@ add_library(
 )
 set_property(SOURCE "${BAAS_PROJECT_PATH}/src/BAASGlobals.cpp"
         APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/BAAS_version.h")
-_baas_apply_common_compile_options(BAAS_legacy_util)
+_baas_apply_strict_compile_options(BAAS_legacy_util)
 target_include_directories(
         BAAS_legacy_util
         PRIVATE
@@ -254,7 +254,7 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/BAASImageResource.cpp"
 )
 add_library(BAAS::ConfigAndResource ALIAS BAAS_config_and_resource)
-_baas_apply_common_compile_options(BAAS_config_and_resource)
+_baas_apply_strict_compile_options(BAAS_config_and_resource)
 target_link_libraries(
         BAAS_config_and_resource
         PUBLIC

@@ -2,7 +2,6 @@
 #define BAAS_CPP_CONFIG_BAASSTATICCONFIG_H_
 
 #include <memory>
-
 #include <string>
 #include <vector>
 
@@ -15,9 +14,13 @@ class BAASStaticConfig : public BAASConfig {
 
 public:
     explicit BAASStaticConfig(Key);
+
+    BAASStaticConfig(const BAASStaticConfig&) = delete;
+    BAASStaticConfig& operator=(const BAASStaticConfig&) = delete;
+
     static void reset() noexcept;
 
-    static const BAASStaticConfig* getStaticConfig();
+    [[nodiscard]] static const BAASStaticConfig* getStaticConfig();
 
     [[nodiscard]] inline std::vector<std::string> adb_binary_dirs() const noexcept
     {
