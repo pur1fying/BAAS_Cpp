@@ -20,7 +20,6 @@ BAASAppHost::BAASAppHost()
 }
 
 BAASAppHost::BAASAppHost(BAASAppHostConfig config)
-    : control_token_(std::make_shared<BAASBattleControlToken>())
 {
     start(std::move(config));
 }
@@ -37,7 +36,6 @@ void BAASAppHost::start(BAASAppHostConfig config)
     }
 
     role_ = config.role.empty() ? std::string("app") : config.role;
-    // Reset any stale state from a previous lifecycle before starting fresh.
     ocr_settings_.reset();
     control_channel_.reset();
     control_token_ = std::make_shared<BAASBattleControlToken>();
@@ -46,6 +44,9 @@ void BAASAppHost::start(BAASAppHostConfig config)
         // 1. Platform networking guard.
         if (config.init_winsock) {
             winsock_guard_.emplace();
+            if (!winsock_guard_->initialized()) {
+                throw RuntimeError("Failed to initialize Winsock");
+            }
         }
 
         // 2. Runtime directory resolution via auto-detection sentinel (never writes to disk).
@@ -56,7 +57,7 @@ void BAASAppHost::start(BAASAppHostConfig config)
         // 3. Structured logging system.
         if (config.enable_logging) {
             BAASLogConfig log_cfg = config.log_config;
-            if (log_cfg.role.empty() || log_cfg.role == "app") {
+            if (log_cfg.role.empty() || (role_ != "app" && log_cfg.role == "app")) {
                 log_cfg.role = role_;
             }
             BAASLogSystem::init(log_cfg);
@@ -64,13 +65,13 @@ void BAASAppHost::start(BAASAppHostConfig config)
         }
 
         // 4. Explicit RAII crash reporting (no static destructor).
-        if (config.enable_crash_report) {
-            (void)crash_report_.install(config.crash_report_config);
+        if (config.enable_crash_report && !crash_report_.install(config.crash_report_config)) {
+            BAAS_LOG_WARN(kHostLog, "app_host.crash_report_install_failed", "role", role_);
         }
 
-        // 5. Pure read-only OCR runtime settings.
+        // 5. Pure read-only OCR runtime settings (consistent fallback with OcrCommand/BAASOCR).
         if (config.load_ocr_runtime_settings) {
-            ocr_settings_ = BAASOcrRuntimeSettings::load_from_paths(paths_);
+            ocr_settings_ = BAASOcrRuntimeSettings::load_or_default(paths_);
         }
 
         // 6. Cross-process exclusive runtime instance lock.
@@ -100,7 +101,7 @@ void BAASAppHost::start(BAASAppHostConfig config)
         // 8. Symmetric JSON-RPC control & event plane.
         if (config.enable_control_channel) {
             BAASControlChannelConfig ch_cfg = std::move(config.control_channel_config);
-            if (ch_cfg.role.empty() || ch_cfg.role == "app") {
+            if (ch_cfg.role.empty()) {
                 ch_cfg.role = role_;
             }
             if (!ch_cfg.control_token) {
@@ -146,36 +147,43 @@ void BAASAppHost::shutdown() noexcept
     }
     process_control_.stop();
 
-    // 2. Execute registered shutdown hooks in strict LIFO order while crash report & logging live.
-    std::vector<ShutdownHook> hooks;
-    {
-        std::lock_guard<std::mutex> lock(hooks_mutex_);
-        hooks.swap(shutdown_hooks_);
-    }
-    for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) {
-        if (!it->fn) {
-            continue;
+    // 2. Execute registered shutdown hooks in strict LIFO order (including re-entrantly added hooks).
+    for (;;) {
+        std::vector<ShutdownHook> hooks;
+        {
+            std::lock_guard<std::mutex> lock(hooks_mutex_);
+            if (shutdown_hooks_.empty()) {
+                break;
+            }
+            hooks.swap(shutdown_hooks_);
         }
-        try {
-            it->fn();
-        } catch (const std::exception& err) {
-            BAAS_LOG_ERROR(
-                    kHostLog,
-                    "app_host.shutdown_hook_failed",
-                    "hook", it->name,
-                    "error", err.what()
-            );
-        } catch (...) {
-            BAAS_LOG_ERROR(
-                    kHostLog,
-                    "app_host.shutdown_hook_failed",
-                    "hook", it->name,
-                    "error", "unknown"
-            );
+        for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) {
+            if (!it->fn) {
+                continue;
+            }
+            try {
+                it->fn();
+            } catch (const std::exception& err) {
+                BAAS_LOG_ERROR(
+                        kHostLog,
+                        "app_host.shutdown_hook_failed",
+                        "hook", it->name,
+                        "error", err.what()
+                );
+            } catch (...) {
+                BAAS_LOG_ERROR(
+                        kHostLog,
+                        "app_host.shutdown_hook_failed",
+                        "hook", it->name,
+                        "error", "unknown"
+                );
+            }
         }
     }
 
-    // 3. Release exclusive runtime instance lock.
+    // 3. Release exclusive runtime instance lock and clear post-shutdown optional state.
+    control_channel_.reset();
+    ocr_settings_.reset();
     instance_lock_.reset();
 
     // 4. Uninstall crash report before tearing down logging and before process loader lock.

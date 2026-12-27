@@ -1,12 +1,13 @@
 #include "host/BAASRuntimeInstanceLock.h"
 
-#include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
-#include <fstream>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -17,9 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <aclapi.h>
-#include <bcrypt.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -27,55 +27,12 @@
 #endif
 
 #include "BAASExceptions.h"
+#include "HostOsUtil.h"
 #include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
-
-#ifdef _WIN32
-using ScopedWinHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
-
-struct OwnerOnlySecurity {
-    alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
-    alignas(ACL) std::array<std::byte, sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE> acl{};
-    SECURITY_DESCRIPTOR descriptor{};
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, FALSE};
-
-    bool initialize() noexcept
-    {
-        HANDLE raw_token = nullptr;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
-            return false;
-        }
-        const ScopedWinHandle token(raw_token, CloseHandle);
-        DWORD size = 0;
-        if (!GetTokenInformation(
-                    token.get(),
-                    TokenUser,
-                    user.data(),
-                    static_cast<DWORD>(user.size()),
-                    &size
-            )) {
-            return false;
-        }
-        const auto sid = reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid;
-        const auto dacl = reinterpret_cast<PACL>(acl.data());
-        return InitializeAcl(dacl, static_cast<DWORD>(acl.size()), ACL_REVISION) &&
-               AddAccessAllowedAce(dacl, ACL_REVISION, FILE_ALL_ACCESS, sid) &&
-               InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
-               SetSecurityDescriptorOwner(&descriptor, sid, FALSE) &&
-               SetSecurityDescriptorDacl(&descriptor, TRUE, dacl, FALSE) &&
-               SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
-    }
-};
-
-bool is_reparse_point_win(const std::filesystem::path& path) noexcept
-{
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-}
-#endif
 
 std::string sanitize_role_filename(const std::string& role)
 {
@@ -83,86 +40,190 @@ std::string sanitize_role_filename(const std::string& role)
     clean.reserve(role.size());
     for (const char ch : role) {
         const unsigned char uch = static_cast<unsigned char>(ch);
-        if (std::isalnum(uch) || ch == '_' || ch == '-') {
-            clean.push_back(ch);
-        } else {
-            clean.push_back('_');
-        }
+        clean.push_back((std::isalnum(uch) || ch == '_' || ch == '-') ? ch : '_');
     }
     return clean.empty() ? std::string("instance") : clean;
 }
 
-void validate_existing_runtime_file(
-        const std::filesystem::path& file,
-        const BAASRuntimeLockOptions& options
-)
+std::string read_json_string_field(const nlohmann::json& obj, const char* key)
 {
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(file, ec);
-    if (status.type() == std::filesystem::file_type::not_found) {
-        return;
-    }
-    if (ec) {
-        throw RuntimeError("Unable to inspect existing runtime file status: " + ec.message());
-    }
-    if (!std::filesystem::exists(status)) {
-        return;
-    }
-    if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status)) {
-        throw RuntimeError("Invalid runtime file path (non-regular or symlink)");
-    }
-#ifdef _WIN32
-    if (is_reparse_point_win(file)) {
-        throw RuntimeError("Invalid runtime file path (reparse point)");
-    }
-#endif
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get_ref<const std::string&>() : std::string{};
+}
 
-    const auto size = std::filesystem::file_size(file, ec);
-    if (ec) {
-        throw RuntimeError("Unable to inspect existing runtime file");
-    }
-    // Tolerate 0-byte leftover files left behind by a prior mid-write crash.
-    if (size == 0) {
+#ifdef _WIN32
+void ensure_directory_fast(const std::filesystem::path& dir, host_os::OwnerOnlySecurity& sec)
+{
+    const DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            throw RuntimeError("Invalid runtime lock directory (not a real directory)");
+        }
         return;
     }
-    if (size > options.max_existing_file_bytes) {
+    std::filesystem::path cur = dir.root_path();
+    for (const auto& comp : dir.relative_path()) {
+        if (comp == L"." || comp == L"..") {
+            throw RuntimeError("Invalid relative segment in runtime lock directory");
+        }
+        cur /= comp;
+        const DWORD c_attrs = GetFileAttributesW(cur.c_str());
+        if (c_attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((c_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (c_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                throw RuntimeError("Invalid runtime lock ancestor directory");
+            }
+            continue;
+        }
+        if (!CreateDirectoryW(cur.c_str(), &sec.attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            throw RuntimeError("Failed to create runtime lock directory");
+        }
+    }
+}
+
+bool read_existing_file_pinned(const std::filesystem::path& file, std::size_t max_bytes, std::string& out)
+{
+    const HANDLE raw = CreateFileW(
+            file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return false;
+        }
+        throw RuntimeError("Unable to open existing runtime file for role verification");
+    }
+    const host_os::ScopedHandle guard = host_os::adopt_win_handle(raw);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(raw, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        throw RuntimeError("Invalid runtime file path (reparse point or directory)");
+    }
+    const std::uint64_t fsize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32U) | info.nFileSizeLow;
+    if (fsize == 0) {
+        out.clear();
+        return true;
+    }
+    if (fsize > max_bytes) {
         throw RuntimeError("Existing runtime file exceeds size limit");
     }
+    out.resize(static_cast<std::size_t>(fsize));
+    std::size_t total = 0;
+    while (total < out.size()) {
+        DWORD got = 0;
+        if (!ReadFile(raw, out.data() + total, static_cast<DWORD>(out.size() - total), &got, nullptr)) {
+            throw RuntimeError("Unable to read existing runtime file");
+        }
+        if (got == 0) {
+            break;
+        }
+        total += static_cast<std::size_t>(got);
+    }
+    out.resize(total);
+    return true;
+}
+#else
+void ensure_directory_fast(const std::filesystem::path& dir)
+{
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+            throw RuntimeError("Invalid runtime lock directory (symlink or non-directory)");
+        }
+        return;
+    }
+    std::filesystem::path cur = dir.root_path();
+    for (const auto& comp : dir.relative_path()) {
+        if (comp == "." || comp == "..") {
+            throw RuntimeError("Invalid relative segment in runtime lock directory");
+        }
+        cur /= comp;
+        struct stat cst{};
+        if (::lstat(cur.c_str(), &cst) == 0) {
+            if (S_ISLNK(cst.st_mode) || !S_ISDIR(cst.st_mode)) {
+                throw RuntimeError("Invalid runtime lock ancestor directory");
+            }
+            continue;
+        }
+        if (::mkdir(cur.c_str(), 0700) == 0) {
+            (void)::chmod(cur.c_str(), 0700);
+        } else if (errno != EEXIST) {
+            throw RuntimeError("Failed to create runtime lock directory");
+        }
+    }
+}
 
-    std::ifstream input(file, std::ios::in | std::ios::binary);
-    if (!input.is_open()) {
-        throw RuntimeError("Unable to open existing runtime file for role verification");
+bool read_existing_file_pinned(const std::filesystem::path& file, std::size_t max_bytes, std::string& out)
+{
+    const host_os::ScopedFd fd(::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd.valid()) {
+        if (errno == ENOENT) {
+            return false;
+        }
+        throw RuntimeError(errno == ELOOP ? "Invalid runtime file path (symlink rejected)"
+                                          : "Unable to open existing runtime file for role verification");
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        throw RuntimeError("Invalid runtime file path (non-regular file)");
+    }
+    if (st.st_size == 0) {
+        out.clear();
+        return true;
+    }
+    if (static_cast<std::uint64_t>(st.st_size) > max_bytes) {
+        throw RuntimeError("Existing runtime file exceeds size limit");
+    }
+    out.resize(static_cast<std::size_t>(st.st_size));
+    std::size_t total = 0;
+    while (total < out.size()) {
+        const ssize_t got = ::read(fd.get(), out.data() + total, out.size() - total);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw RuntimeError("Unable to read existing runtime file");
+        }
+        if (got == 0) {
+            break;
+        }
+        total += static_cast<std::size_t>(got);
+    }
+    out.resize(total);
+    return true;
+}
+#endif
+
+void validate_existing_runtime_file(const std::filesystem::path& file, const BAASRuntimeLockOptions& options)
+{
+    std::string raw;
+    if (!read_existing_file_pinned(file, options.max_existing_file_bytes, raw) || raw.empty()) {
+        return;
     }
     nlohmann::json existing;
     try {
-        existing = nlohmann::json::parse(input);
+        existing = nlohmann::json::parse(raw);
     } catch (const nlohmann::json::exception& err) {
-        throw RuntimeError(
-                std::string("Refusing to overwrite non-JSON runtime file: ") + err.what()
-        );
+        throw RuntimeError(std::string("Refusing to overwrite non-JSON runtime file: ") + err.what());
     }
     if (!existing.is_object()) {
         throw RuntimeError("Refusing to overwrite non-object runtime file");
     }
-
-    const std::string actual_role = existing.value("role", std::string{});
+    const std::string actual_role = read_json_string_field(existing, "role");
     if (!options.expected_role.empty()) {
         if (actual_role != options.expected_role) {
-            throw RuntimeError(
-                    "Refusing to overwrite runtime file belonging to role '" + actual_role +
-                    "' (expected '" + options.expected_role + "')"
-            );
+            throw RuntimeError("Refusing to overwrite runtime file belonging to role '" +
+                               actual_role + "' (expected '" + options.expected_role + "')");
         }
     } else if (actual_role.empty()) {
         throw RuntimeError("Refusing to overwrite runtime file without role metadata");
     }
-
     if (!options.expected_event.empty()) {
-        const std::string actual_event = existing.value("event", std::string{});
+        const std::string actual_event = read_json_string_field(existing, "event");
         if (actual_event != options.expected_event) {
-            throw RuntimeError(
-                    "Refusing to overwrite runtime file with unexpected event '" + actual_event + "'"
-            );
+            throw RuntimeError("Refusing to overwrite runtime file with unexpected event '" +
+                               actual_event + "'");
         }
     }
 }
@@ -172,21 +233,9 @@ void validate_existing_runtime_file(
 std::string baas_random_ipc_token()
 {
     std::array<unsigned char, 32> bytes{};
-#ifdef _WIN32
-    if (BCryptGenRandom(
-                nullptr,
-                bytes.data(),
-                static_cast<ULONG>(bytes.size()),
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG
-        ) != 0) {
+    if (!host_os::read_random_bytes(bytes.data(), bytes.size())) {
         throw RuntimeError("System cryptographic RNG unavailable");
     }
-#else
-    std::ifstream input("/dev/urandom", std::ios::in | std::ios::binary);
-    if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        throw RuntimeError("System cryptographic RNG unavailable");
-    }
-#endif
     static constexpr char kHex[] = "0123456789abcdef";
     std::string token;
     token.reserve(bytes.size() * 2U);
@@ -233,48 +282,21 @@ std::filesystem::path baas_runtime_lock_path(
         resolved = std::filesystem::absolute(scope_path, ec).lexically_normal();
     }
     const std::string key = BAASTextUtil::sha256_hex(BAASTextUtil::path_to_utf8(resolved));
-    const std::filesystem::path root =
-            runtime_root.empty() ? baas_private_runtime_root() : runtime_root;
+    const std::filesystem::path root = runtime_root.empty() ? baas_private_runtime_root() : runtime_root;
     return root / key / (sanitize_role_filename(role) + ".runtime.json");
 }
 
 struct BAASRuntimeInstanceLock::Impl {
 #ifdef _WIN32
-    HANDLE handle = INVALID_HANDLE_VALUE;
-
-    void close() noexcept
-    {
-        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
-    }
-
-    [[nodiscard]] bool valid() const noexcept
-    {
-        return handle != INVALID_HANDLE_VALUE && handle != nullptr;
-    }
+    host_os::ScopedHandle handle;
+    host_os::OwnerOnlySecurity security;
+    void close() noexcept { handle.reset(); }
+    [[nodiscard]] bool valid() const noexcept { return host_os::is_valid_win_handle(handle.get()); }
 #else
-    int fd = -1;
-
-    void close() noexcept
-    {
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
-    }
-
-    [[nodiscard]] bool valid() const noexcept
-    {
-        return fd >= 0;
-    }
+    host_os::ScopedFd fd;
+    void close() noexcept { fd.reset(); }
+    [[nodiscard]] bool valid() const noexcept { return fd.valid(); }
 #endif
-
-    ~Impl() noexcept
-    {
-        close();
-    }
 };
 
 BAASRuntimeInstanceLock::BAASRuntimeInstanceLock(
@@ -289,70 +311,60 @@ BAASRuntimeInstanceLock::BAASRuntimeInstanceLock(
     if (directory.empty()) {
         throw ValueError("Runtime instance lock path must have a parent directory");
     }
-    std::filesystem::create_directories(directory);
-
-    std::error_code ec;
-    if (std::filesystem::is_symlink(directory, ec) || std::filesystem::is_symlink(file_, ec)) {
-        throw RuntimeError("Invalid runtime lock path (symlink rejected)");
-    }
-#ifdef _WIN32
-    if (is_reparse_point_win(directory) || is_reparse_point_win(file_)) {
-        throw RuntimeError("Invalid runtime lock path (reparse point rejected)");
-    }
-#endif
-
     lock_file_ = file_;
     lock_file_ += ".lock";
 
 #ifdef _WIN32
-    OwnerOnlySecurity security;
-    if (!security.initialize()) {
+    if (!impl_->security.initialize()) {
         throw RuntimeError("Failed to initialize owner-only security descriptor for lock file");
     }
-    impl_->handle = CreateFileW(
-            lock_file_.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            &security.attributes,
-            OPEN_ALWAYS,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr
-    );
-    if (!impl_->valid()) {
-        throw RuntimeError("Failed to open runtime instance lock file");
+    ensure_directory_fast(directory, impl_->security);
+    // dwShareMode = 0 enforces exclusive lock AND blocks rename/delete bypasses (no LockFileEx).
+    const HANDLE raw = CreateFileW(
+            lock_file_.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, 0,
+            &impl_->security.attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        throw RuntimeError(GetLastError() == ERROR_SHARING_VIOLATION
+                                   ? "Runtime instance lock is already held by another process"
+                                   : "Failed to open runtime instance lock file");
     }
+    impl_->handle = host_os::adopt_win_handle(raw);
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(impl_->handle, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    if (!GetFileInformationByHandle(raw, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
         impl_->close();
         throw RuntimeError("Lock file is a reparse point or directory");
     }
-    OVERLAPPED ov{};
-    if (!LockFileEx(
-                impl_->handle,
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &ov
-        )) {
+    if (!impl_->security.is_private(raw)) {
         impl_->close();
-        throw RuntimeError("Runtime instance lock is already held by another process");
+        throw RuntimeError("Runtime instance lock file does not have owner-only permissions");
     }
 #else
-    impl_->fd = ::open(lock_file_.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (impl_->fd < 0) {
-        throw RuntimeError("Failed to open runtime instance lock file");
+    ensure_directory_fast(directory);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        host_os::ScopedFd cand(::open(lock_file_.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!cand.valid()) {
+            throw RuntimeError("Failed to open runtime instance lock file");
+        }
+        struct stat fst{};
+        if (::fstat(cand.get(), &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            throw RuntimeError("Lock file is not a regular file");
+        }
+        if ((fst.st_mode & 077) != 0 || fst.st_uid != ::geteuid()) {
+            throw RuntimeError("Runtime instance lock file does not have owner-only permissions");
+        }
+        if (::flock(cand.get(), LOCK_EX | LOCK_NB) != 0) {
+            throw RuntimeError("Runtime instance lock is already held by another process");
+        }
+        struct stat pst{};
+        if (::lstat(lock_file_.c_str(), &pst) == 0 &&
+            pst.st_dev == fst.st_dev && pst.st_ino == fst.st_ino) {
+            impl_->fd = std::move(cand);
+            break;
+        }
     }
-    struct stat st{};
-    if (::fstat(impl_->fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        impl_->close();
-        throw RuntimeError("Lock file is not a regular file");
-    }
-    if (::flock(impl_->fd, LOCK_EX | LOCK_NB) != 0) {
-        impl_->close();
-        throw RuntimeError("Runtime instance lock is already held by another process");
+    if (!impl_->valid()) {
+        throw RuntimeError("Failed to verify runtime instance lock inode after flock");
     }
 #endif
 
@@ -364,66 +376,23 @@ BAASRuntimeInstanceLock::BAASRuntimeInstanceLock(
     }
 }
 
-BAASRuntimeInstanceLock::~BAASRuntimeInstanceLock() noexcept
-{
-    release();
-}
+BAASRuntimeInstanceLock::~BAASRuntimeInstanceLock() noexcept { release(); }
 
-BAASRuntimeInstanceLock::BAASRuntimeInstanceLock(BAASRuntimeInstanceLock&& other) noexcept
-    : impl_(std::move(other.impl_)),
-      file_(std::move(other.file_)),
-      lock_file_(std::move(other.lock_file_)),
-      options_(std::move(other.options_)),
-      published_(std::move(other.published_))
-{
-}
-
-BAASRuntimeInstanceLock& BAASRuntimeInstanceLock::operator=(
-        BAASRuntimeInstanceLock&& other
-) noexcept
-{
-    if (this != &other) {
-        release();
-        impl_ = std::move(other.impl_);
-        file_ = std::move(other.file_);
-        lock_file_ = std::move(other.lock_file_);
-        options_ = std::move(other.options_);
-        published_ = std::move(other.published_);
-    }
-    return *this;
-}
-
-bool BAASRuntimeInstanceLock::is_locked() const noexcept
-{
-    return impl_ && impl_->valid();
-}
+bool BAASRuntimeInstanceLock::is_locked() const noexcept { return impl_ && impl_->valid(); }
 
 void BAASRuntimeInstanceLock::release() noexcept
 {
-    if (!published_.empty()) {
+    if (has_published_) {
         try {
-            std::error_code ec;
-            const auto status = std::filesystem::symlink_status(file_, ec);
-            bool safe_regular =
-                    !ec && std::filesystem::is_regular_file(status) &&
-                    !std::filesystem::is_symlink(status);
-#ifdef _WIN32
-            if (safe_regular && is_reparse_point_win(file_)) {
-                safe_regular = false;
-            }
-#endif
-            if (safe_regular && std::filesystem::file_size(file_, ec) == published_.size() && !ec) {
-                std::ifstream input(file_, std::ios::in | std::ios::binary);
-                std::string actual(published_.size(), '\0');
-                if (input.read(actual.data(), static_cast<std::streamsize>(actual.size())) &&
-                    actual == published_) {
-                    input.close();
-                    std::filesystem::remove(file_, ec);
-                }
+            std::string actual;
+            if (read_existing_file_pinned(file_, published_.size() + 1U, actual) && actual == published_) {
+                std::error_code ec;
+                std::filesystem::remove(file_, ec);
             }
         } catch (...) {
         }
         published_.clear();
+        has_published_ = false;
     }
     if (impl_) {
         impl_->close();
@@ -435,93 +404,58 @@ void BAASRuntimeInstanceLock::publish(const std::string& data)
     if (!is_locked()) {
         throw RuntimeError("Cannot publish without holding runtime instance lock");
     }
-
     std::filesystem::path temp = file_;
     temp += "." + baas_random_ipc_token().substr(0, 16);
     bool written = false;
 
 #ifdef _WIN32
-    OwnerOnlySecurity security;
-    if (!security.initialize()) {
-        throw RuntimeError("Failed to initialize owner-only security descriptor for runtime file");
-    }
     const HANDLE raw = CreateFileW(
-            temp.c_str(),
-            GENERIC_WRITE,
-            FILE_SHARE_DELETE,
-            &security.attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr
-    );
+            temp.c_str(), GENERIC_WRITE, FILE_SHARE_DELETE, &impl_->security.attributes,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (raw == INVALID_HANDLE_VALUE) {
         throw RuntimeError("Failed to create temporary runtime metadata file");
     }
     {
-        const ScopedWinHandle guard(raw, CloseHandle);
-        DWORD total = 0;
-        written = true;
-        while (total < data.size()) {
-            const DWORD chunk = static_cast<DWORD>(
-                    std::min<std::size_t>(data.size() - total, 65536U)
-            );
-            DWORD count = 0;
-            if (!WriteFile(raw, data.data() + total, chunk, &count, nullptr) || count == 0) {
-                written = false;
-                break;
-            }
-            total += count;
-        }
-        if (written) {
-            written = (FlushFileBuffers(raw) != 0);
-        }
+        const host_os::ScopedHandle guard = host_os::adopt_win_handle(raw);
+        written = host_os::write_all_win_handle(raw, data.data(), data.size()) &&
+                  (FlushFileBuffers(raw) != 0);
     }
     if (written) {
-        written = (MoveFileExW(
-                           temp.c_str(),
-                           file_.c_str(),
-                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-                   ) != 0);
-    }
-    if (!written) {
-        std::error_code ec;
-        std::filesystem::remove(temp, ec);
-        throw RuntimeError("Failed to publish runtime metadata file");
+        written = false;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (MoveFileExW(temp.c_str(), file_.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+                written = true;
+                break;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     }
 #else
-    const int fd = ::open(temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        throw RuntimeError("Failed to create temporary runtime metadata file");
-    }
-    std::size_t total = 0;
-    written = true;
-    while (total < data.size()) {
-        const ssize_t n = ::write(fd, data.data() + total, data.size() - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            written = false;
-            break;
+    {
+        const host_os::ScopedFd fd(::open(temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!fd.valid()) {
+            throw RuntimeError("Failed to create temporary runtime metadata file");
         }
-        total += static_cast<std::size_t>(n);
+        written = host_os::write_all_fd(fd.get(), data.data(), data.size()) && (::fsync(fd.get()) == 0);
     }
-    if (written && ::fsync(fd) != 0) {
-        written = false;
-    }
-    ::close(fd);
-
     std::error_code ec;
     if (written) {
         std::filesystem::rename(temp, file_, ec);
+        written = !ec;
     }
-    if (!written || ec) {
+#endif
+    if (!written) {
         std::error_code ignored;
         std::filesystem::remove(temp, ignored);
         throw RuntimeError("Failed to publish runtime metadata file");
     }
-#endif
     published_ = data;
+    has_published_ = true;
 }
 
 void BAASRuntimeInstanceLock::publish_json(const nlohmann::json& record)

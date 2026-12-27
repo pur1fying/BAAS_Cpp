@@ -43,6 +43,12 @@ public:
 
     void throw_if_cancelled() const;
 
+    // Blocks until cancellation is requested.
+    void wait_until_cancelled() const;
+
+    // Blocks up to timeout until cancelled. Returns true if cancelled.
+    [[nodiscard]] bool wait_until_cancelled_for(std::chrono::milliseconds timeout) const;
+
     void request_pause() noexcept;
 
     void resume() noexcept;
