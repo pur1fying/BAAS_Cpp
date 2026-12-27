@@ -2,6 +2,8 @@ BAAS_hr_LOG("APP BAAS")
 
 project(BAAS_APP VERSION ${BAAS_VERSION_NUMERIC})
 
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/BAASCliCore.cmake)
+
 if (MSVC)
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
