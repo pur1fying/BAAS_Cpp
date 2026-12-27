@@ -296,9 +296,23 @@ int run_child_mode(const std::vector<std::string>& args)
     if (mode == "--child-check-handle" && args.size() >= 3) {
         const auto raw_val = static_cast<std::uintptr_t>(std::stoull(args[2]));
         HANDLE h = reinterpret_cast<HANDLE>(raw_val);
-        DWORD flags = 0;
-        const BOOL valid = GetHandleInformation(h, &flags);
-        std::cout << "INHERITED=" << (valid ? 1 : 0) << '\n';
+        // Verify actual kernel-object inheritance (not merely a coincidental numeric handle slot
+        // reused by ntdll/CRT in the child process) by peeking the parent's magic pipe sentinel.
+        char peek_buf[32]{};
+        DWORD bytes_read = 0;
+        DWORD total_avail = 0;
+        const BOOL peeked = PeekNamedPipe(
+                h,
+                peek_buf,
+                static_cast<DWORD>(sizeof(peek_buf)),
+                &bytes_read,
+                &total_avail,
+                nullptr
+        );
+        const bool inherited =
+                peeked &&
+                std::string_view(peek_buf, bytes_read).find("BAAS_CANARY_PIPE") != std::string_view::npos;
+        std::cout << "INHERITED=" << (inherited ? 1 : 0) << '\n';
         return 0;
     }
 #endif
@@ -575,14 +589,21 @@ void test_exit_codes_timeout_pipes_and_isolation(const std::filesystem::path& se
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
-        HANDLE canary_event = CreateEventW(&sa, TRUE, FALSE, nullptr);
-        REQUIRE(canary_event != nullptr, "CreateEventW canary handle failed");
+        HANDLE canary_read = nullptr;
+        HANDLE canary_write = nullptr;
+        REQUIRE(CreatePipe(&canary_read, &canary_write, &sa, 0) != FALSE,
+                "CreatePipe canary handle failed");
+        const char kMagic[] = "BAAS_CANARY_PIPE";
+        DWORD written = 0;
+        REQUIRE(WriteFile(canary_write, kMagic, static_cast<DWORD>(sizeof(kMagic) - 1), &written, nullptr) != FALSE,
+                "WriteFile canary sentinel failed");
         const std::string handle_arg =
-                std::to_string(reinterpret_cast<std::uintptr_t>(canary_event));
+                std::to_string(reinterpret_cast<std::uintptr_t>(canary_read));
         const auto res = baas::BAASSystemUtil::run_process(
                 self_exe, {"--child-check-handle", handle_arg}
         );
-        CloseHandle(canary_event);
+        CloseHandle(canary_write);
+        CloseHandle(canary_read);
         REQUIRE(res.ok() && res.stdout_text.find("INHERITED=0") != std::string::npos,
                 "Child must not inherit unrelated inheritable parent handles");
     }

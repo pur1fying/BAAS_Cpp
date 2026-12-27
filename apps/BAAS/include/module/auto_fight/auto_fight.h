@@ -66,7 +66,11 @@ public:
             std::vector<std::unique_ptr<BaseDataUpdater>> custom_updaters
     );
 
+    using CancelReasonProvider = std::function<std::optional<std::string>()>;
+
     void set_event_sink(std::shared_ptr<RuntimeEventSink> sink) noexcept;
+
+    void set_cancel_reason_provider(CancelReasonProvider provider) noexcept;
 
     [[nodiscard]] BattleSnapshot& snapshot() noexcept
     {
@@ -250,6 +254,7 @@ private:
     bool _state_cond_j_loop_running_flg = false;
     std::string start_state_name;
     std::shared_ptr<RuntimeEventSink> event_sink_;
+    CancelReasonProvider cancel_reason_provider_;
 END_AUTO_FIGHT_STATES
 
 BEGIN_AUTO_FIGHT_ACTIONS

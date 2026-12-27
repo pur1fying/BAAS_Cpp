@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end verification of exclusive BAAS_APP --mcp mode (stdio and loopback Streamable HTTP)."""
 
+import http.client
 import json
+import os
 import re
 import subprocess
 import sys
@@ -244,6 +246,110 @@ def main():
         finally:
             http_proc.terminate()
             http_proc.wait(timeout=5.0)
+
+        # 4. Explicit `mcp` subcommand: --log-mode file --log-dir (0B stderr + valid .jsonl) and BAAS_IPC_TOKEN redaction.
+        sentinel_token = "deadbeef00112233445566778899aabbccddeeff00112233445566778899cafe"
+        env_with_token = dict(os.environ, BAAS_IPC_TOKEN=sentinel_token)
+        token_ws = ws / f"ws_{sentinel_token}"
+        token_ws.mkdir()
+
+        # 4a. Default stderr diagnostics must scrub BAAS_IPC_TOKEN to [REDACTED].
+        stderr_scrub = subprocess.run(
+            [str(baas_app), "mcp", "--transport", "stdio", "--workspace", str(token_ws)],
+            cwd=str(ws),
+            env=env_with_token,
+            input=b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+            capture_output=True,
+            timeout=10.0,
+        )
+        assert stderr_scrub.returncode == 0, stderr_scrub
+        assert json.loads(stderr_scrub.stdout.decode("utf-8").strip()) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        stderr_text = stderr_scrub.stderr.decode("utf-8", "replace")
+        assert sentinel_token not in stderr_text, "Raw BAAS_IPC_TOKEN leaked in MCP stderr diagnostics"
+        assert "[REDACTED]" in stderr_text, f"Expected [REDACTED] in MCP stderr diagnostics: {stderr_text!r}"
+
+        # 4b. --log-mode file --log-dir must produce 0B stderr, pure JSON-RPC stdout, and valid redacted .jsonl.
+        log_dir = ws / "mcp_logs"
+        log_dir.mkdir()
+        file_log_proc = subprocess.run(
+            [
+                str(baas_app), "mcp", "--transport", "stdio", "--workspace", str(token_ws),
+                "--log-mode", "file", "--log-dir", str(log_dir), "--log-level", "info",
+            ],
+            cwd=str(ws),
+            env=env_with_token,
+            input=b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+            capture_output=True,
+            timeout=10.0,
+        )
+        assert file_log_proc.returncode == 0, file_log_proc
+        assert file_log_proc.stderr == b"", f"Expected 0B stderr under --log-mode file, got {file_log_proc.stderr!r}"
+        assert json.loads(file_log_proc.stdout.decode("utf-8").strip()) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+        assert not (token_ws / "output").exists(), "MCP workspace must not receive output/ directory"
+        jsonl_files = list(log_dir.rglob("*.jsonl"))
+        assert jsonl_files, f"Expected .jsonl log file in {log_dir}, found {list(log_dir.rglob('*'))}"
+        jsonl_text = jsonl_files[0].read_text(encoding="utf-8")
+        jsonl_rows = [json.loads(line) for line in jsonl_text.splitlines() if line.strip()]
+        assert jsonl_rows and all(row.get("role") == "mcp" for row in jsonl_rows), jsonl_rows
+        assert sentinel_token not in jsonl_text, "Raw BAAS_IPC_TOKEN leaked in MCP .jsonl log"
+        assert "[REDACTED]" in jsonl_text, "Expected [REDACTED] in MCP .jsonl log"
+
+        # 4c. Explicit `mcp --transport http` /healthz must reject non-local Host and Origin with 403.
+        http_auth_proc = subprocess.Popen(
+            [
+                str(baas_app), "mcp", "--transport", "http", "--host", "127.0.0.1", "--port", "0",
+                "--workspace", str(token_ws),
+            ],
+            cwd=str(ws),
+            env=env_with_token,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            auth_port_holder = []
+            auth_ready = threading.Event()
+
+            def read_auth_stderr():
+                while True:
+                    line = http_auth_proc.stderr.readline().decode("utf-8", "replace")
+                    if not line:
+                        break
+                    assert sentinel_token not in line, "Raw BAAS_IPC_TOKEN leaked on HTTP MCP stderr"
+                    m = re.search(r"MCP_HTTP_LISTENING\s+http://127\.0\.0\.1:(\d+)/mcp", line)
+                    if m and not auth_port_holder:
+                        auth_port_holder.append(int(m.group(1)))
+                        auth_ready.set()
+
+            t_auth = threading.Thread(target=read_auth_stderr, daemon=True)
+            t_auth.start()
+            assert auth_ready.wait(timeout=5.0) and auth_port_holder, "Timed out waiting for explicit mcp HTTP"
+            auth_port = auth_port_holder[0]
+
+            def get_healthz(headers):
+                conn = http.client.HTTPConnection("127.0.0.1", auth_port, timeout=5.0)
+                try:
+                    conn.request("GET", "/healthz", headers=headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    return resp.status, body
+                finally:
+                    conn.close()
+
+            st_ok, body_ok = get_healthz({})
+            assert st_ok == 200 and json.loads(body_ok) == {"ok": True}, (st_ok, body_ok)
+            st_host, _ = get_healthz({"Host": "evil.example"})
+            assert st_host == 403, f"Expected 403 on /healthz bad Host, got {st_host}"
+            st_origin, _ = get_healthz({"Origin": "https://evil.example"})
+            assert st_origin == 403, f"Expected 403 on /healthz bad Origin, got {st_origin}"
+
+            http_auth_proc.stdin.write(b"stop\n")
+            http_auth_proc.stdin.close()
+            assert http_auth_proc.wait(timeout=5.0) == 0
+        finally:
+            if http_auth_proc.poll() is None:
+                http_auth_proc.kill()
+                http_auth_proc.wait(timeout=5.0)
 
     print("BAAS_APP --mcp stdio and loopback HTTP end-to-end verification passed.")
 

@@ -9,7 +9,8 @@
 
 BAAS_NAMESPACE_BEGIN
 
-void consume_ipc_environment();
+std::string consume_ipc_environment();
+[[nodiscard]] const std::string& raw_ipc_token_from_environment() noexcept;
 std::string ipc_token_from_environment();
 bool local_http_request(const httplib::Request& request, int port);
 bool authenticated_request(const httplib::Request& request, const std::string& token);

@@ -6,14 +6,7 @@ endif()
 
 set(
         LIB_RAW
-        BAAS::ConfigAndResource
-        BAAS::OpenCV
         BAAS::ONNXRuntime
-        BAAS::FFmpeg
-        BAAS::nlohmann_json
-        BAAS::httplib
-        BAAS::spdlog
-        BAAS::simdutf
 )
 
 set_target_properties(

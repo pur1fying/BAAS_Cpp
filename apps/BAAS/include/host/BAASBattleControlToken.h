@@ -14,15 +14,6 @@
 
 BAAS_NAMESPACE_BEGIN
 
-// Cancellation error inheriting HumanTakeOverError so legacy action handlers never swallow stops.
-class BAASRunCancelledError : public HumanTakeOverError {
-public:
-    explicit BAASRunCancelledError(const std::string& msg = "Run cancelled")
-        : HumanTakeOverError(msg)
-    {
-    }
-};
-
 // Narrow thread-safe control token shared across AppHost, ProcessControl, ControlChannel, and runtime.
 class BAASBattleControlToken {
 public:

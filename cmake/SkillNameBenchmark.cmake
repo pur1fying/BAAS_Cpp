@@ -80,7 +80,6 @@ baas_link_runtime_target(
         BAAS::benchmark
         PACKAGES
         baas-opencv
-        baas-spdlog
         baas-simdutf
         baas-benchmark
 )

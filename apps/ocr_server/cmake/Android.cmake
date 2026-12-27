@@ -16,13 +16,7 @@ set(
         LIB_RAW
         log
         android
-        BAAS::ConfigAndResource
-        BAAS::OpenCV
         BAAS::ONNXRuntime
-        BAAS::nlohmann_json
-        BAAS::httplib
-        BAAS::spdlog
-        BAAS::simdutf
 )
 
 baas_link_runtime_target(
@@ -33,6 +27,5 @@ baas_link_runtime_target(
         PACKAGES
         baas-opencv
         baas-onnxruntime
-        baas-spdlog
         baas-simdutf
 )

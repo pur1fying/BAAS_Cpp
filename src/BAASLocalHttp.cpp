@@ -9,21 +9,35 @@ BAAS_NAMESPACE_BEGIN
 
 static std::string ipc_credential;
 
-void consume_ipc_environment()
+std::string consume_ipc_environment()
 {
-    const auto value = std::getenv("BAAS_IPC_TOKEN");
-    if (value == nullptr) {
-        return;
-    }
-    ipc_credential = value;
+    ipc_credential.clear();
 #ifdef _WIN32
+    char* raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, "BAAS_IPC_TOKEN") != 0 || raw == nullptr) {
+        return {};
+    }
+    ipc_credential.assign(raw);
+    std::free(raw);
     const auto error = _putenv_s("BAAS_IPC_TOKEN", "");
 #else
+    const auto value = std::getenv("BAAS_IPC_TOKEN");
+    if (value == nullptr) {
+        return {};
+    }
+    ipc_credential = value;
     const auto error = unsetenv("BAAS_IPC_TOKEN");
 #endif
     if (error != 0) {
         throw std::runtime_error("Cannot clear inherited credential");
     }
+    return ipc_credential;
+}
+
+const std::string& raw_ipc_token_from_environment() noexcept
+{
+    return ipc_credential;
 }
 
 std::string ipc_token_from_environment()

@@ -286,6 +286,10 @@ void AppearThenClickProcedure::implement(
             }
         }
     }
+
+    if (!context.is_running()) {
+        throw HumanTakeOverError("Stop signaled");
+    }
 }
 
 _click_param AppearThenClickProcedure::_get_click_param(const BAASConfig& parameters)

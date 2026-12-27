@@ -201,8 +201,15 @@ void bind_common_host_opts(
         BAASSupervisionOptions& sup
 )
 {
-    log = {parsed.string_value("--log-mode", "stderr"), parsed.string_value("--log-format", "text"),
-           parsed.string_value("--log-dir"), parsed.string_value("--log-level", "info")};
+    log = {
+        parsed.string_value("--log-mode", "stderr"),
+        parsed.string_value("--log-format", "text"),
+        parsed.string_value("--log-dir"),
+        parsed.string_value("--log-level", "info"),
+        parsed.has_option("--log-mode"),
+        parsed.has_option("--log-format"),
+        parsed.has_option("--log-level")
+    };
     sup = {static_cast<int>(parsed.i64_value("--parent-pid", 0)), parsed.has_option("--parent-pid")};
 }
 

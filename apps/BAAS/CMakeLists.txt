@@ -114,6 +114,7 @@ endif()
 add_executable(
         BAAS_APP
         main.cpp
+        src/cli/HostConfigBuilders.cpp
         src/cli/OcrCommand.cpp
         src/cli/OcrServeCommand.cpp
         src/cli/OcrConnection.cpp

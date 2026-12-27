@@ -82,7 +82,7 @@ check_app_options(
 )
 
 if(BUILD_BAAS_BENCHMARKS)
-    baas_request_dependencies(benchmark opencv nlohmann_json spdlog simdutf onnxruntime)
+    baas_request_dependencies(benchmark opencv nlohmann_json simdutf onnxruntime)
 endif()
 
 if(BUILD_BAAS_NMS_BENCHMARK)
@@ -91,7 +91,7 @@ endif()
 
 if(BUILD_APP_BAAS)
     option(BAAS_APP_USE_CUDA "BAAS_APP Use CUDA" OFF)
-    baas_request_dependencies(opencv ffmpeg nlohmann_json cpp_httplib spdlog simdutf)
+    baas_request_dependencies(opencv ffmpeg nlohmann_json cpp_httplib simdutf)
     if(BAAS_APP_USE_CUDA)
         baas_request_dependencies(
                 onnxruntime PROVIDER cuda
@@ -103,7 +103,7 @@ endif()
 
 if(BUILD_BAAS_OCR)
     option(BAAS_OCR_SERVER_USE_CUDA "Ocr Server Use CUDA" OFF)
-    baas_request_dependencies(opencv nlohmann_json cpp_httplib spdlog simdutf)
+    baas_request_dependencies(opencv nlohmann_json cpp_httplib simdutf)
     if(BAAS_OCR_SERVER_USE_CUDA)
         baas_request_dependencies(
                 onnxruntime PROVIDER cuda
@@ -114,11 +114,11 @@ if(BUILD_BAAS_OCR)
 endif()
 
 if(BUILD_TESTING)
-    baas_request_dependencies(opencv nlohmann_json spdlog simdutf onnxruntime)
+    baas_request_dependencies(opencv nlohmann_json simdutf onnxruntime)
 endif()
 
 if(BUILD_BAAS_TOOLS)
-    baas_request_dependencies(opencv nlohmann_json spdlog simdutf mcap protobuf)
+    baas_request_dependencies(opencv nlohmann_json simdutf mcap protobuf)
 endif()
 
 if(TARGET_OS_NAME STREQUAL "Emscripten" AND BAAS_BUILD_WASM AND NOT BUILD_APP_BAAS AND NOT BUILD_BAAS_OCR)

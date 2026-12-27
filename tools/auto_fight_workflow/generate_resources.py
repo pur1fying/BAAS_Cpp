@@ -110,6 +110,7 @@ def generate(static_path, image_root, model_root, output):
                 while chunk := stream.read(1024 * 1024):
                     content.update(chunk)
         digest.update(content.digest())
+    identity_hex = digest.hexdigest()
     health = fight['BossHealth']
     rectangle = lambda values: '{' + ', '.join(str(int(v)) for v in values) + '}'
     rows = [
@@ -117,10 +118,16 @@ def generate(static_path, image_root, model_root, output):
         '',
         'BAAS_NAMESPACE_BEGIN',
         '',
+        'std::string_view workflow_resource_identity() noexcept',
+        '{',
+        f'    constexpr std::string_view kIdentity = "{identity_hex}";',
+        '    return kIdentity;',
+        '}',
+        '',
         'const WorkflowResources& workflow_resources()',
         '{',
         '    static const WorkflowResources resources{',
-        f'        .identity = "{digest.hexdigest()}",',
+        f'        .identity = "{identity_hex}",',
         '        .server_languages = {',
     ]
     for server, languages in static['server_language_choice'].items():

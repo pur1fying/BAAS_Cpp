@@ -68,7 +68,15 @@ struct BAASCliCommandSpec {
 // Reusable plain-struct option groups composed into per-command option structs.
 struct BAASProjectDirOptions { std::string project_dir; };
 struct BAASJsonOutputOptions { bool json = false; };
-struct BAASLoggingOptions { std::string log_mode = "stderr"; std::string log_format = "text"; std::string log_dir; std::string log_level = "info"; };
+struct BAASLoggingOptions {
+    std::string log_mode = "stderr";
+    std::string log_format = "text";
+    std::string log_dir;
+    std::string log_level = "info";
+    bool has_log_mode = false;
+    bool has_log_format = false;
+    bool has_log_level = false;
+};
 struct BAASSupervisionOptions { int parent_pid = 0; bool has_parent_pid = false; };
 struct BAASControlHandleOptions {
     std::uint64_t control_in_handle = 0;

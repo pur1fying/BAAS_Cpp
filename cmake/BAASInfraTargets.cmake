@@ -70,30 +70,6 @@ if(MSVC)
     target_compile_options(BAAS_core_types PUBLIC /utf-8)
 endif()
 
-# Layer 1: Shared memory IPC (non-Android platforms).
-if(NOT TARGET_OS_NAME STREQUAL "Android")
-    add_library(
-            BAAS_ipc
-            STATIC
-            "${BAAS_PROJECT_PATH}/src/BAASExternalIPC.cpp"
-    )
-    add_library(BAAS::Ipc ALIAS BAAS_ipc)
-    _baas_apply_common_compile_options(BAAS_ipc)
-    target_compile_definitions(
-            BAAS_ipc
-            PUBLIC
-            BAAS_STATIC_DEFINE
-    )
-    target_link_libraries(
-            BAAS_ipc
-            PUBLIC
-            BAAS::CoreTypes
-    )
-    if(TARGET_OS_NAME STREQUAL "Linux")
-        target_link_libraries(BAAS_ipc PUBLIC rt)
-    endif()
-endif()
-
 # Layer 1: UTF/path/hash/string utilities (zero OpenCV, zero logging, zero Winsock, /W3).
 add_library(
         BAAS_text_util
@@ -133,7 +109,7 @@ if(WIN32)
     target_link_libraries(BAAS_process_util PRIVATE ws2_32)
 endif()
 
-# Layer 1: Structured async logging engine & sinks (zero OpenCV, /W3, private spdlog).
+# Layer 1: Structured async logging engine & sinks (zero OpenCV, zero spdlog, /W3).
 add_library(
         BAAS_logging
         STATIC
@@ -150,19 +126,40 @@ if(MSVC)
             "$<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>"
     )
 endif()
-if(WIN32)
-    target_compile_definitions(BAAS_logging PRIVATE SPDLOG_WCHAR_FILENAMES)
-endif()
 target_link_libraries(
         BAAS_logging
         PUBLIC
         BAAS::CoreTypes
         BAAS::TextUtil
-        PRIVATE
-        BAAS::spdlog
 )
 if(TARGET_OS_NAME STREQUAL "Android")
     target_link_libraries(BAAS_logging PRIVATE log)
+endif()
+
+# Layer 1: Shared memory IPC (non-Android platforms).
+if(NOT TARGET_OS_NAME STREQUAL "Android")
+    add_library(
+            BAAS_ipc
+            STATIC
+            "${BAAS_PROJECT_PATH}/src/BAASExternalIPC.cpp"
+    )
+    add_library(BAAS::Ipc ALIAS BAAS_ipc)
+    _baas_apply_common_compile_options(BAAS_ipc)
+    target_compile_definitions(
+            BAAS_ipc
+            PUBLIC
+            BAAS_STATIC_DEFINE
+    )
+    target_link_libraries(
+            BAAS_ipc
+            PUBLIC
+            BAAS::CoreTypes
+            PRIVATE
+            BAAS::Logging
+    )
+    if(TARGET_OS_NAME STREQUAL "Linux")
+        target_link_libraries(BAAS_ipc PUBLIC rt)
+    endif()
 endif()
 
 # Layer 1: Pure read-only OCR runtime settings loader (zero OpenCV, /W3).
