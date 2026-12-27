@@ -1,0 +1,470 @@
+#include "utils/BAASTextUtil.h"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+
+#include <simdutf.h>
+
+#include "BAASExceptions.h"
+
+BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+constexpr std::string_view kReplacementCharUtf8 = "\xEF\xBF\xBD";
+
+constexpr std::array<std::uint32_t, 64> kSha256Constants = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+constexpr const char* simdutf_error_name(simdutf::error_code code) noexcept
+{
+    switch (code) {
+        case simdutf::SUCCESS:
+            return "SUCCESS";
+        case simdutf::HEADER_BITS:
+            return "HEADER_BITS";
+        case simdutf::TOO_SHORT:
+            return "TOO_SHORT";
+        case simdutf::TOO_LONG:
+            return "TOO_LONG";
+        case simdutf::OVERLONG:
+            return "OVERLONG";
+        case simdutf::TOO_LARGE:
+            return "TOO_LARGE";
+        case simdutf::SURROGATE:
+            return "SURROGATE";
+        case simdutf::OUTPUT_BUFFER_TOO_SMALL:
+            return "OUTPUT_BUFFER_TOO_SMALL";
+        default:
+            return "OTHER";
+    }
+}
+
+BAASUtfValidationResult to_validation_result(const simdutf::result& res) noexcept
+{
+    if (res.error == simdutf::SUCCESS) {
+        return BAASUtfValidationResult{true, 0, "SUCCESS"};
+    }
+    return BAASUtfValidationResult{false, res.count, simdutf_error_name(res.error)};
+}
+
+constexpr bool is_continuation_byte(std::uint8_t byte) noexcept
+{
+    return (byte & 0xC0u) == 0x80u;
+}
+
+#ifdef _WIN32
+void append_codepoint_utf8(
+        std::uint32_t cp,
+        std::string& out
+)
+{
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+std::string sanitize_utf16_to_utf8(std::u16string_view input)
+{
+    std::string out;
+    out.reserve(input.size() * 2);
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const std::uint32_t unit = static_cast<std::uint32_t>(input[i]);
+        if (unit >= 0xD800u && unit <= 0xDBFFu) {
+            if (i + 1 < input.size()) {
+                const std::uint32_t low = static_cast<std::uint32_t>(input[i + 1]);
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    const std::uint32_t cp =
+                            0x10000u + (((unit - 0xD800u) << 10u) | (low - 0xDC00u));
+                    append_codepoint_utf8(cp, out);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.append(kReplacementCharUtf8);
+            ++i;
+            continue;
+        }
+        if (unit >= 0xDC00u && unit <= 0xDFFFu) {
+            out.append(kReplacementCharUtf8);
+            ++i;
+            continue;
+        }
+        append_codepoint_utf8(unit, out);
+        ++i;
+    }
+    return out;
+}
+#endif
+
+constexpr std::uint32_t rotr32(
+        std::uint32_t x,
+        std::uint32_t n
+) noexcept
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+void sha256_transform_block(
+        std::array<std::uint32_t, 8>& state,
+        const std::uint8_t* block
+) noexcept
+{
+    std::array<std::uint32_t, 64> w{};
+    for (std::size_t i = 0; i < 16; ++i) {
+        w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24u) |
+               (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16u) |
+               (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8u) |
+               static_cast<std::uint32_t>(block[i * 4 + 3]);
+    }
+    for (std::size_t i = 16; i < 64; ++i) {
+        const std::uint32_t s0 = rotr32(w[i - 15], 7u) ^ rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+        const std::uint32_t s1 = rotr32(w[i - 2], 17u) ^ rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    std::uint32_t a = state[0];
+    std::uint32_t b = state[1];
+    std::uint32_t c = state[2];
+    std::uint32_t d = state[3];
+    std::uint32_t e = state[4];
+    std::uint32_t f = state[5];
+    std::uint32_t g = state[6];
+    std::uint32_t h = state[7];
+
+    for (std::size_t i = 0; i < 64; ++i) {
+        const std::uint32_t s1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        const std::uint32_t ch = (e & f) ^ ((~e) & g);
+        const std::uint32_t temp1 = h + s1 + ch + kSha256Constants[i] + w[i];
+        const std::uint32_t s0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const std::uint32_t temp2 = s0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+} // namespace
+
+BAASUtfValidationResult BAASTextUtil::validate_utf8(std::string_view input) noexcept
+{
+    if (input.empty()) {
+        return BAASUtfValidationResult{true, 0, "SUCCESS"};
+    }
+    return to_validation_result(simdutf::validate_utf8_with_errors(input.data(), input.size()));
+}
+
+BAASUtfValidationResult BAASTextUtil::validate_utf16le(std::u16string_view input) noexcept
+{
+    if (input.empty()) {
+        return BAASUtfValidationResult{true, 0, "SUCCESS"};
+    }
+    return to_validation_result(simdutf::validate_utf16le_with_errors(input.data(), input.size()));
+}
+
+BAASUtfValidationResult BAASTextUtil::utf16le_to_utf8(
+        std::u16string_view input,
+        std::string& out
+)
+{
+    out.clear();
+    if (input.empty()) {
+        return BAASUtfValidationResult{true, 0, "SUCCESS"};
+    }
+    if (input.size() > out.max_size() / 3) {
+        return BAASUtfValidationResult{false, 0, "OUTPUT_BUFFER_TOO_SMALL"};
+    }
+
+    // Single-pass conversion using tight 3*len upper bound without unvalidated *_length_from_*.
+    out.resize(input.size() * 3);
+    const simdutf::result res = simdutf::convert_utf16le_to_utf8_with_errors(
+            input.data(),
+            input.size(),
+            out.data()
+    );
+    if (res.error != simdutf::SUCCESS) {
+        out.clear();
+        return to_validation_result(res);
+    }
+    out.resize(res.count);
+    return BAASUtfValidationResult{true, 0, "SUCCESS"};
+}
+
+BAASUtfValidationResult BAASTextUtil::utf8_to_utf16le(
+        std::string_view input,
+        std::u16string& out
+)
+{
+    out.clear();
+    if (input.empty()) {
+        return BAASUtfValidationResult{true, 0, "SUCCESS"};
+    }
+
+    // Every valid UTF-8 byte sequence of length k yields at most k UTF-16 code units.
+    out.resize(input.size());
+    const simdutf::result res = simdutf::convert_utf8_to_utf16le_with_errors(
+            input.data(),
+            input.size(),
+            out.data()
+    );
+    if (res.error != simdutf::SUCCESS) {
+        out.clear();
+        return to_validation_result(res);
+    }
+    out.resize(res.count);
+    return BAASUtfValidationResult{true, 0, "SUCCESS"};
+}
+
+std::string BAASTextUtil::sanitize_utf8(std::string_view input)
+{
+    if (input.empty()) {
+        return {};
+    }
+    if (simdutf::validate_utf8_with_errors(input.data(), input.size()).error == simdutf::SUCCESS) {
+        return std::string(input);
+    }
+
+    // RFC 3629 / Unicode Table 3-7 substitution of maximal subparts with U+FFFD.
+    std::string out;
+    out.reserve(input.size() + 16);
+    const std::size_t n = input.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+        const auto b0 = static_cast<std::uint8_t>(input[i]);
+        if (b0 <= 0x7Fu) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 < n && is_continuation_byte(static_cast<std::uint8_t>(input[i + 1]))) {
+                out.append(input.data() + i, 2);
+                i += 2;
+            } else {
+                out.append(kReplacementCharUtf8);
+                ++i;
+            }
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 1 < n) {
+                const auto b1 = static_cast<std::uint8_t>(input[i + 1]);
+                const bool valid_b1 =
+                        (b0 == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                                      : ((b0 == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                                       : is_continuation_byte(b1));
+                if (valid_b1) {
+                    if (i + 2 < n && is_continuation_byte(static_cast<std::uint8_t>(input[i + 2]))) {
+                        out.append(input.data() + i, 3);
+                        i += 3;
+                    } else {
+                        out.append(kReplacementCharUtf8);
+                        i += 2;
+                    }
+                    continue;
+                }
+            }
+            out.append(kReplacementCharUtf8);
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 1 < n) {
+                const auto b1 = static_cast<std::uint8_t>(input[i + 1]);
+                const bool valid_b1 =
+                        (b0 == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                                      : ((b0 == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                                       : is_continuation_byte(b1));
+                if (valid_b1) {
+                    if (i + 2 < n && is_continuation_byte(static_cast<std::uint8_t>(input[i + 2]))) {
+                        if (i + 3 < n && is_continuation_byte(static_cast<std::uint8_t>(input[i + 3]))) {
+                            out.append(input.data() + i, 4);
+                            i += 4;
+                        } else {
+                            out.append(kReplacementCharUtf8);
+                            i += 3;
+                        }
+                    } else {
+                        out.append(kReplacementCharUtf8);
+                        i += 2;
+                    }
+                    continue;
+                }
+            }
+            out.append(kReplacementCharUtf8);
+            ++i;
+            continue;
+        }
+        out.append(kReplacementCharUtf8);
+        ++i;
+    }
+
+    return out;
+}
+
+bool BAASTextUtil::try_utf8_to_path(
+        std::string_view utf8,
+        std::filesystem::path& out
+)
+{
+    out.clear();
+    if (utf8.empty()) {
+        return true;
+    }
+#ifdef _WIN32
+    std::u16string u16;
+    const BAASUtfValidationResult res = utf8_to_utf16le(utf8, u16);
+    if (!res.ok) {
+        return false;
+    }
+    std::wstring wide(u16.begin(), u16.end());
+    out = std::filesystem::path(std::move(wide));
+    return true;
+#else
+    if (!validate_utf8(utf8).ok) {
+        return false;
+    }
+    out = std::filesystem::path(std::string(utf8));
+    return true;
+#endif
+}
+
+std::filesystem::path BAASTextUtil::utf8_to_path(std::string_view utf8)
+{
+    if (utf8.empty()) {
+        return {};
+    }
+#ifdef _WIN32
+    std::u16string u16;
+    const BAASUtfValidationResult res = utf8_to_utf16le(utf8, u16);
+    if (!res.ok) {
+        throw ValueError(
+                "Invalid UTF-8 path at byte offset " + std::to_string(res.error_offset) +
+                " (" + res.error_code + ")"
+        );
+    }
+    return std::filesystem::path(std::wstring(u16.begin(), u16.end()));
+#else
+    const BAASUtfValidationResult res = validate_utf8(utf8);
+    if (!res.ok) {
+        throw ValueError(
+                "Invalid UTF-8 path at byte offset " + std::to_string(res.error_offset) +
+                " (" + res.error_code + ")"
+        );
+    }
+    return std::filesystem::path(std::string(utf8));
+#endif
+}
+
+std::string BAASTextUtil::path_to_utf8(const std::filesystem::path& path)
+{
+    const auto& native = path.native();
+    if (native.empty()) {
+        return {};
+    }
+#ifdef _WIN32
+    const std::u16string u16(native.begin(), native.end());
+    std::string out;
+    if (utf16le_to_utf8(u16, out).ok) {
+        return out;
+    }
+    return sanitize_utf16_to_utf8(u16);
+#else
+    return sanitize_utf8(native);
+#endif
+}
+
+std::string BAASTextUtil::sha256_hex(std::string_view data)
+{
+    std::array<std::uint32_t, 8> state = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::size_t total_len = data.size();
+    std::size_t offset = 0;
+    while (offset + 64 <= total_len) {
+        sha256_transform_block(state, bytes + offset);
+        offset += 64;
+    }
+
+    std::array<std::uint8_t, 128> tail{};
+    const std::size_t rem = total_len - offset;
+    if (rem > 0) {
+        std::memcpy(tail.data(), bytes + offset, rem);
+    }
+    tail[rem] = 0x80u;
+
+    const std::size_t padded_bytes = (rem < 56) ? 64u : 128u;
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(total_len) * 8ULL;
+    for (std::size_t i = 0; i < 8; ++i) {
+        tail[padded_bytes - 1 - i] = static_cast<std::uint8_t>((bit_len >> (i * 8u)) & 0xffu);
+    }
+
+    sha256_transform_block(state, tail.data());
+    if (padded_bytes == 128u) {
+        sha256_transform_block(state, tail.data() + 64);
+    }
+
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (std::size_t i = 0; i < 8; ++i) {
+        const std::uint32_t word = state[i];
+        for (std::size_t b = 0; b < 4; ++b) {
+            const std::uint8_t byte = static_cast<std::uint8_t>((word >> ((3u - b) * 8u)) & 0xffu);
+            out[i * 8 + b * 2] = kHexDigits[byte >> 4u];
+            out[i * 8 + b * 2 + 1] = kHexDigits[byte & 0x0fu];
+        }
+    }
+    return out;
+}
+
+BAAS_NAMESPACE_END

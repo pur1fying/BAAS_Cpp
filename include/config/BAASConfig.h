@@ -17,6 +17,7 @@
 #include "BAASExceptions.h"
 #include "BAASLogger.h"
 #include "BAASTypes.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -255,24 +256,11 @@ public:
             const std::filesystem::path& default_value = ""
     ) const
     {
-        std::string str_path = getString(key, default_value.string());
-#ifdef _WIN32
-        const std::size_t size = str_path.size();
-        if (size == 0) {
+        const std::string str_path = getString(key, BAASTextUtil::path_to_utf8(default_value));
+        if (str_path.empty()) {
             return {};
         }
-        std::wstring wstr_path;
-        const std::size_t expected_utf16_words = simdutf::utf16_length_from_utf8(str_path.c_str(), size);
-        wstr_path.resize(expected_utf16_words);
-        (void)simdutf::convert_utf8_to_utf16le(
-                str_path.c_str(),
-                size,
-                reinterpret_cast<char16_t*>(wstr_path.data())
-        );
-        return std::filesystem::path(wstr_path);
-#else
-        return std::filesystem::path(str_path);
-#endif
+        return BAASTextUtil::utf8_to_path(str_path);
     }
 
     [[nodiscard]] inline bool getBool(

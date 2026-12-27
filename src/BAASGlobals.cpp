@@ -34,8 +34,6 @@ std::string scrcpyJarName;
 
 std::filesystem::path BAAS_OUTPUT_DIR;
 
-std::filesystem::path DEVELOPER_PROJECT_DIR;
-
 std::string CURRENT_TIME_STRING;
 
 const RuntimePaths& runtime_paths() noexcept
@@ -54,7 +52,6 @@ void apply_runtime_paths(const RuntimePaths& paths)
     BAAS_FEATURE_DIR = g_runtime_paths.feature_dir;
     BAAS_PROCEDURE_DIR = g_runtime_paths.procedure_dir;
     BAAS_OCR_MODEL_DIR = g_runtime_paths.ocr_model_dir;
-    DEVELOPER_PROJECT_DIR = g_runtime_paths.developer_project_dir;
     scrcpyJarName = g_runtime_paths.scrcpy_jar_name;
     scrcpyJarPath = g_runtime_paths.scrcpy_jar_path;
     scrcpyJar_REMOTE_DIR = g_runtime_paths.scrcpy_jar_remote_dir;
