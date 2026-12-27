@@ -141,6 +141,7 @@ def run_bulk_push(
     include_ai_review: bool = True,
     dry_run: bool = True,
     max_workers: int = 4,
+    batch_size: int = 4,
     require_direct: bool = True,
     stage_parent: Optional[Path] = None,
     receipt_path: Optional[Path] = None,
@@ -239,18 +240,32 @@ def run_bulk_push(
         stage_base = stage_parent or (battle_root.parent / ".baas_ms_stage_tmp")
         stage_base.mkdir(parents=True, exist_ok=True)
 
-        # Phase 1: Resumable per-battle commits for all new battles (with .mcap) + 3-attempt transient retry
-        for idx, batch in enumerate(new_sample_batches, start=1):
-            sid = batch["sample_id"]
-            st_one = stage_base / f"s_{idx:03d}_{sid}"
-            if st_one.exists():
-                shutil.rmtree(st_one)
+        # Phase 1: Resumable chunked multi-battle commits (batch_size battles in parallel so all max_workers
+        # TCP streams saturate physical uplink concurrently instead of 1-file single-stream throttling!)
+        eff_batch = max(1, int(batch_size))
+        total_chunks = (len(new_sample_batches) + eff_batch - 1) // eff_batch
+        for c_idx, off in enumerate(range(0, len(new_sample_batches), eff_batch), start=1):
+            chunk = new_sample_batches[off : off + eff_batch]
+            chunk_sids = [b["sample_id"] for b in chunk]
+            chunk_bytes = sum(b["bytes"] for b in chunk)
+            st_chunk = stage_base / f"chunk_{c_idx:03d}"
+            if st_chunk.exists():
+                shutil.rmtree(st_chunk)
             try:
-                for item in batch["files"]:
-                    _stage_file_fast(item["src"], st_one / item["rel"])
+                for b in chunk:
+                    for item in b["files"]:
+                        _stage_file_fast(item["src"], st_chunk / item["rel"])
                 t_b = time.perf_counter()
-                msg = f"Add battle {sid} ({idx}/{len(new_sample_batches)}, {batch['bytes'] / (1024**3):.2f} GB, prelabel)"
-                print(f"[Phase 1 {idx}/{len(new_sample_batches)}] Uploading {sid} ({batch['bytes'] / (1024**3):.2f} GB)...", flush=True)
+                sids_short = ", ".join(chunk_sids[:2]) + (f" +{len(chunk_sids)-2}" if len(chunk_sids) > 2 else "")
+                msg = (
+                    f"Add {len(chunk_sids)} battles batch {c_idx}/{total_chunks} "
+                    f"({sids_short}, {chunk_bytes / (1024**3):.2f} GB, prelabel)"
+                )
+                print(
+                    f"[Phase 1 Batch {c_idx}/{total_chunks}] Uploading {len(chunk_sids)} battles in parallel "
+                    f"({chunk_bytes / (1024**3):.2f} GB): {', '.join(chunk_sids)}",
+                    flush=True,
+                )
                 info = None
                 last_err: Optional[Exception] = None
                 for attempt in range(1, 4):
@@ -258,11 +273,11 @@ def run_bulk_push(
                         info = api.upload_folder(
                             repo_id=repo_id,
                             repo_type="dataset",
-                            folder_path=str(st_one),
+                            folder_path=str(st_chunk),
                             path_in_repo="battle_recordings",
                             revision=revision,
                             commit_message=msg,
-                            max_workers=max_workers,
+                            max_workers=max(max_workers, len(chunk_sids)),
                             use_cache=False,
                             disable_tqdm=True,
                         )
@@ -270,21 +285,41 @@ def run_bulk_push(
                         break
                     except Exception as exc:
                         last_err = exc
-                        print(f"  [retry {attempt}/3] {sid} error: {type(exc).__name__}: {exc}", flush=True)
+                        print(f"  [retry {attempt}/3] batch {c_idx} error: {type(exc).__name__}: {exc}", flush=True)
                         if attempt < 3:
                             time.sleep(5 * attempt)
                 if last_err is not None:
                     raise last_err
                 oid = str(getattr(info, "oid", "") or "")
                 dt_b = round(time.perf_counter() - t_b, 1)
-                mbps = round((batch["bytes"] / (1024**2)) / max(0.1, dt_b), 2)
-                print(f"  -> OK oid={oid[:12]} ({dt_b}s, {mbps} MB/s)", flush=True)
-                commits.append({"phase": 1, "sample_id": sid, "oid": oid, "bytes": batch["bytes"], "sec": dt_b, "mb_s": mbps})
+                mbps = round((chunk_bytes / (1024**2)) / max(0.1, dt_b), 2)
+                print(f"  -> OK batch {c_idx}/{total_chunks} oid={oid[:12]} ({dt_b}s, {mbps} MB/s)", flush=True)
+                commits.append(
+                    {
+                        "phase": 1,
+                        "batch": c_idx,
+                        "sample_ids": chunk_sids,
+                        "oid": oid,
+                        "bytes": chunk_bytes,
+                        "sec": dt_b,
+                        "mb_s": mbps,
+                    }
+                )
                 if receipt_path is not None:
-                    atomic_write_json(receipt_path, {**plan, "commits": commits, "in_progress": True, "updated_at_utc": utc_now_iso()})
+                    atomic_write_json(
+                        receipt_path,
+                        {
+                            **plan,
+                            "batch_size": eff_batch,
+                            "completed_new_battles": sum(len(c.get("sample_ids", [])) for c in commits if c.get("phase") == 1),
+                            "commits": commits,
+                            "in_progress": True,
+                            "updated_at_utc": utc_now_iso(),
+                        },
+                    )
             finally:
-                if st_one.exists():
-                    shutil.rmtree(st_one, ignore_errors=True)
+                if st_chunk.exists():
+                    shutil.rmtree(st_chunk, ignore_errors=True)
 
         # Phase 2: Atomic commit for all pre-existing battles' updated labels.pb/ai_review.json + 6 unified root index files!
         phase2_items: List[Dict[str, Any]] = []
@@ -352,6 +387,7 @@ def main() -> None:
     ap.add_argument("--commit", action="store_true", help="Execute live ModelScope uploads (default is read-only dry-run).")
     ap.add_argument("--allow-tun", action="store_true", help="Allow upload even if outbound socket binds to 198.18.x.x TUN.")
     ap.add_argument("--max-workers", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=4, help="Number of new battles uploaded concurrently per commit (default 4).")
     ap.add_argument("--receipt", type=Path, default=None)
     args = ap.parse_args()
 
@@ -363,6 +399,7 @@ def main() -> None:
         include_ai_review=not args.no_ai_review,
         dry_run=not args.commit,
         max_workers=args.max_workers,
+        batch_size=args.batch_size,
         require_direct=not args.allow_tun,
         receipt_path=args.receipt,
     )
