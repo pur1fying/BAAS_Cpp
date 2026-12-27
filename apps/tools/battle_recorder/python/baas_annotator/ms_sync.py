@@ -182,19 +182,32 @@ class ModelScopeSyncManager:
         try:
             from modelscope_hub.config import HubConfig
 
-            tok = HubConfig.get_token()
-            if tok and str(tok).strip():
-                return str(tok).strip()
+            if hasattr(HubConfig, "get_token"):
+                tok = HubConfig.get_token()
+                if tok and str(tok).strip():
+                    return str(tok).strip()
         except Exception:
             pass
         return None
 
+    def _has_persisted_hub_credentials(self) -> bool:
+        try:
+            from modelscope_hub.config import HubConfig
+
+            cfg = HubConfig()
+            has_git = bool(getattr(cfg, "load_git_token", lambda: None)())
+            has_cookies = bool(getattr(cfg, "load_cookies", lambda: None)())
+            return has_git or has_cookies
+        except Exception:
+            return False
+
     def is_token_configured(self) -> bool:
-        return bool(self._resolve_token())
+        return bool(self._resolve_token()) or self._has_persisted_hub_credentials()
 
     def _create_api(self, *, require_token: bool = False) -> Any:
         token = self._resolve_token()
-        if require_token and not token:
+        has_auth = bool(token) or self._has_persisted_hub_credentials()
+        if require_token and not has_auth:
             raise AnnotatorError(
                 "MODELSCOPE_TOKEN_MISSING",
                 "ModelScope API token is not configured. Set MODELSCOPE_API_TOKEN or run `modelscope login`.",
@@ -205,7 +218,7 @@ class ModelScopeSyncManager:
             return self._hub_api_factory(token)
         from modelscope_hub import HubApi
 
-        api = HubApi(token=token)
+        api = HubApi(token=token) if token else HubApi()
         return _disable_proxy_on_hub_api(api)
 
     # ------------------------------------------------------------------

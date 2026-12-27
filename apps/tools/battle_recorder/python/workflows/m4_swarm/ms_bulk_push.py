@@ -216,7 +216,7 @@ def run_bulk_push(
         stage_base = stage_parent or (battle_root.parent / ".baas_ms_stage_tmp")
         stage_base.mkdir(parents=True, exist_ok=True)
 
-        # Phase 1: Resumable per-battle commits for all new battles (with .mcap)
+        # Phase 1: Resumable per-battle commits for all new battles (with .mcap) + 3-attempt transient retry
         for idx, batch in enumerate(new_sample_batches, start=1):
             sid = batch["sample_id"]
             st_one = stage_base / f"s_{idx:03d}_{sid}"
@@ -228,21 +228,37 @@ def run_bulk_push(
                 t_b = time.perf_counter()
                 msg = f"Add battle {sid} ({idx}/{len(new_sample_batches)}, {batch['bytes'] / (1024**3):.2f} GB, prelabel)"
                 print(f"[Phase 1 {idx}/{len(new_sample_batches)}] Uploading {sid} ({batch['bytes'] / (1024**3):.2f} GB)...", flush=True)
-                info = api.upload_folder(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    folder_path=str(st_one),
-                    path_in_repo="battle_recordings",
-                    revision=revision,
-                    commit_message=msg,
-                    max_workers=max_workers,
-                    use_cache=False,
-                    disable_tqdm=True,
-                )
+                info = None
+                last_err: Optional[Exception] = None
+                for attempt in range(1, 4):
+                    try:
+                        info = api.upload_folder(
+                            repo_id=repo_id,
+                            repo_type="dataset",
+                            folder_path=str(st_one),
+                            path_in_repo="battle_recordings",
+                            revision=revision,
+                            commit_message=msg,
+                            max_workers=max_workers,
+                            use_cache=False,
+                            disable_tqdm=True,
+                        )
+                        last_err = None
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        print(f"  [retry {attempt}/3] {sid} error: {type(exc).__name__}: {exc}", flush=True)
+                        if attempt < 3:
+                            time.sleep(5 * attempt)
+                if last_err is not None:
+                    raise last_err
                 oid = str(getattr(info, "oid", "") or "")
                 dt_b = round(time.perf_counter() - t_b, 1)
-                print(f"  -> OK oid={oid[:12]} ({dt_b}s)", flush=True)
-                commits.append({"phase": 1, "sample_id": sid, "oid": oid, "bytes": batch["bytes"], "sec": dt_b})
+                mbps = round((batch["bytes"] / (1024**2)) / max(0.1, dt_b), 2)
+                print(f"  -> OK oid={oid[:12]} ({dt_b}s, {mbps} MB/s)", flush=True)
+                commits.append({"phase": 1, "sample_id": sid, "oid": oid, "bytes": batch["bytes"], "sec": dt_b, "mb_s": mbps})
+                if receipt_path is not None:
+                    atomic_write_json(receipt_path, {**plan, "commits": commits, "in_progress": True, "updated_at_utc": utc_now_iso()})
             finally:
                 if st_one.exists():
                     shutil.rmtree(st_one, ignore_errors=True)
