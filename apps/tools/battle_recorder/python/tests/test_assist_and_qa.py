@@ -1277,3 +1277,659 @@ def test_track_boxes_4dof_only_classes_smoke_span_and_mcp_dispatcher(tmp_path: P
         ws.close_all()
 
 
+def _draw_enemy_demon_eye_badge(canvas: np.ndarray, bar_x1: int, bar_cy: int) -> None:
+    """Draw Blue Archive's left dark-blue circular enemy demon-eye emblem at [x1-18..x1-1, cy-8..cy+9]."""
+    cx = max(9, bar_x1 - 9)
+    cy = int(bar_cy)
+    cv2.circle(canvas, (cx, cy), 9, (242, 244, 246), -1)
+    cv2.circle(canvas, (cx, cy), 8, (88, 62, 36), -1)  # Dark navy BGR (H~108, S~150, V~88, B>R+50)
+    cv2.rectangle(canvas, (cx - 4, cy - 1), (cx - 1, cy + 1), (245, 245, 248), -1)
+    cv2.rectangle(canvas, (cx + 1, cy - 1), (cx + 4, cy + 1), (245, 245, 248), -1)
+
+
+def _draw_cover_shield_icon(canvas: np.ndarray, bar_x1: int, bar_cy: int) -> None:
+    """Draw a neutral low-saturation light-gray cover icon left of an allied HP bar (S < 20)."""
+    cx = max(9, bar_x1 - 10)
+    cy = int(bar_cy)
+    cv2.circle(canvas, (cx, cy), 7, (212, 214, 216), -1)
+    cv2.circle(canvas, (cx, cy), 5, (168, 170, 174), -1)
+
+
+def test_enemy_student_metadata_sync_and_register_yolo_class(tmp_path: Path) -> None:
+    """Verify detect_has_enemy_students, CSV parsing, manifest.parquet schema, register_class, and student_classes."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+
+    from baas_annotator.assist import _SampleAdapter
+    from baas_annotator.calibration_metrics import student_classes
+    from baas_annotator.columnar_store import BattleDatasetWorkspace
+    from baas_annotator.mcp_cli import McpToolDispatcher
+    from baas_annotator.models import (
+        AnnotatorError,
+        detect_has_enemy_students,
+        parse_formation_field,
+    )
+    from sync_battle_index import sync_battle_dataset
+    from tests.test_100k_perf_and_engine import _write_classes_yaml, _write_sample_skeleton
+
+    # 1) Unified detection rules and CSV parsing
+    assert detect_has_enemy_students("normal", ["raid"], []) is False
+    for bt in ("scrimmage", "PVP", "tactical_challenge", "arena", "hard_task"):
+        assert detect_has_enemy_students(bt, [], []) is True
+    for tag in ("scrimmage", "student_bosses", "pvp", "tactical_challenge", "enemy_students"):
+        assert detect_has_enemy_students("normal", [tag], []) is True
+    assert detect_has_enemy_students("normal", [], ["Tsurugi"]) is True
+    assert parse_formation_field("Hinata,Azusa,Miyu (Swimsuit)") == ["Hinata", "Azusa", "Miyu (Swimsuit)"]
+    assert parse_formation_field("['A', 'B']") == ["A", "B"]
+
+    # 2) Workspace with explicit enemy_formation sample
+    ws_explicit = tmp_path / "ws_explicit"
+    ws_explicit.mkdir()
+    _write_classes_yaml(ws_explicit, ["Hinata", "Azusa", "Reisa", "Hifumi", "stu_h_bar"])
+    sdir_ex = _write_sample_skeleton(
+        ws_explicit,
+        "scrim_trinity_explicit",
+        frame_count=10,
+        formation=["Hinata", "Azusa", "Reisa", "Hifumi", "Hanae", "Miyu (Swimsuit)"],
+        battle_type="scrimmage",
+    )
+    md_path = sdir_ex / "metadata.yaml"
+    doc = yaml.safe_load(md_path.read_text(encoding="utf-8"))
+    doc["rosbag2_bagfile_information"]["custom_data"]["baas.enemy_formation"] = "Tsurugi,Hifumi,Azusa,Hasumi,Koharu"
+    doc["rosbag2_bagfile_information"]["custom_data"]["baas.scene_tags"] = "scrimmage,trinity,student_bosses"
+    md_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    # Verify _SampleAdapter CSV parsing bug fix (without MCAP, pure metadata.yaml CSV string!)
+    with _SampleAdapter("scrim_trinity_explicit", ws_explicit, None) as ad:
+        assert ad.formation == ["Hinata", "Azusa", "Reisa", "Hifumi", "Hanae", "Miyu (Swimsuit)"]
+        assert ad.enemy_formation == ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Koharu"]
+        assert ad.has_enemy_students is True
+
+    sync_battle_dataset(ws_explicit)
+    tbl = pq.read_table(ws_explicit / "manifest.parquet")
+    assert "enemy_formation" in tbl.column_names and "has_enemy_students" in tbl.column_names
+    row0 = tbl.to_pylist()[0]
+    assert row0["enemy_formation"] == ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Koharu"]
+    assert row0["has_enemy_students"] is True
+
+    # Verify backward compatibility with legacy manifest.parquet missing the two new columns
+    legacy_tbl = tbl.drop_columns(["enemy_formation", "has_enemy_students"])
+    pq.write_table(legacy_tbl, ws_explicit / "manifest.parquet")
+
+    ws = BattleDatasetWorkspace(ws_explicit)
+    try:
+        ov = ws.get_overview()
+        s_ov = ov["samples"][0]
+        assert s_ov["enemy_formation"] == ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Koharu"]
+        assert s_ov["has_enemy_students"] is True
+        assert "Tsurugi" in s_ov["unregistered_enemy_formation_members"]
+
+        disp = McpToolDispatcher(ws)
+        ov_filtered, _ = disp.call_tool("get_dataset_overview", {"missing_class": "Tsurugi"})
+        assert ov_filtered["filtered_samples"] == 1
+        insp, _ = disp.call_tool("inspect_sample", {"sample_id": "scrim_trinity_explicit"})
+        assert insp["enemy_formation"] == ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Koharu"]
+        assert insp["has_enemy_students"] is True
+        assert len(insp["enemy_formation_roles"]) == 5
+
+        # Explicit enemy_formation: Tsurugi allowed, unlisted Haruka & mob rejected
+        known = {"Hinata", "Azusa", "Reisa", "Hifumi", "Tsurugi", "Hasumi", "Haruka", "Koharu"}
+        reg_tsurugi = ws.register_class("Tsurugi", actor="ai_agent", known_schaledb_names=known)
+        assert reg_tsurugi["created"] is True and reg_tsurugi["name"] == "Tsurugi"
+        with pytest.raises(AnnotatorError) as e_unlisted:
+            ws.register_class("Haruka", actor="ai_agent", known_schaledb_names=known)
+        assert e_unlisted.value.code == "FORMATION_PRIOR_REQUIRED"
+        with pytest.raises(AnnotatorError) as e_mob:
+            ws.register_class("HelmetGangMob", actor="ai_agent", known_schaledb_names=known)
+        assert e_mob.value.code == "FORMATION_PRIOR_REQUIRED"
+    finally:
+        ws.close_all()
+
+    # 3) Fallback workspace: scrimmage WITHOUT explicit baas.enemy_formation
+    ws_fallback = tmp_path / "ws_fallback"
+    ws_fallback.mkdir()
+    _write_classes_yaml(ws_fallback, ["Hinata", "Azusa", "Reisa", "Hifumi", "stu_h_bar"])
+    _write_sample_skeleton(
+        ws_fallback,
+        "scrim_unlisted",
+        frame_count=10,
+        formation=["Hinata", "Azusa", "Reisa", "Hifumi", "Hanae", "Miyu (Swimsuit)"],
+        battle_type="scrimmage",
+    )
+    ws2 = BattleDatasetWorkspace(ws_fallback)
+    try:
+        known = {"Hinata", "Azusa", "Reisa", "Hifumi", "Tsurugi", "Hasumi", "Haruka"}
+        reg_ok = ws2.register_class("Hasumi", actor="ai_agent", known_schaledb_names=known)
+        assert reg_ok["created"] is True
+        # Non-student / typo / mob MUST still be strictly blocked!
+        for bad in ("HelmetGangMob", "Tsurugii", "SweeperDrone"):
+            with pytest.raises(AnnotatorError) as e_bad:
+                ws2.register_class(bad, actor="ai_agent", known_schaledb_names=known)
+            assert e_bad.value.code == "FORMATION_PRIOR_REQUIRED"
+    finally:
+        ws2.close_all()
+
+    # 4) calibration_metrics.student_classes supports Support students in enemy_formation without adding Bosses
+    cat = SchaleDbCatalog()
+    sc = student_classes(
+        ["Hinata", "Mashiro", "Nighttime Nero"],
+        ["Hinata"],
+        cat,
+        enemy_formation=["Mashiro"],
+    )
+    assert "Hinata" in sc and "Mashiro" in sc and "Nighttime Nero" not in sc
+
+
+def test_hp_bar_grounder_three_layer_enemy_rejection_and_mirror_students() -> None:
+    """Verify 3-layer deterministic enemy HP bar rejection across red/yellow/cyan/purple/shielded enemy bars vs ally states."""
+    from baas_annotator.assist import ground_hp_bars_on_frame, snap_hp_bar_in_roi
+
+    classes = ["Azusa", "Hifumi", "Hinata", "Reisa", "Hasumi", "Aris", "Koharu", "stu_h_bar"]
+    ally_formation = ["Azusa", "Hifumi", "Hinata", "Reisa"]
+    enemy_formation = ["Azusa", "Hifumi", "Hasumi", "Aris", "Koharu"]
+
+    canvas = _make_active_combat_frame()
+
+    # 5 ALLY bars (100% must be detected!)
+    ally_specs = [
+        ("Azusa", 170, 290, dict(hp_ratio=1.0, hp_bgr=(14, 242, 186))),
+        ("Hifumi", 350, 290, dict(hp_ratio=0.22, hp_bgr=(14, 242, 186), trough_bgr=(126, 118, 110))),
+        ("Hinata", 530, 290, dict(hp_ratio=0.50, shield_ratio=0.95)),
+        ("Reisa", 710, 290, dict(hp_ratio=0.85, hp_bgr=(14, 242, 186), dim_factor=0.45)),
+        ("Azusa_pale_shield", 170, 470, dict(hp_ratio=0.0, hp_bgr=(248, 244, 208), trough_bgr=(248, 244, 208))),
+    ]
+    # Add low-saturation cover shield icon left of low-HP ally Hifumi (S < 20 -> must NOT be rejected!)
+    _draw_cover_shield_icon(canvas, 350, 293)
+
+    # 5 ENEMY bars (0% may be detected!)
+    enemy_specs = [
+        ("Hifumi", 890, 220, (86, 84, 254)),     # Red Light armor
+        ("Azusa", 890, 310, (61, 215, 255)),     # Yellow Heavy armor
+        ("Aris", 890, 400, (248, 231, 88)),      # Cyan Special armor (Aris!)
+        ("Koharu", 890, 490, (235, 95, 195)),    # Purple Elastic armor
+        ("Hasumi", 1070, 310, (242, 244, 245)),  # White-shielded enemy with dark-blue demon-eye badge
+    ]
+
+    ally_gts: List[tuple[int, int, int, int]] = []
+    for nm, bx, by, kw in ally_specs:
+        if nm == "Azusa_pale_shield":
+            # Pale-cyan full ally shield (H=93, S=41, V=248) with crisp white outer rim
+            x1, y1, x2, y2 = _draw_multistate_ba_hp_bar(canvas, bx, by, 68, 6, hp_ratio=1.0, hp_bgr=(248, 244, 208))
+            canvas[y1 + 1 : y2 - 1, x1 + 2 : x2 - 2] = (248, 244, 208)
+            ally_gts.append((x1, y1, x2, y2))
+        else:
+            ally_gts.append(_draw_multistate_ba_hp_bar(canvas, bx, by, 68, 6, **kw))
+
+    enemy_gts: List[tuple[int, int, int, int]] = []
+    for _nm, bx, by, ebgr in enemy_specs:
+        gt = _draw_multistate_ba_hp_bar(canvas, bx, by, 68, 6, hp_ratio=1.0, hp_bgr=ebgr)
+        _draw_enemy_demon_eye_badge(canvas, bx, by + 3)
+        enemy_gts.append(gt)
+
+    # 1) Direct snap_hp_bar_in_roi checks (100% ally pass, 0% enemy pass)
+    for idx, (gx1, gy1, gx2, gy2) in enumerate(ally_gts):
+        rx0, ry0 = max(0, gx1 - 24), max(0, gy1 - 16)
+        rx1, ry1 = min(1280, gx2 + 24), min(720, gy2 + 16)
+        snapped = snap_hp_bar_in_roi(
+            canvas[ry0:ry1, rx0:rx1],
+            roi_x0=rx0,
+            roi_y0=ry0,
+            img_w=1280,
+            img_h=720,
+            full_img_bgr=canvas,
+        )
+        assert snapped is not None, f"Ally bar #{idx} ({ally_specs[idx][0]}) was falsely rejected!"
+
+    for idx, (gx1, gy1, gx2, gy2) in enumerate(enemy_gts):
+        rx0, ry0 = max(0, gx1 - 24), max(0, gy1 - 16)
+        rx1, ry1 = min(1280, gx2 + 24), min(720, gy2 + 16)
+        snapped = snap_hp_bar_in_roi(
+            canvas[ry0:ry1, rx0:rx1],
+            roi_x0=rx0,
+            roi_y0=ry0,
+            img_w=1280,
+            img_h=720,
+            full_img_bgr=canvas,
+        )
+        assert snapped is None, f"Enemy bar #{idx} ({enemy_specs[idx][0]}) was falsely accepted: {snapped}"
+
+    # 2) Anchored ground_hp_bars_on_frame with mirror classes (Azusa & Hifumi on BOTH sides) + enemy-only pruning
+    char_boxes: List[Dict[str, Any]] = []
+    for (nm, bx, by, _kw), (gx1, gy1, gx2, gy2) in zip(ally_specs[:4], ally_gts[:4]):
+        cx, cy = 0.5 * (gx1 + gx2), gy2 + 58.0
+        char_boxes.append({"cls_name": nm, "cx": cx / 1280.0, "cy": cy / 720.0, "w": 76.0 / 1280.0, "h": 110.0 / 720.0})
+    for (nm, bx, by, _ebgr), (gx1, gy1, gx2, gy2) in zip(enemy_specs, enemy_gts):
+        cx, cy = 0.5 * (gx1 + gx2), gy2 + 58.0
+        char_boxes.append({"cls_name": nm, "cx": cx / 1280.0, "cy": cy / 720.0, "w": 76.0 / 1280.0, "h": 110.0 / 720.0})
+
+    cat = SchaleDbCatalog()
+    grounded = ground_hp_bars_on_frame(
+        canvas,
+        existing_boxes=char_boxes,
+        dataset_classes=classes,
+        ally_formation=ally_formation,
+        enemy_formation=enemy_formation,
+        schaledb=cat,
+        scan_unanchored=False,
+    )
+    assert len(grounded) == 4, f"Expected strictly 4 allied bars (0 enemy bars), got {len(grounded)}: {grounded}"
+    assert all(b["cx"] * 1280.0 < 820.0 for b in grounded), f"Enemy bar leaked: {grounded}"
+
+    # 3) Unanchored scan must also produce 0 enemy grabs
+    unanchored = ground_hp_bars_on_frame(
+        canvas,
+        existing_boxes=[],
+        dataset_classes=classes,
+        ally_formation=ally_formation,
+        enemy_formation=enemy_formation,
+        schaledb=cat,
+        scan_unanchored=True,
+    )
+    assert all(b["cx"] * 1280.0 < 820.0 for b in unanchored), f"Unanchored scan leaked enemy bar: {unanchored}"
+
+
+@pytest.mark.skipif(
+    not (REAL_DATASET_ROOT / "samples" / "20261227_cn_nemu_scrimmage_trinity_90s_30fps").is_dir()
+    or not (REAL_DATASET_ROOT / "samples" / "20261227_cn_nemu_scrimmage_millennium_90s_30fps").is_dir(),
+    reason="Real scrimmage MCAP samples not present locally",
+)
+def test_real_scrimmage_mcap_hp_bar_grounder_readonly() -> None:
+    """Read-only verification on real Trinity (f=180, 1350) and Millennium (f=180, Aris cyan) frames."""
+    from mcap_dataset_reader import McapBattleSample
+    from baas_annotator.assist import snap_hp_bar_in_roi
+
+    cases = [
+        (
+            "20261227_cn_nemu_scrimmage_trinity_90s_30fps",
+            180,
+            [(681, 108, 745, 116), (926, 203, 992, 211), (1124, 202, 1188, 210), (1036, 309, 1100, 317)],
+            [(74, 252, 147, 260), (48, 316, 123, 324), (278, 430, 352, 438), (375, 281, 448, 289)],
+        ),
+        (
+            "20261227_cn_nemu_scrimmage_trinity_90s_30fps",
+            1350,
+            [(681, 139, 745, 147), (963, 202, 1029, 210), (1116, 214, 1180, 222), (1032, 320, 1096, 328)],
+            [(102, 265, 175, 273), (44, 325, 118, 333), (282, 441, 355, 448)],
+        ),
+        (
+            "20261227_cn_nemu_scrimmage_millennium_90s_30fps",
+            180,
+            [(447, 305, 513, 313), (893, 248, 959, 256), (1109, 293, 1175, 301)],  # Includes Aris cyan!
+            [(27, 534, 100, 541), (253, 567, 326, 575)],
+        ),
+    ]
+    for sid, fidx, enemy_bars, ally_bars in cases:
+        with McapBattleSample(REAL_DATASET_ROOT / "samples" / sid) as sample:
+            im = sample.read_frame_bgr(fidx)
+            assert im is not None
+        for bx1, by1, bx2, by2 in enemy_bars:
+            rx0, ry0 = max(0, bx1 - 24), max(0, by1 - 14)
+            rx1, ry1 = min(1280, bx2 + 24), min(720, by2 + 14)
+            hit = snap_hp_bar_in_roi(im[ry0:ry1, rx0:rx1], roi_x0=rx0, roi_y0=ry0, img_w=1280, img_h=720, full_img_bgr=im)
+            assert hit is None, f"{sid} f={fidx} enemy bar {[bx1, by1, bx2, by2]} falsely snapped: {hit}"
+        for bx1, by1, bx2, by2 in ally_bars:
+            rx0, ry0 = max(0, bx1 - 24), max(0, by1 - 14)
+            rx1, ry1 = min(1280, bx2 + 24), min(720, by2 + 14)
+            hit = snap_hp_bar_in_roi(im[ry0:ry1, rx0:rx1], roi_x0=rx0, roi_y0=ry0, img_w=1280, img_h=720, full_img_bgr=im)
+            assert hit is not None, f"{sid} f={fidx} ally bar {[bx1, by1, bx2, by2]} missed!"
+
+
+def test_qa_scan_enemy_students_mirror_cardinality_overlap_and_temporal() -> None:
+    """Verify QA-01/01B/03/03B/04B across explicit enemy_formation, scrimmage fallback, mirror pairs, and header view."""
+    from baas_annotator.assist import VisualPromptRenderer
+
+    classes = [
+        "Hinata",          # 0 ally main
+        "Azusa",           # 1 mirror (ally + enemy)
+        "Reisa",           # 2 ally main
+        "Hifumi",          # 3 mirror (ally + enemy)
+        "Hanae",           # 4 ally support AND enemy support in test B
+        "Miyu (Swimsuit)", # 5 ally-only off-field support
+        "Tsurugi",         # 6 enemy-only
+        "Hasumi",          # 7 enemy-only
+        "HelmetGangMob",   # 8 non-student mob (ALWAYS blocked!)
+        "stu_h_bar",       # 9
+    ]
+    ally_form = ["Hinata", "Azusa", "Reisa", "Hifumi", "Hanae", "Miyu (Swimsuit)"]
+    enemy_form = ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Hanae"]
+    known = set(classes) - {"HelmetGangMob", "stu_h_bar"}
+
+    # Clean mirror sequence across 4 frames where mirror `Azusa` (1) swaps CSR box order every frame!
+    # Frame 0..3: ally Azusa @ cx=0.22, enemy Azusa @ cx=0.78, Tsurugi @ 0.65, Hanae (enemy Support!) @ 0.85,
+    # Hinata @ 0.15, Reisa @ 0.30, Hifumi ally @ 0.38 + enemy @ 0.70, Hasumi @ 0.90 + 4 allied bars
+    T = 4
+    src = np.full(T, 2, dtype=np.uint8)
+    msk = np.full(T, 0x10, dtype=np.uint8)
+    offsets = [0]
+    cls_l, cx_l, cy_l, w_l, h_l, cf_l = [], [], [], [], [], []
+    for t in range(T):
+        azusa_pair = [(1, 0.22, 0.50), (1, 0.78, 0.48)] if (t % 2 == 0) else [(1, 0.782, 0.48), (1, 0.222, 0.50)]
+        frame_items = [
+            (0, 0.15, 0.50),
+            *azusa_pair,
+            (2, 0.30, 0.50),
+            (3, 0.38, 0.50),
+            (3, 0.70, 0.46),
+            (4, 0.85, 0.48),  # Hanae in enemy_formation -> exempt from QA-01B!
+            (6, 0.65, 0.45),
+            (7, 0.90, 0.50),
+        ]
+        for cid, cx, cy in frame_items:
+            cls_l.append(cid)
+            cx_l.append(cx)
+            cy_l.append(cy)
+            w_l.append(72.0 / 1280.0)
+            h_l.append(110.0 / 720.0)
+            cf_l.append(1.0)
+        for bx in (0.15, 0.22, 0.30, 0.38):
+            cls_l.append(9)
+            cx_l.append(bx)
+            cy_l.append(0.41)
+            w_l.append(64.0 / 1280.0)
+            h_l.append(6.0 / 720.0)
+            cf_l.append(1.0)
+        offsets.append(len(cls_l))
+
+    rep_clean = run_qa_scan(
+        sample_id="scrim_clean_mirror",
+        frame_count=T,
+        label_source=src,
+        valid_mask=msk,
+        yolo_box_offset=np.asarray(offsets, dtype=np.int64),
+        yolo_cls=np.asarray(cls_l, dtype=np.int32),
+        yolo_cx=np.asarray(cx_l, dtype=np.float32),
+        yolo_cy=np.asarray(cy_l, dtype=np.float32),
+        yolo_w=np.asarray(w_l, dtype=np.float32),
+        yolo_h=np.asarray(h_l, dtype=np.float32),
+        yolo_conf=np.asarray(cf_l, dtype=np.float32),
+        class_names=classes,
+        formation=ally_form,
+        enemy_formation=enemy_form,
+        has_enemy_students=True,
+        known_students=known,
+    )
+    assert rep_clean["issues"] == [], f"Expected 0 issues on clean mirror scrimmage, got {rep_clean['issues']}"
+
+    # Fallback mode (has_enemy_students=True, enemy_formation=()): still passes all known students & mirror pairs!
+    rep_fallback = run_qa_scan(
+        sample_id="scrim_fallback",
+        frame_count=T,
+        label_source=src,
+        valid_mask=msk,
+        yolo_box_offset=np.asarray(offsets, dtype=np.int64),
+        yolo_cls=np.asarray(cls_l, dtype=np.int32),
+        yolo_cx=np.asarray(cx_l, dtype=np.float32),
+        yolo_cy=np.asarray(cy_l, dtype=np.float32),
+        yolo_w=np.asarray(w_l, dtype=np.float32),
+        yolo_h=np.asarray(h_l, dtype=np.float32),
+        yolo_conf=np.asarray(cf_l, dtype=np.float32),
+        class_names=classes,
+        formation=ally_form,
+        enemy_formation=(),
+        has_enemy_students=True,
+        known_students=known,
+    )
+    assert rep_fallback["issues"] == [], f"Fallback scrimmage should have 0 issues, got {rep_fallback['issues']}"
+
+    # Violation suite on 2 frames:
+    # - Frame 0: mirror Azusa has 2 OVERLAPPING boxes on the SAME person (QA-03B!), non-mirror Tsurugi has 2 boxes (QA-03!),
+    #   ally-only off-field Support Miyu (Swimsuit) (QA-01B!), non-student HelmetGangMob (QA-01!)
+    # - Frame 1: mirror Azusa enemy teleports > 300px (0.78 -> 0.45) -> QA-04B!
+    bad_frames = [
+        [
+            (1, 0.22, 0.50), (1, 0.222, 0.50),  # Same-class overlapping double-box -> QA-03B!
+            (6, 0.62, 0.45), (6, 0.82, 0.45),   # Non-mirror enemy Tsurugi duplicated -> QA-03!
+            (5, 0.42, 0.50),                    # Ally-only off-field Support -> QA-01B!
+            (8, 0.52, 0.50),                    # Non-student mob -> QA-01!
+        ],
+        [
+            (1, 0.22, 0.50), (1, 0.55, 0.50),   # Multi-instance Azusa jumps > 300px from 0.222 -> 0.55 -> QA-04B!
+        ],
+    ]
+    b_off = [0]
+    bc, bx, by, bw, bh = [], [], [], [], []
+    for f_items in bad_frames:
+        for cid, cx, cy in f_items:
+            bc.append(cid)
+            bx.append(cx)
+            by.append(cy)
+            bw.append(72.0 / 1280.0)
+            bh.append(110.0 / 720.0)
+        b_off.append(len(bc))
+
+    rep_bad = run_qa_scan(
+        sample_id="scrim_violations",
+        frame_count=2,
+        label_source=np.array([2, 2], dtype=np.uint8),
+        valid_mask=np.array([0x10, 0x10], dtype=np.uint8),
+        yolo_box_offset=np.asarray(b_off, dtype=np.int64),
+        yolo_cls=np.asarray(bc, dtype=np.int32),
+        yolo_cx=np.asarray(bx, dtype=np.float32),
+        yolo_cy=np.asarray(by, dtype=np.float32),
+        yolo_w=np.asarray(bw, dtype=np.float32),
+        yolo_h=np.asarray(bh, dtype=np.float32),
+        class_names=classes,
+        formation=ally_form,
+        enemy_formation=enemy_form,
+        has_enemy_students=True,
+        known_students=known,
+    )
+    bad_rules = {it["rule_id"] for it in rep_bad["issues"]}
+    assert "QA-01_OUT_OF_FORMATION" in bad_rules
+    assert "QA-01B_OFF_FIELD_SUPPORT" in bad_rules
+    assert "QA-03_SAME_CLASS_DUPLICATE" in bad_rules
+    assert "QA-03B_OVERLAPPING_DUPLICATE_BOX" in bad_rules
+    assert "QA-04B_TEMPORAL_JUMP_SWAP" in bad_rules
+
+    # Fallback mode MUST still block non-student HelmetGangMob!
+    rep_bad_fb = run_qa_scan(
+        sample_id="scrim_mob_fallback",
+        frame_count=1,
+        label_source=np.array([2], dtype=np.uint8),
+        valid_mask=np.array([0x10], dtype=np.uint8),
+        yolo_box_offset=np.array([0, 1], dtype=np.int64),
+        yolo_cls=np.array([8], dtype=np.int32),
+        yolo_cx=np.array([0.5], dtype=np.float32),
+        yolo_cy=np.array([0.5], dtype=np.float32),
+        yolo_w=np.array([72.0 / 1280.0], dtype=np.float32),
+        yolo_h=np.array([110.0 / 720.0], dtype=np.float32),
+        class_names=classes,
+        formation=ally_form,
+        enemy_formation=(),
+        has_enemy_students=True,
+        known_students=known,
+    )
+    assert any(it["rule_id"] == "QA-01_OUT_OF_FORMATION" for it in rep_bad_fb["issues"])
+
+    # V1 Formation header with enemy_formation renders enemy strip and legend entries
+    renderer = VisualPromptRenderer()
+    hdr_ally, leg_ally = renderer.build_formation_header_image(ally_form, classes)
+    hdr_both, leg_both = renderer.build_formation_header_image(ally_form, classes, enemy_formation=enemy_form)
+    assert hdr_both.shape[0] > hdr_ally.shape[0]
+    assert sum(1 for r in leg_both if r.get("side") == "enemy") == len(enemy_form)
+
+
+def test_joint_prelabel_yolo_vlm_and_tracker_4dof_mirror_enemy_students(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify YOLO infer_frame, joint_prelabel, VLM grounding, and 4-DoF tracking on mirror enemy-student battles."""
+    from types import SimpleNamespace
+    from baas_annotator.assist import joint
+    from baas_annotator.assist.yolo_manager import YoloCheckpointInfo, YoloModelManager
+
+    dataset_classes = ["Azusa", "Hinata", "Tsurugi", "HelmetGangMob", "stu_h_bar"]
+    model_names = {idx: name for idx, name in enumerate(dataset_classes)}
+
+    # Synthetic ONNX predictions in 640x640 baas_topleft_640 space (scale=2.0):
+    # - Mirror Azusa #1 (ally, x=220) + Mirror Azusa #2 (enemy, x=940) -> BOTH kept in tier_a!
+    # - Enemy-only Tsurugi (x=820) -> kept in tier_a!
+    # - Non-student HelmetGangMob (x=600) -> pushed to tier_b (never tier_a)!
+    raw_pred = np.zeros((1, 4 + len(dataset_classes), 16), dtype=np.float32)
+    preds_640 = [
+        (110.0, 200.0, 38.0, 56.0, 0, 0.92),  # Ally Azusa
+        (470.0, 200.0, 38.0, 56.0, 0, 0.89),  # Enemy Azusa (mirror)
+        (410.0, 190.0, 40.0, 58.0, 2, 0.87),  # Enemy Tsurugi
+        (300.0, 195.0, 36.0, 52.0, 3, 0.78),  # Non-student mob
+    ]
+    for ai, (cx_m, cy_m, w_m, h_m, cid, sc) in enumerate(preds_640):
+        raw_pred[0, 0:4, ai] = (cx_m, cy_m, w_m, h_m)
+        raw_pred[0, 4 + cid, ai] = sc
+
+    fake_onnx = tmp_path / "fake_scrim.onnx"
+    fake_onnx.write_bytes(b"fake")
+    fake_info = YoloCheckpointInfo(
+        model_id="fake_scrim",
+        name="fake_scrim",
+        onnx_path=fake_onnx,
+        preprocess_mode="baas_topleft_640",
+        input_size=(640, 640),
+        class_names=model_names,
+    )
+    fake_sess = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="images")],
+        run=lambda _outs, _feed: [raw_pred],
+    )
+
+    frame = _make_active_combat_frame()
+    # Draw ally Azusa green HP bar and enemy Azusa red HP bar + demon-eye badge
+    _draw_multistate_ba_hp_bar(frame, 186, 326, 68, 6, hp_ratio=1.0, hp_bgr=(14, 242, 186))
+    _draw_multistate_ba_hp_bar(frame, 906, 326, 68, 6, hp_ratio=1.0, hp_bgr=(86, 84, 254))
+    _draw_enemy_demon_eye_badge(frame, 906, 329)
+
+    mgr = YoloModelManager(appdata_dir=tmp_path / "appdata")
+    monkeypatch.setattr(mgr, "get_model_info", lambda model_id=None, onnx_path=None: fake_info)
+    monkeypatch.setattr(mgr, "_get_session", lambda info: fake_sess)
+
+    # 1) YOLO infer_frame with explicit enemy_formation AND fallback allow_all_students
+    det_ex = mgr.infer_frame(
+        frame,
+        dataset_classes=dataset_classes,
+        formation=["Azusa", "Hinata"],
+        enemy_formation=["Azusa", "Tsurugi"],
+        conf_threshold=0.55,
+        agnostic_fallback_conf=0.15,
+    )
+    assert [b["cls_name"] for b in det_ex["tier_a"]].count("Azusa") == 2
+    assert [b["cls_name"] for b in det_ex["tier_a"]].count("Tsurugi") == 1
+    assert "HelmetGangMob" not in [b["cls_name"] for b in det_ex["tier_a"]]
+    assert [b["raw_model_cls_name"] for b in det_ex["tier_b"]] == ["HelmetGangMob"]
+
+    det_fb = mgr.infer_frame(
+        frame,
+        dataset_classes=dataset_classes,
+        formation=["Azusa", "Hinata"],
+        allow_all_students=True,
+        known_students={"Azusa", "Hinata", "Tsurugi"},
+        conf_threshold=0.55,
+        agnostic_fallback_conf=0.15,
+    )
+    assert [b["cls_name"] for b in det_fb["tier_a"]].count("Azusa") == 2
+    assert [b["cls_name"] for b in det_fb["tier_a"]].count("Tsurugi") == 1
+    assert "HelmetGangMob" not in [b["cls_name"] for b in det_fb["tier_a"]]
+
+    # 2) joint_prelabel keeps mirror Azusa + enemy Tsurugi, grounds ONLY ally green HP bar (0 enemy bars!)
+    svc = AssistService(appdata_dir=tmp_path / "appdata")
+    svc.yolo_manager = mgr
+    monkeypatch.setattr(svc, "list_yolo_models", lambda: [{"model_id": "fake_scrim"}])
+
+    store = _DummyStore(
+        frames=[frame.copy()],
+        formation=["Azusa", "Hinata"],
+        yolo_classes=dataset_classes,
+    )
+    store.battle_type = "scrimmage"
+    store.enemy_formation = ["Azusa", "Tsurugi"]
+    store.has_enemy_students = True
+
+    jres = svc.run_assist_task(
+        "scrim_joint",
+        "joint_prelabel",
+        {"frame_indices": [0], "commit_mode": "preview", "scan_unanchored": False},
+        store=store,
+    )
+    boxes = jres["operations"][0]["boxes"]
+    names = [b["cls_name"] for b in boxes]
+    assert names.count("Azusa") == 2
+    assert names.count("Tsurugi") == 1
+    assert names.count("stu_h_bar") == 1
+    hbar_box = next(b for b in boxes if b["cls_name"] == "stu_h_bar")
+    assert hbar_box["cx"] * 1280.0 < 400.0  # Strictly allied Azusa's bar, NOT enemy Azusa's red bar!
+
+    # 3) VLM grounder merges enemy_formation into prompt and allows enemy students into writable ops
+    captured_prompts: List[str] = []
+
+    def _mock_vlm(prof, imgs, prompt, stage):
+        captured_prompts.append(prompt)
+        if stage == "stage1_coarse":
+            return {
+                "detections": [
+                    {"class_name": "Tsurugi", "box_2d": [320, 620, 560, 720], "confidence": 0.93},
+                    {"class_name": "HelmetGangMob", "box_2d": [320, 420, 520, 500], "confidence": 0.85},
+                ]
+            }
+        return {"detections": [{"class_name": "Tsurugi", "box_2d": [280, 320, 720, 680], "confidence": 0.95}]}
+
+    svc_vlm = AssistService(appdata_dir=tmp_path / "appdata_vlm", vlm_transport_fn=_mock_vlm)
+    svc_vlm.update_vlm_config({"active_profile": "gemini-flash", "profile_id": "gemini-flash", "api_key": "AIzaTest"})
+    store_vlm = _DummyStore(
+        frames=[frame.copy()],
+        formation=["Azusa", "Hinata"],
+        yolo_classes=["Azusa", "Hinata", "stu_h_bar"],  # Tsurugi unregistered yet!
+    )
+    store_vlm.battle_type = "scrimmage"
+    store_vlm.enemy_formation = ["Tsurugi", "Azusa"]
+    store_vlm.has_enemy_students = True
+
+    vres = svc_vlm.run_assist_task(
+        "scrim_vlm",
+        "vlm_ground_boxes",
+        {"frame_indices": [0], "two_stage_zoom": False, "track_propagate": False},
+        store=store_vlm,
+    )
+    assert any("Tsurugi" in pr and "red/yellow/cyan/purple" in pr for pr in captured_prompts)
+    assert len(vres["operations"]) == 1
+    assert [b["cls_name"] for b in vres["operations"][0]["boxes"]] == ["Tsurugi"]
+
+    # 4) 4-DoF optical-flow tracker preserves 2 stable distinct tracks for mirror same-class students
+    seq: List[np.ndarray] = []
+    for t in range(7):
+        im = _make_active_combat_frame()
+        _draw_textured_chibi(im, 260.0 + 4.0 * t, 390.0 + 1.0 * t, 76.0, 114.0)
+        _draw_textured_chibi(im, 940.0 - 4.0 * t, 385.0 - 1.0 * t, 76.0, 114.0)
+        seq.append(im)
+
+    kf_mirror = {
+        0: [
+            {"cls_id": 0, "cls_name": "Azusa", "cx": 260.0 / 1280.0, "cy": 390.0 / 720.0, "w": 76.0 / 1280.0, "h": 114.0 / 720.0, "conf": 0.95},
+            {"cls_id": 0, "cls_name": "Azusa", "cx": 940.0 / 1280.0, "cy": 385.0 / 720.0, "w": 76.0 / 1280.0, "h": 114.0 / 720.0, "conf": 0.95},
+        ],
+        6: [
+            # Deliberately reverse order on frame 6 to confirm nearest-neighbor association!
+            {"cls_id": 0, "cls_name": "Azusa", "cx": 916.0 / 1280.0, "cy": 379.0 / 720.0, "w": 76.0 / 1280.0, "h": 114.0 / 720.0, "conf": 0.95},
+            {"cls_id": 0, "cls_name": "Azusa", "cx": 284.0 / 1280.0, "cy": 396.0 / 720.0, "w": 76.0 / 1280.0, "h": 114.0 / 720.0, "conf": 0.95},
+        ],
+    }
+    tracker = BoxTracker4DoF()
+    tracked = tracker.associate_and_propagate_keyframes(
+        keyframe_boxes=kf_mirror,
+        start_frame=0,
+        end_frame=6,
+        get_gray_fn=lambda idx: cv2.cvtColor(seq[idx], cv2.COLOR_BGR2GRAY),
+        img_width=1280,
+        img_height=720,
+    )
+    tids_left: set[int] = set()
+    tids_right: set[int] = set()
+    for t in range(7):
+        az = sorted([tb for tb in tracked[t] if tb.cls_name == "Azusa"], key=lambda b: b.cx)
+        assert len(az) == 2, f"Frame {t} lost mirror Azusa track: {az}"
+        tids_left.add(az[0].track_id)
+        tids_right.add(az[1].track_id)
+        assert abs(az[0].cx * 1280.0 - (260.0 + 4.0 * t)) <= 12.0
+        assert abs(az[1].cx * 1280.0 - (940.0 - 4.0 * t)) <= 12.0
+    assert len(tids_left) == 1 and len(tids_right) == 1 and tids_left.isdisjoint(tids_right)
+
+
+

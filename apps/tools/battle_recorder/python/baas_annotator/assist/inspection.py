@@ -227,7 +227,17 @@ def _summary(boxes):
     return dict(Counter(b["cls_name"] for b in boxes))
 
 
-def audit_frames(ad, params, mains, *, validate=False, catalog=None):
+def audit_frames(
+    ad,
+    params,
+    mains,
+    *,
+    validate=False,
+    catalog=None,
+    enemy_formation=None,
+    has_enemy_students=None,
+    known_students=None,
+):
     """Describe structural risks, never infer visibility or approve a change."""
     check_revision(ad, params)
     if validate:
@@ -239,6 +249,35 @@ def audit_frames(ad, params, mains, *, validate=False, catalog=None):
         if not isinstance(frames, list) or not 1 <= len(frames) <= 100:
             raise ValidationFailureError("Supply 1..100 frame indices.")
         ops = [{"frame_idx": f} for f in frames]
+
+    eff_enemy_formation = (
+        list(enemy_formation)
+        if enemy_formation is not None
+        else list(getattr(ad, "enemy_formation", ()) or ())
+    )
+    eff_has_enemy = (
+        bool(has_enemy_students)
+        if has_enemy_students is not None
+        else (bool(getattr(ad, "has_enemy_students", False)) or bool(eff_enemy_formation))
+    )
+
+    ally_main_set = set(mains)
+    enemy_set = set(eff_enemy_formation)
+    if catalog is not None and getattr(catalog, "is_loaded", False):
+        for ef in list(eff_enemy_formation):
+            canon = catalog.canonicalize_name(ef)
+            if canon:
+                enemy_set.add(canon)
+
+    known_set = set(known_students) if known_students is not None else None
+
+    def _is_known_student_body(cname: str) -> bool:
+        if known_set is not None:
+            return cname in known_set
+        if catalog is not None and getattr(catalog, "is_loaded", False):
+            return catalog.is_known_student(cname)
+        return False
+
     seen = set()
     rows: list[dict[str, Any]] = []
     for op in ops:
@@ -270,15 +309,36 @@ def audit_frames(ad, params, mains, *, validate=False, catalog=None):
         if any(n > 0 for n in lost.values()):
             flags.append("REMOVED_CLASSES_OR_INSTANCES")
         hp = [b for b in after if b["cls_name"] == "stu_h_bar"]
-        students = student_classes((b["cls_name"] for b in after), mains, catalog)
+        students = student_classes(
+            (b["cls_name"] for b in after),
+            mains,
+            catalog,
+            enemy_formation=enemy_set,
+            has_enemy_students=eff_has_enemy,
+        )
+        if eff_has_enemy and known_set is not None:
+            students = students | {b["cls_name"] for b in after if b["cls_name"] in known_set}
         bodies = [b for b in after if b["cls_name"] in students]
         if not mains:
             flags.append("MISSING_FORMATION")
-        elif any(b["cls_name"] not in mains for b in bodies):
-            flags.append("OFF_ROSTER_BODY")
+        elif not eff_has_enemy:
+            if any(b["cls_name"] not in ally_main_set for b in bodies):
+                flags.append("OFF_ROSTER_BODY")
+        elif enemy_set:
+            allowed_bodies = ally_main_set | enemy_set
+            if any(b["cls_name"] not in allowed_bodies for b in bodies):
+                flags.append("OFF_ROSTER_BODY")
+        else:
+            if any(b["cls_name"] not in ally_main_set and not _is_known_student_body(b["cls_name"]) for b in bodies):
+                flags.append("OFF_ROSTER_BODY")
+
         if len(bodies) + len(hp) != len(after):
             flags.append("OTHER_OR_UNKNOWN_ENTITY")
-        if len(hp) != len(bodies):
+        if eff_has_enemy:
+            ally_body_count = sum(1 for b in bodies if b["cls_name"] in ally_main_set)
+            if (mains and len(hp) > len(mains)) or len(hp) > len(bodies) or (len(hp) == 0 and ally_body_count > 0):
+                flags.append("CHECK_OCCLUSION_OR_MISSING_TARGETS")
+        elif len(hp) != len(bodies):
             flags.append("CHECK_OCCLUSION_OR_MISSING_TARGETS")
         if any(b["cls_name"] not in ad.yolo_classes for b in after):
             flags.append("UNREGISTERED_CLASS")
@@ -287,6 +347,7 @@ def audit_frames(ad, params, mains, *, validate=False, catalog=None):
         if any(abs(b["w"] - a["w"]) > 0.25 * max(b["w"], a["w"])
                for i, a in enumerate(hp) for b in hp[i+1:]):
             flags.append("BAR_WIDTH_OUTLIER")
+        # EXCESS_BARS always anchors strictly to allied frontline count, never enemy count.
         if mains and len(hp) > len(mains):
             flags.append("EXCESS_BARS")
         rows.append(dict(frame_idx=f, label_source=source, before=_summary(before),

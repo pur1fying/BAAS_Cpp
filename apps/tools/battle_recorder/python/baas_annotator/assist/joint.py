@@ -23,6 +23,20 @@ def collect_candidates(service, ad, params, start, end):
     model = service.yolo_manager.get_model_info(model_id=model_id) if available else None
     roles = service.resolve_formation_roles(ad.formation, ad.yolo_classes)
     mains = {r["name"] for r in roles if r["role"] == "main"}
+    enemy_formation = list(getattr(ad, "enemy_formation", ()) or ())
+    enemy_names = {
+        (service.schaledb.canonicalize_name(n) or str(n))
+        for n in enemy_formation
+        if str(n).strip()
+    }
+    has_enemy_students = bool(getattr(ad, "has_enemy_students", False)) or bool(enemy_names)
+    allow_all_students = bool(has_enemy_students and not enemy_names)
+    known_students = (
+        set(service.schaledb.by_en_name.keys())
+        if getattr(getattr(service, "schaledb", None), "is_loaded", False)
+        else set()
+    )
+    allowed_bodies = mains | enemy_names
     model_names = set(model.class_names.values()) if model else set()
     summary = dict(frames_scanned=0, body_candidates=0, hp_bars_grounded=0, unassigned_count=0,
                    skipped_hud=0, no_additions=0, missing_images=0, missing_formation=not mains,
@@ -62,28 +76,45 @@ def collect_candidates(service, ad, params, start, end):
             continue
         existing = [] if independent else ad.get_frame_boxes(f)
         bodies = []
-        if model and mains:
+        if model and (allowed_bodies or allow_all_students):
             detections = service.yolo_manager.infer_frame(
-                image, model_id=model.model_id, dataset_classes=ad.yolo_classes, formation=sorted(mains),
-                conf_threshold=float(params.get("conf_threshold", 0.55)), agnostic_fallback_conf=0.10,
+                image,
+                model_id=model.model_id,
+                dataset_classes=ad.yolo_classes,
+                formation=sorted(mains),
+                enemy_formation=sorted(enemy_names),
+                allow_all_students=allow_all_students,
+                known_students=known_students,
+                conf_threshold=float(params.get("conf_threshold", 0.55)),
+                agnostic_fallback_conf=0.10,
             )
             unknown = list(detections["tier_b"])
             for box in detections["tier_a"]:
-                if box["cls_name"] not in mains:
+                cname = box["cls_name"]
+                if cname == "stu_h_bar":
+                    continue
+                is_allowed = (cname in allowed_bodies) or (allow_all_students and cname in known_students)
+                if not is_allowed:
                     continue
                 if any(box_iou_norm(_coords(box), _coords(old)) >= 0.5 for old in existing + bodies):
                     continue
-                if box["cls_name"] not in ad.yolo_classes:
+                if cname not in ad.yolo_classes:
                     unknown.append(box)
                     continue
                 bodies.append(box)
             summary["unassigned_count"] += len(unknown)
             uncertain.extend({"frame_idx": f, **b} for b in unknown[:36-len(uncertain)])
-        # Search both above identified students and across the visible arena:
-        # a bar can remain after a character disappears in smoke.
+        # Search both above identified allied students and across the visible arena:
+        # keep ally_formation and enemy_formation strictly separated for HP bar anchoring.
         bars = ground_hp_bars_on_frame(
-            image, existing_boxes=existing+bodies, dataset_classes=ad.yolo_classes,
-            formation=ad.formation, slot_count=ad.slot_count, schaledb=service.schaledb,
+            image,
+            existing_boxes=existing + bodies,
+            dataset_classes=ad.yolo_classes,
+            formation=ad.formation,
+            ally_formation=ad.formation,
+            enemy_formation=enemy_formation,
+            slot_count=ad.slot_count,
+            schaledb=service.schaledb,
             scan_unanchored=params.get("scan_unanchored", True),
         )
         summary["body_candidates"] += len(bodies)

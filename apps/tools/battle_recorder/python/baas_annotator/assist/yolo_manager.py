@@ -444,6 +444,9 @@ class YoloModelManager:
         onnx_path: Path | str | None = None,
         dataset_classes: Sequence[str] = (),
         formation: Sequence[str] = (),
+        enemy_formation: Sequence[str] = (),
+        allow_all_students: bool = False,
+        known_students: Optional[set[str]] = None,
         conf_threshold: float = 0.55,
         agnostic_fallback_conf: float = 0.0,
         iou_threshold: float = 0.45,
@@ -537,7 +540,7 @@ class YoloModelManager:
             kept = np.asarray(sorted(kept_list, key=lambda k: float(-scores[k])), dtype=np.int64)
 
         ds_id_by_name = {str(name): idx for idx, name in enumerate(dataset_classes)}
-        formation_set = set(formation)
+        formation_set = set(formation) | set(enemy_formation)
 
         tier_a: List[Dict[str, Any]] = []
         tier_b_raw: List[Tuple[np.ndarray, float, str]] = []
@@ -553,9 +556,15 @@ class YoloModelManager:
             h_n = float(np.clip((by2 - by1) / img_h, 0.0, 1.0))
 
             is_hbar = mname == "stu_h_bar"
-            in_form = is_hbar or (not formation_set) or (mname in formation_set)
+            is_allowed_student = bool(allow_all_students and known_students and mname in known_students)
+            in_form = (
+                is_hbar
+                or (not formation_set and not allow_all_students)
+                or (mname in formation_set)
+                or is_allowed_student
+            )
             ds_cid = ds_id_by_name.get(mname)
-            if in_form and sc >= conf_threshold and (is_hbar or ds_cid is not None or mname in formation_set):
+            if in_form and sc >= conf_threshold and (is_hbar or ds_cid is not None or mname in formation_set or is_allowed_student):
                 box_entry: Dict[str, Any] = {
                     "cx": round(cx_n, 6),
                     "cy": round(cy_n, 6),

@@ -30,6 +30,12 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from baas_annotator.models import (  # noqa: E402
+    detect_has_enemy_students,
+    parse_formation_field,
+    read_sample_metadata_custom_data,
+)
+
 
 class PartialCacheSyncBlockedError(ValueError):
     """Raised when local samples/ is missing sessions recorded in manifest.parquet without --allow-prune."""
@@ -366,11 +372,7 @@ def derive_workflow_state(
 
 
 def _split_csv_clean(raw: Any) -> List[str]:
-    if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    if isinstance(raw, str) and raw.strip():
-        return [part.strip() for part in raw.split(",") if part.strip()]
-    return []
+    return parse_formation_field(raw)
 
 
 def _hydrate_skeleton_sample_meta(
@@ -378,7 +380,7 @@ def _hydrate_skeleton_sample_meta(
     existing_manifest_row: Optional[Dict[str, Any]],
     existing_index_entry: Optional[Any],
 ) -> Dict[str, Any]:
-    """Reconstruct the 26 immutable sample metadata fields when *_0.mcap is absent locally."""
+    """Reconstruct the immutable sample metadata fields when *_0.mcap is absent locally."""
     md_path = sdir / "metadata.yaml"
     doc: Dict[str, Any] = {}
     if md_path.is_file():
@@ -413,8 +415,19 @@ def _hydrate_skeleton_sample_meta(
 
     frame_count = int(cd.get("baas.frame_count") or mr.get("frame_count") or doc.get("message_count") or 0)
     unique_pngs = int(cd.get("baas.unique_png_count") or mr.get("unique_png_count") or doc.get("message_count") or frame_count)
+    battle_type = str(cd.get("baas.battle_type") or mr.get("battle_type") or "unknown")
     formation = _split_csv_clean(cd.get("baas.formation")) if "baas.formation" in cd else _split_csv_clean(mr.get("formation"))
+    enemy_formation = (
+        _split_csv_clean(cd.get("baas.enemy_formation"))
+        if "baas.enemy_formation" in cd
+        else _split_csv_clean(mr.get("enemy_formation"))
+    )
     scene_tags = _split_csv_clean(cd.get("baas.scene_tags")) if "baas.scene_tags" in cd else _split_csv_clean(mr.get("scene_tags"))
+    has_enemy_students = detect_has_enemy_students(
+        battle_type=battle_type,
+        scene_tags=scene_tags,
+        enemy_formation=enemy_formation,
+    )
 
     return {
         "sample_id": sid,
@@ -424,7 +437,7 @@ def _hydrate_skeleton_sample_meta(
         "language": str(cd.get("baas.language") or mr.get("language") or "unknown"),
         "emulator": emulator,
         "screenshot_method": screenshot_method,
-        "battle_type": str(cd.get("baas.battle_type") or mr.get("battle_type") or "unknown"),
+        "battle_type": battle_type,
         "boss": str(cd.get("baas.boss") or mr.get("boss") or ""),
         "slot_count": slot_count,
         "max_cost": max_cost,
@@ -439,6 +452,8 @@ def _hydrate_skeleton_sample_meta(
         "capture_p95_ms": float(cd.get("baas.capture_p95_ms") if "baas.capture_p95_ms" in cd else (mr.get("capture_p95_ms") or 0.0)),
         "jitter_p95_ms": float(cd.get("baas.jitter_p95_ms") if "baas.jitter_p95_ms" in cd else (mr.get("jitter_p95_ms") or 0.0)),
         "formation": formation,
+        "enemy_formation": enemy_formation,
+        "has_enemy_students": has_enemy_students,
         "scene_tags": scene_tags,
         "created_at": str(cd.get("baas.created_at") or mr.get("created_at") or ""),
         "recovered": recovered,
@@ -597,6 +612,12 @@ def sync_battle_dataset(
             with McapBattleSample(sdir) as sample:
                 m = sample.meta
                 sid = m.sample_id or sdir.name
+                cd = read_sample_metadata_custom_data(sdir)
+                battle_type = m.battle_type or str(cd.get("baas.battle_type") or "unknown")
+                scene_tags_mcap = list(m.scene_tags) or _split_csv_clean(cd.get("baas.scene_tags"))
+                enemy_formation_mcap = _split_csv_clean(getattr(m, "enemy_formation", None)) or _split_csv_clean(
+                    cd.get("baas.enemy_formation")
+                )
                 smeta = {
                     "sample_id": sid,
                     "mcap_filename": sample.mcap_path.name,
@@ -605,7 +626,7 @@ def sync_battle_dataset(
                     "language": m.language or "unknown",
                     "emulator": m.emulator or "unknown",
                     "screenshot_method": m.screenshot_method or "unknown",
-                    "battle_type": m.battle_type or "unknown",
+                    "battle_type": battle_type,
                     "boss": m.boss or "",
                     "slot_count": int(m.slot_count),
                     "max_cost": float(m.max_cost),
@@ -620,7 +641,13 @@ def sync_battle_dataset(
                     "capture_p95_ms": float(m.capture_latency_p95_ms),
                     "jitter_p95_ms": float(m.jitter_p95_ms),
                     "formation": list(m.formation),
-                    "scene_tags": list(m.scene_tags),
+                    "enemy_formation": enemy_formation_mcap,
+                    "has_enemy_students": detect_has_enemy_students(
+                        battle_type=battle_type,
+                        scene_tags=scene_tags_mcap,
+                        enemy_formation=enemy_formation_mcap,
+                    ),
+                    "scene_tags": scene_tags_mcap,
                     "created_at": m.created_at or "",
                     "recovered": bool(m.recovered),
                 }
@@ -644,6 +671,8 @@ def sync_battle_dataset(
         unique_pngs = int(smeta["unique_png_count"])
         mcap_size_mb = float(smeta["mcap_size_mb"])
         formation = list(smeta["formation"])
+        enemy_formation = list(smeta.get("enemy_formation") or [])
+        has_enemy_students = bool(smeta.get("has_enemy_students", False))
         scene_tags = list(smeta["scene_tags"])
 
         prev_task = existing_tasks.get(sid, {})
@@ -725,8 +754,8 @@ def sync_battle_dataset(
             or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         )
 
-        # Update per-student formation presence.
-        for student_name in set(formation):
+        # Update per-student formation presence (ally and explicit enemy rosters).
+        for student_name in set(formation) | set(enemy_formation):
             if student_name not in class_agg:
                 class_agg[student_name] = {
                     "class_id": registered_id_by_name.get(student_name, -1),
@@ -786,6 +815,7 @@ def sync_battle_dataset(
         ma["hud_verified_frames"] += lstats["hud_verified_frames"]
         ma["total_mb"] += mcap_size_mb
         ma["students"].update(formation)
+        ma["students"].update(enemy_formation)
         ma["students"].update(lstats["labeled_classes"])
 
         total_frames_all += frame_count
@@ -817,6 +847,8 @@ def sync_battle_dataset(
                 "capture_p95_ms": round(float(smeta["capture_p95_ms"]), 3),
                 "jitter_p95_ms": round(float(smeta["jitter_p95_ms"]), 3),
                 "formation": formation,
+                "enemy_formation": enemy_formation,
+                "has_enemy_students": has_enemy_students,
                 "scene_tags": scene_tags,
                 "created_at": smeta["created_at"],
                 "has_labels_pb": has_labels,
@@ -912,6 +944,8 @@ def sync_battle_dataset(
             ("capture_p95_ms", pa.float32()),
             ("jitter_p95_ms", pa.float32()),
             ("formation", pa.list_(pa.string())),
+            ("enemy_formation", pa.list_(pa.string())),
+            ("has_enemy_students", pa.bool_()),
             ("scene_tags", pa.list_(pa.string())),
             ("created_at", pa.string()),
             ("has_labels_pb", pa.bool_()),

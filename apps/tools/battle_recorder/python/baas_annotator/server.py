@@ -156,6 +156,23 @@ class AnnotatorDaemonContainer:
                 return None
         return None
 
+    def resolve_enemy_formation_roles(self, store: ColumnarSampleStore) -> Optional[List[Dict[str, Any]]]:
+        if not store.enemy_formation:
+            return []
+        assist = self.get_assist()
+        if assist is not None and hasattr(assist, "resolve_formation_roles"):
+            try:
+                return assist.resolve_formation_roles(store.enemy_formation, store.yolo_class_names)
+            except Exception:
+                return None
+        return None
+
+    def known_schaledb_names(self) -> Optional[Set[str]]:
+        assist = self.get_assist()
+        if assist is not None and getattr(getattr(assist, "schaledb", None), "is_loaded", False):
+            return set(assist.schaledb.by_en_name.keys())
+        return None
+
     @property
     def daemon_marker_path(self) -> Path:
         return self.workspace.battle_root / ".annotator_daemon.json"
@@ -370,7 +387,11 @@ def create_app(
     async def get_sample_detail(sample_id: str) -> Dict[str, Any]:
         store = container.workspace.get_sample_store(sample_id)
         roles = container.resolve_formation_roles(store)
-        return store.build_sample_payload(formation_roles=roles)
+        enemy_roles = container.resolve_enemy_formation_roles(store)
+        return store.build_sample_payload(
+            formation_roles=roles,
+            enemy_formation_roles=enemy_roles,
+        )
 
     @app.get("/api/v1/samples/{sample_id}/window")
     async def get_sample_window(
@@ -437,6 +458,7 @@ def create_app(
         on_hv = str((body or {}).get("on_human_verified") or "reject")
 
         store = container.workspace.get_sample_store(sample_id)
+        known_names = container.known_schaledb_names() if actor == "ai_agent" else None
         res = await asyncio.to_thread(
             store.apply_operations,
             ops,
@@ -448,7 +470,12 @@ def create_app(
             on_human_verified=on_hv,
             enforce_lease=True,
             auto_register_class_fn=lambda cname: int(
-                container.workspace.register_class(cname, actor=actor)["cls_id"]
+                container.workspace.register_class(
+                    cname,
+                    actor=actor,
+                    known_schaledb_names=known_names,
+                    sample_id=sample_id,
+                )["cls_id"]
             ),
         )
         if res.applied and res.labels_sha256 != res.prev_sha256:
@@ -534,7 +561,12 @@ def create_app(
             expected_labels_sha256=body.get("expected_labels_sha256"),
             actor=actor,
             auto_register_class_fn=lambda cname: int(
-                container.workspace.register_class(cname, actor=actor)["cls_id"]
+                container.workspace.register_class(
+                    cname,
+                    actor=actor,
+                    known_schaledb_names=container.known_schaledb_names() if actor == "ai_agent" else None,
+                    sample_id=sample_id,
+                )["cls_id"]
             ),
         )
         container._last_review_shas[sample_id] = res["review_sha256"]
@@ -578,11 +610,15 @@ def create_app(
         body = await request.json() or {}
         cname = str(body.get("name") or body.get("class_name") or "").strip()
         actor = body.get("actor", "human_ui")
+        sample_id = body.get("sample_id")
+        known_names = container.known_schaledb_names() if actor == "ai_agent" else None
         return await asyncio.to_thread(
             container.workspace.register_class,
             cname,
             actor=actor,
             expected_classes_sha256=body.get("expected_classes_sha256"),
+            known_schaledb_names=known_names,
+            sample_id=str(sample_id).strip() if isinstance(sample_id, str) and sample_id.strip() else None,
         )
 
     @app.post("/api/v1/export/yolo")
@@ -749,6 +785,7 @@ def create_app(
                         cname,
                         actor="ai_agent",
                         known_schaledb_names=known_names,
+                        sample_id=sample_id,
                     )["cls_id"]
                 ),
             )

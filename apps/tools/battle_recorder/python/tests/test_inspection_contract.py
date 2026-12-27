@@ -177,3 +177,91 @@ def test_independent_inference_counts_empty_predictions(client, monkeypatch):
     assert _rpc(client, "run_auto_assist", sample_id="sample", task="joint_prelabel",
                 params={**params, "commit_mode":"stage_proposals"})["isError"]
     assert client.get(SAMPLE).json()["labels_sha256"] == saved["labels_sha256"]
+
+
+def test_audit_frames_scrimmage_enemy_students_and_excess_bars_anchor(tmp_path, monkeypatch):
+    """Scrimmage 4 bars + 9 bodies (4 ally + 5 enemy) stays clean; 5 bars (>4 ally mains) still triggers EXCESS_BARS."""
+    import yaml
+
+    classes = [
+        "Hinata", "Azusa", "Reisa", "Hifumi", "Tsurugi", "Hasumi", "Koharu", "Mashiro",
+        "HelmetGangMob", "stu_h_bar",
+    ]
+    ally_form = ["Hinata", "Azusa", "Reisa", "Hifumi", "Hanae", "Miyu (Swimsuit)"]
+    enemy_form = ["Tsurugi", "Hifumi", "Azusa", "Hasumi", "Mashiro"]
+
+    _write_classes_yaml(tmp_path, classes)
+    sdir = _write_synthetic_mcap_sample(
+        tmp_path,
+        "scrim_trinity",
+        frame_count=3,
+        formation=ally_form,
+    )
+    md_path = sdir / "metadata.yaml"
+    doc = yaml.safe_load(md_path.read_text(encoding="utf-8"))
+    doc["rosbag2_bagfile_information"]["custom_data"]["baas.battle_type"] = "scrimmage"
+    doc["rosbag2_bagfile_information"]["custom_data"]["baas.enemy_formation"] = ",".join(enemy_form)
+    doc["rosbag2_bagfile_information"]["custom_data"]["baas.scene_tags"] = "scrimmage,student_bosses"
+    md_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    app = create_app(tmp_path, appdata_dir=tmp_path / "state")
+    store = app.state.container.workspace.get_sample_store("scrim_trinity")
+    im = _make_active_combat_frame()
+    monkeypatch.setattr(store, "read_frame_bgr", lambda _: im)
+
+    def _body(name, cx):
+        return {"cls_name": name, "cx": cx, "cy": 0.50, "w": 0.05, "h": 0.14}
+
+    def _bar(cx):
+        return {"cls_name": "stu_h_bar", "cx": cx, "cy": 0.36, "w": 0.05, "h": 0.01}
+
+    nine_bodies = [
+        _body("Hinata", 0.10),
+        _body("Azusa", 0.20),
+        _body("Reisa", 0.30),
+        _body("Hifumi", 0.40),
+        _body("Tsurugi", 0.56),
+        _body("Hifumi", 0.65),
+        _body("Azusa", 0.74),
+        _body("Hasumi", 0.83),
+        _body("Mashiro", 0.92),  # Support student on enemy side!
+    ]
+    four_ally_bars = [_bar(0.10), _bar(0.20), _bar(0.30), _bar(0.40)]
+    five_bars_with_enemy = [*four_ally_bars, _bar(0.65)]
+
+    with TestClient(app) as api:
+        # Verify HTTP detail and MCP inspect_sample expose enemy_formation, enemy_formation_roles, has_enemy_students
+        detail = api.get("/api/v1/samples/scrim_trinity").json()
+        assert detail["enemy_formation"] == enemy_form
+        assert detail["has_enemy_students"] is True
+        assert [r["name"] for r in detail["enemy_formation_roles"]] == enemy_form
+
+        insp = _rpc(api, "inspect_sample", sample_id="scrim_trinity")["structuredContent"]
+        assert insp["enemy_formation"] == enemy_form
+        assert insp["has_enemy_students"] is True
+        assert len(insp["enemy_formation_roles"]) == 5
+
+        # Frame 0: 4 ally HP bars + 9 bodies -> clean (no OFF_ROSTER_BODY / CHECK_OCCLUSION / EXCESS_BARS)
+        # Frame 1: 5 HP bars + 9 bodies -> EXCESS_BARS + CHECK_OCCLUSION_OR_MISSING_TARGETS!
+        # Frame 2: 4 ally HP bars + 9 bodies + non-student HelmetGangMob -> OTHER_OR_UNKNOWN_ENTITY!
+        ops = [
+            {"op": "replace_frame_boxes", "frame_idx": 0, "boxes": [*nine_bodies, *four_ally_bars], "expand_duplicate_run": False},
+            {"op": "replace_frame_boxes", "frame_idx": 1, "boxes": [*nine_bodies, *five_bars_with_enemy], "expand_duplicate_run": False},
+            {"op": "replace_frame_boxes", "frame_idx": 2, "boxes": [*nine_bodies, _body("HelmetGangMob", 0.50), *four_ally_bars], "expand_duplicate_run": False},
+        ]
+        val = _rpc(api, "validate_annotation_batch", sample_id="scrim_trinity", operations=ops)
+        assert not val["isError"], val
+        rows = {r["frame_idx"]: r for r in val["structuredContent"]["frames"]}
+
+        assert rows[0]["bars"] == 4 and rows[0]["bodies"] == 9
+        assert "OFF_ROSTER_BODY" not in rows[0]["flags"]
+        assert "CHECK_OCCLUSION_OR_MISSING_TARGETS" not in rows[0]["flags"]
+        assert "EXCESS_BARS" not in rows[0]["flags"]
+        assert "OTHER_OR_UNKNOWN_ENTITY" not in rows[0]["flags"]
+
+        assert rows[1]["bars"] == 5 and rows[1]["bodies"] == 9
+        assert "EXCESS_BARS" in rows[1]["flags"]
+        assert "CHECK_OCCLUSION_OR_MISSING_TARGETS" in rows[1]["flags"]
+
+        assert "OTHER_OR_UNKNOWN_ENTITY" in rows[2]["flags"]
+

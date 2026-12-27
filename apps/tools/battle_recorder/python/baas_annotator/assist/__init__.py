@@ -21,7 +21,14 @@ import cv2
 import numpy as np
 import yaml
 
-from ..models import RevisionConflictError, ValidationFailureError, sha256_file
+from ..models import (
+    RevisionConflictError,
+    ValidationFailureError,
+    detect_has_enemy_students,
+    parse_formation_field,
+    read_sample_metadata_custom_data,
+    sha256_file,
+)
 from .inspection import audit_frames, check_revision, inspect_edges, inspect_high_risk_frames
 from .hp_bar_grounder import ground_hp_bars_on_frame, snap_hp_bar_in_roi
 from .pixel_review import (
@@ -128,7 +135,11 @@ class _SampleAdapter:
         self.width: int = 1280
         self.height: int = 720
         self.slot_count: int = 3
+        self.battle_type: str = "unknown"
+        self.scene_tags: List[str] = []
         self.formation: List[str] = []
+        self.enemy_formation: List[str] = []
+        self.has_enemy_students: bool = False
         self.yolo_classes: List[str] = self._load_global_yolo_classes()
         self.label_sha256: str = ""
         self.ref_frame: Optional[np.ndarray] = None
@@ -169,7 +180,26 @@ class _SampleAdapter:
             self.width = int(getattr(st, "width", None) or meta_dict.get("width") or 1280)
             self.height = int(getattr(st, "height", None) or meta_dict.get("height") or 720)
             self.slot_count = int(getattr(st, "slot_count", None) or meta_dict.get("slot_count") or 3)
-            self.formation = list(getattr(st, "formation", None) or meta_dict.get("formation") or ())
+            self.battle_type = str(getattr(st, "battle_type", None) or meta_dict.get("battle_type") or "unknown")
+            self.scene_tags = parse_formation_field(
+                getattr(st, "scene_tags", None) if getattr(st, "scene_tags", None) is not None else meta_dict.get("scene_tags")
+            )
+            self.formation = parse_formation_field(
+                getattr(st, "formation", None) if getattr(st, "formation", None) is not None else meta_dict.get("formation")
+            )
+            self.enemy_formation = parse_formation_field(
+                getattr(st, "enemy_formation", None)
+                if getattr(st, "enemy_formation", None) is not None
+                else meta_dict.get("enemy_formation")
+            )
+            explicit_has_enemy = getattr(st, "has_enemy_students", None)
+            if explicit_has_enemy is None:
+                explicit_has_enemy = meta_dict.get("has_enemy_students")
+            self.has_enemy_students = bool(explicit_has_enemy) or detect_has_enemy_students(
+                battle_type=self.battle_type,
+                scene_tags=self.scene_tags,
+                enemy_formation=self.enemy_formation,
+            )
             local_cls = list(getattr(st, "yolo_class_names", ()) or getattr(st, "yolo_classes", ()) or ())
             if len(local_cls) > len(self.yolo_classes):
                 self.yolo_classes = [str(c) for c in local_cls]
@@ -209,6 +239,7 @@ class _SampleAdapter:
         import baas_battle_recording_pb2 as pb
         from mcap_dataset_reader import McapBattleSample
 
+        cd = read_sample_metadata_custom_data(self.sample_dir)
         if any(self.sample_dir.glob("*.mcap")):
             self._mcap_sample = McapBattleSample(self.sample_dir)
             m = self._mcap_sample.meta
@@ -216,15 +247,25 @@ class _SampleAdapter:
             self.width = int(m.width or 1280)
             self.height = int(m.height or 720)
             self.slot_count = int(m.slot_count or 3)
-            self.formation = list(m.formation)
+            self.battle_type = m.battle_type or str(cd.get("baas.battle_type") or "unknown")
+            self.scene_tags = list(m.scene_tags) or parse_formation_field(cd.get("baas.scene_tags"))
+            self.formation = list(m.formation) or parse_formation_field(cd.get("baas.formation"))
+            self.enemy_formation = parse_formation_field(getattr(m, "enemy_formation", None)) or parse_formation_field(
+                cd.get("baas.enemy_formation")
+            )
             self.ref_frame = np.asarray(self._mcap_sample.ref_frame, dtype=np.int32)
         elif (self.sample_dir / "metadata.yaml").is_file():
-            mdoc = yaml.safe_load((self.sample_dir / "metadata.yaml").read_text(encoding="utf-8")) or {}
-            cd = (mdoc.get("rosbag2_bagfile_information") or {}).get("custom_data") or {}
             self.frame_count = int(cd.get("baas.frame_count", 0))
             self.slot_count = int(cd.get("baas.slot_count", 3))
-            fm_raw = cd.get("baas.formation", "[]")
-            self.formation = yaml.safe_load(fm_raw) if isinstance(fm_raw, str) else list(fm_raw or ())
+            self.battle_type = str(cd.get("baas.battle_type") or "unknown")
+            self.scene_tags = parse_formation_field(cd.get("baas.scene_tags"))
+            self.formation = parse_formation_field(cd.get("baas.formation"))
+            self.enemy_formation = parse_formation_field(cd.get("baas.enemy_formation"))
+        self.has_enemy_students = detect_has_enemy_students(
+            battle_type=self.battle_type,
+            scene_tags=self.scene_tags,
+            enemy_formation=self.enemy_formation,
+        )
 
         lp = self.sample_dir / "labels.pb"
         if lp.is_file():
@@ -402,7 +443,11 @@ class AssistService:
         eff_sdir = Path(sample_dir) if sample_dir else None
         with _SampleAdapter(sample_id, eff_root, eff_sdir, store=store) as ad:
             if mode == "formation_header":
-                hdr, legend = self.renderer.build_formation_header_image(ad.formation, ad.yolo_classes)
+                hdr, legend = self.renderer.build_formation_header_image(
+                    ad.formation,
+                    ad.yolo_classes,
+                    enemy_formation=ad.enemy_formation,
+                )
                 out_path, fbytes = self.renderer._save_webp(hdr, f"v1_hdr_{sample_id}", quality=quality)
                 return {
                     "view_id": out_path.stem,
@@ -432,6 +477,7 @@ class AssistService:
                     crop_items=items,
                     read_frame_fn=ad.read_frame_bgr,
                     formation=ad.formation,
+                    enemy_formation=ad.enemy_formation,
                     yolo_classes=ad.yolo_classes,
                     quality=quality,
                 )
@@ -466,6 +512,7 @@ class AssistService:
                 frame_bgr=im,
                 boxes=boxes,
                 formation=ad.formation,
+                enemy_formation=ad.enemy_formation,
                 yolo_classes=ad.yolo_classes,
                 slot_count=ad.slot_count,
                 quality=quality,
@@ -685,8 +732,15 @@ class AssistService:
                     return inspect_high_risk_frames(ad, p)
                 roles = self.resolve_formation_roles(ad.formation, ad.yolo_classes)
                 mains = [r["name"] for r in roles if r["role"] == "main"]
-                return audit_frames(ad, p, mains, validate=task_norm == "validate_annotation_batch",
-                                    catalog=self.schaledb)
+                return audit_frames(
+                    ad,
+                    p,
+                    mains,
+                    validate=task_norm == "validate_annotation_batch",
+                    catalog=self.schaledb,
+                    enemy_formation=ad.enemy_formation,
+                    has_enemy_students=ad.has_enemy_students,
+                )
             f_range = p.get("frame_range")
             if f_range is not None and (not isinstance(f_range, (list, tuple)) or len(f_range) != 2
                     or any(type(f) is not int for f in f_range)
@@ -780,6 +834,8 @@ class AssistService:
                     yolo_conf=ad.yolo_conf,
                     class_names=ad.yolo_classes,
                     formation=ad.formation,
+                    enemy_formation=ad.enemy_formation,
+                    has_enemy_students=ad.has_enemy_students,
                     slot_count=ad.slot_count,
                     img_width=ad.width,
                     img_height=ad.height,
@@ -796,6 +852,7 @@ class AssistService:
                             crop_items=report["spot_check_anchors"],
                             read_frame_fn=ad.read_frame_bgr,
                             formation=ad.formation,
+                            enemy_formation=ad.enemy_formation,
                             yolo_classes=ad.yolo_classes,
                         )
                     )
@@ -833,6 +890,8 @@ class AssistService:
                 neg_frames: List[int] = []
                 entity_res_cache: Dict[int, Tuple[str, Dict[str, List[Dict[str, Any]]]]] = {}
 
+                known_students_set = set(self.schaledb.by_en_name.keys()) if self.schaledb.is_loaded else None
+                allow_all_students = bool(ad.has_enemy_students and not ad.enemy_formation)
                 for t in range(s_f, e_f + 1, stride):
                     eid = int(ad.ref_frame[t]) if ad.ref_frame is not None and t < len(ad.ref_frame) else t
                     if eid in entity_res_cache:
@@ -849,6 +908,9 @@ class AssistService:
                                 onnx_path=p.get("onnx_path"),
                                 dataset_classes=ad.yolo_classes,
                                 formation=ad.formation,
+                                enemy_formation=ad.enemy_formation,
+                                allow_all_students=allow_all_students,
+                                known_students=known_students_set,
                                 conf_threshold=conf_th,
                                 agnostic_fallback_conf=agn_conf,
                                 iou_threshold=iou_th,
@@ -900,6 +962,7 @@ class AssistService:
                             crop_items=tier_b_crops,
                             read_frame_fn=ad.read_frame_bgr,
                             formation=ad.formation,
+                            enemy_formation=ad.enemy_formation,
                             yolo_classes=ad.yolo_classes,
                         )
                     )
@@ -939,8 +1002,12 @@ class AssistService:
                 )
                 targets = list(p.get("target_classes") or ())
                 hdr_bgr, _ = (
-                    self.renderer.build_formation_header_image(ad.formation, ad.yolo_classes)
-                    if ad.formation
+                    self.renderer.build_formation_header_image(
+                        ad.formation,
+                        ad.yolo_classes,
+                        enemy_formation=ad.enemy_formation,
+                    )
+                    if (ad.formation or ad.enemy_formation)
                     else (None, [])
                 )
 
@@ -954,6 +1021,8 @@ class AssistService:
                         im,
                         target_classes=targets,
                         formation=ad.formation,
+                        enemy_formation=ad.enemy_formation,
+                        has_enemy_students=ad.has_enemy_students,
                         dataset_classes=ad.yolo_classes,
                         slot_count=ad.slot_count,
                         locked_boxes=existing,
@@ -981,8 +1050,12 @@ class AssistService:
                 else:
                     per_frame = kf_grounded
 
-                # Guard non-formation classes (Bosses / non-squad entities): divert to `ai_review.json` proposals!
-                formation_canon = {self.schaledb.canonicalize_name(fn) or fn for fn in ad.formation}
+                # Guard non-formation classes (Bosses / non-student entities): divert to `ai_review.json` proposals!
+                formation_canon = {
+                    self.schaledb.canonicalize_name(fn) or fn
+                    for fn in [*ad.formation, *ad.enemy_formation]
+                }
+                allow_any_student_vlm = bool(ad.has_enemy_students and not ad.enemy_formation)
                 safe_per_frame: Dict[int, List[Dict[str, Any]]] = {}
                 non_form_issues: List[Dict[str, Any]] = []
                 for t, blist in per_frame.items():
@@ -993,6 +1066,7 @@ class AssistService:
                             b.get("cls_id") is not None
                             or cname == "stu_h_bar"
                             or (cname and cname in formation_canon and self.schaledb.is_known_student(cname))
+                            or (allow_any_student_vlm and cname and self.schaledb.is_known_student(cname))
                         ):
                             in_form_boxes.append(b)
                         elif cname:
@@ -1102,6 +1176,8 @@ class AssistService:
                         seed_points=seed_pts,
                         dataset_classes=ad.yolo_classes,
                         formation=ad.formation,
+                        ally_formation=ad.formation,
+                        enemy_formation=ad.enemy_formation,
                         slot_count=ad.slot_count,
                         schaledb=self.schaledb,
                         scan_unanchored=None if scan_unanchored_opt is None else bool(scan_unanchored_opt),
@@ -1134,6 +1210,7 @@ class AssistService:
                             crop_items=crop_preview_items,
                             read_frame_fn=ad.read_frame_bgr,
                             formation=ad.formation,
+                            enemy_formation=ad.enemy_formation,
                             yolo_classes=ad.yolo_classes,
                         )
                     )

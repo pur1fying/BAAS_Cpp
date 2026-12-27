@@ -730,6 +730,8 @@ class VlmGrounder:
         *,
         target_classes: Sequence[str],
         formation: Sequence[str] = (),
+        enemy_formation: Sequence[str] = (),
+        has_enemy_students: bool = False,
         dataset_classes: Sequence[str] = (),
         slot_count: int = 3,
         locked_boxes: Sequence[Mapping[str, Any]] = (),
@@ -763,29 +765,45 @@ class VlmGrounder:
         use_ruler = prof.coord_profile == "gpt_ruler_xy1000"
         stage1_img = add_exterior_ruler_14px(masked) if use_ruler else masked
 
-        collisions = self.schaledb.detect_alt_collisions(formation or target_classes)
+        eff_has_enemy = bool(has_enemy_students) or bool(enemy_formation)
+        collisions = self.schaledb.detect_alt_collisions([*formation, *enemy_formation] or target_classes)
         collision_notes = " ".join(c["hint"] for c in collisions)
         order_desc = (
             "[ymin, xmin, ymax, xmax] normalized 0..1000"
             if prof.coord_profile == "gemini_native_yx1000"
             else "[xmin, ymin, xmax, ymax] normalized 0..1000"
         )
-        targets_list = list(target_classes) if target_classes else [
-            r["name"] for r in self.schaledb.resolve_formation_roles(formation) if r["role"] == "main"
-        ]
+        if target_classes:
+            targets_list = list(target_classes)
+        else:
+            targets_list = [
+                r["name"] for r in self.schaledb.resolve_formation_roles(formation) if r["role"] == "main"
+            ]
+            for ef in enemy_formation:
+                canon_ef = self.schaledb.canonicalize_name(ef) or str(ef)
+                if canon_ef and canon_ef not in targets_list:
+                    targets_list.append(canon_ef)
         if include_hp_bars and "stu_h_bar" not in targets_list:
             targets_list.append("stu_h_bar")
         hp_bar_note = (
-            " For 'stu_h_bar', box the full outer [left_white_border..right_white_border] container "
-            "of each allied student's overhead HP bar (even if character bodies are occluded by smoke)."
+            " For 'stu_h_bar', box ONLY allied students' full outer [left_white_border..right_white_border] "
+            "overhead HP bars (even if bodies are occluded by smoke); NEVER box enemy red/yellow/cyan/purple armor HP bars."
             if (include_hp_bars or "stu_h_bar" in targets_list)
+            else ""
+        )
+        enemy_note = (
+            " Enemy 3D student units on the battlefield (Scrimmage/PvP/Hard Task) MUST also be labeled "
+            "with their canonical SchaleDB en_name using the same body-box rules (mirror matches allow 2 "
+            "non-overlapping boxes of the same class). NEVER box non-student mobs/summons. "
+            "NEVER label enemy overhead armor-colored HP bars (red/yellow/cyan/purple with left dark-blue demon-eye badge)."
+            if eff_has_enemy
             else ""
         )
         stage1_prompt = (
             f"Detect ONLY visible 3D battlefield targets from this allowed list: {targets_list}. "
             f"Ignore masked HUD and green LOCKED boxes. "
             f"{BODY_BOX_INCLUSION_POLICY} {OVERLAP_AND_UI_BUBBLE_POLICY} "
-            f"{FLASH_OCCLUSION_RETENTION_POLICY}{hp_bar_note} {collision_notes} "
+            f"{FLASH_OCCLUSION_RETENTION_POLICY}{hp_bar_note}{enemy_note} {collision_notes} "
             f"Return JSON {{'detections': [{{'class_name': exact_allowed_name, 'box_2d': {order_desc}, 'confidence': 0..1}}]}}."
         )
         s1_imgs: List[np.ndarray] = (
@@ -847,6 +865,7 @@ class VlmGrounder:
                     img_w=img_w,
                     img_h=img_h,
                     expected_cx_px=0.5 * (cx1 + cx2),
+                    full_img_bgr=frame_bgr,
                 )
                 if snapped is not None:
                     sx1, sy1, sx2, sy2 = snapped["xyxy_px"]
@@ -908,6 +927,8 @@ class VlmGrounder:
                 existing_boxes=[*locked_boxes, *results],
                 dataset_classes=dataset_classes,
                 formation=formation,
+                ally_formation=formation,
+                enemy_formation=enemy_formation,
                 slot_count=slot_count,
                 schaledb=self.schaledb,
             )

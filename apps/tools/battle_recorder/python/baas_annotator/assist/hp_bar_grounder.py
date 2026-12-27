@@ -2,12 +2,16 @@
 
 Snaps allied Blue Archive overhead student HP bars tightly to their full outer
 `[left_white_border .. right_white_border]` container (`~45-74 x 5-11 px` at `1280x720`),
-handling all multi-state interior fills without truncating to partial green stubs:
-  1. Full / partial green, yellow, orange, or critical-red HP fill;
-  2. `80%-100%` pure-white shield fill (`S <= 30, V >= 200`) & stacked top shield bars;
+handling all multi-state allied interior fills while deterministically rejecting enemy
+armor-colored overhead HP bars (red Light, yellow Heavy, cyan Special, purple Elastic)
+that carry the left dark-blue circular demon-eye emblem:
+  1. Full / partial allied green HP fill + depleted slate-gray trough;
+  2. `80%-100%` pure-white / pale-cyan shield fill & stacked top shield bars;
   3. Depleted slate-gray / blue-gray trough & `Kurokage` gray corrosion;
   4. `0.20x` EX-skill aiming dim-screen (`V` scaled down to `~70-125`);
-  5. Mid-bar UI Z-order neighbor buff/debuff icon overlaps (`<= 16 px` bridge).
+  5. Mid-bar UI Z-order neighbor buff/debuff icon overlaps (`<= 16 px` bridge);
+  6. Three-layer enemy HP bar rejection (interior armor color hard-reject, left dark-blue
+     demon-eye badge detector on the full frame, and enemy-only anchor pruning).
 """
 
 from __future__ import annotations
@@ -33,6 +37,56 @@ def _is_hud_zone_ref(cx_ref: float, cy_ref: float, slot_count: int = 3) -> bool:
     return False
 
 
+def _has_enemy_left_badge(
+    full_img_bgr: np.ndarray,
+    x1: float,
+    y1: float,
+    y2: float,
+    *,
+    sx: Optional[float] = None,
+    sy: Optional[float] = None,
+    check_embedded_left: bool = False,
+) -> bool:
+    """Return True if the dark-blue circular enemy demon-eye emblem sits left of `[x1, y1..y2]`."""
+    fh, fw = full_img_bgr.shape[:2]
+    eff_sx = sx if sx is not None else max(float(fw) / 1280.0, 0.25)
+    eff_sy = sy if sy is not None else max(float(fh) / 720.0, 0.25)
+    cy = 0.5 * (float(y1) + float(y2))
+    ly0 = max(0, int(round(cy - 8.0 * eff_sy)))
+    ly1 = min(fh, int(round(cy + 9.0 * eff_sy)))
+    if ly1 <= ly0:
+        return False
+
+    def _dark_blue_count(xa: int, xb: int) -> int:
+        if xb <= xa:
+            return 0
+        patch_bgr = full_img_bgr[ly0:ly1, xa:xb]
+        if patch_bgr.size == 0:
+            return 0
+        patch_hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+        dark_blue = (
+            (patch_hsv[:, :, 0] >= 95)
+            & (patch_hsv[:, :, 0] <= 135)
+            & (patch_hsv[:, :, 1] >= 35)
+            & (patch_hsv[:, :, 2] >= 30)
+            & (patch_hsv[:, :, 2] <= 125)
+            & (patch_bgr[:, :, 0].astype(np.int16) > patch_bgr[:, :, 2].astype(np.int16) + 6)
+        )
+        return int(dark_blue.sum())
+
+    lx0 = max(0, int(round(float(x1) - 18.0 * eff_sx)))
+    lx1 = max(0, int(round(float(x1) - 1.0 * eff_sx)))
+    min_px = max(12, int(round(55.0 * eff_sx * eff_sy)))
+    if _dark_blue_count(lx0, lx1) >= min_px:
+        return True
+    if check_embedded_left:
+        ex0 = max(0, int(round(float(x1))))
+        ex1 = min(fw, int(round(float(x1) + 18.0 * eff_sx)))
+        if _dark_blue_count(ex0, ex1) >= max(20, int(round(85.0 * eff_sx * eff_sy))):
+            return True
+    return False
+
+
 def snap_hp_bar_in_roi(
     roi_bgr: np.ndarray,
     *,
@@ -43,8 +97,9 @@ def snap_hp_bar_in_roi(
     expected_cx_px: Optional[float] = None,
     char_bh_ref: Optional[float] = None,
     min_score: float = 0.46,
+    full_img_bgr: Optional[np.ndarray] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Locate and snap the best `[left_white_border .. right_white_border]` `stu_h_bar` inside `roi_bgr`."""
+    """Locate and snap the best allied `[left_white_border .. right_white_border]` `stu_h_bar` inside `roi_bgr`."""
     rh, rw = roi_bgr.shape[:2]
     sx = max(float(img_w) / 1280.0, 0.25)
     sy = max(float(img_h) / 720.0, 0.25)
@@ -67,10 +122,13 @@ def snap_hp_bar_in_roi(
     v_ch = hsv[:, :, 2]
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
-    # Multi-state tray pixel classifiers (HSV saturation S is invariant under 0.20x EX screen dimming!)
-    is_green = (h_ch >= 32) & (h_ch <= 96) & (s_ch >= 140) & (v_ch >= 80)
-    is_warn_hp = ((h_ch <= 28) | (h_ch >= 166)) & (s_ch >= 140) & (v_ch >= 82)
-    is_white_shield = (s_ch <= 30) & (v_ch >= 198)
+    # Multi-state allied tray pixel classifiers (HSV saturation S stays high under 0.20x EX screen dimming).
+    # Blue Archive allied HP remains grass-green + gray trough at low HP (never red/yellow/purple/saturated cyan).
+    is_green = (h_ch >= 30) & (h_ch <= 84) & (s_ch >= 155) & (v_ch >= 75)
+    is_white_shield = (
+        ((s_ch <= 30) & (v_ch >= 198))
+        | ((h_ch >= 85) & (h_ch <= 105) & (s_ch <= 45) & (v_ch >= 225))
+    )
     is_trough = (
         ((s_ch <= 72) & (v_ch >= 42) & (v_ch <= 172))
         | ((h_ch >= 92) & (h_ch <= 134) & (s_ch <= 190) & (v_ch >= 42) & (v_ch <= 158))
@@ -90,11 +148,10 @@ def snap_hp_bar_in_roi(
     if rh >= 3:
         vert_grad[1:-1, :] = np.abs(gray[2:, :] - gray[:-2, :])
 
-    # Row-level horizontal HP/shield tray score to pick candidate bar center rows `yc`
+    # Row-level horizontal allied HP/shield tray score to pick candidate bar center rows `yc`
     shield_flat = is_white_shield & vert_flat
     active_px = (
         is_green.astype(np.float32) * 1.0
-        + is_warn_hp.astype(np.float32) * 0.72
         + shield_flat.astype(np.float32) * 0.68
     )
     row_active = active_px.sum(axis=1)
@@ -113,8 +170,17 @@ def snap_hp_bar_in_roi(
     suppress_r = max(2, int(round(4.0 * sy)))
     for _ in range(4):
         yc = int(np.argmax(work_scores))
-        if work_scores[yc] < min_active_cols * 0.65:
+        peak_val = float(work_scores[yc])
+        if peak_val < min_active_cols * 0.65:
             break
+        # Center on flat score plateaus (e.g. uniform pure-white shield bars) instead of the top edge.
+        p_lo = yc
+        p_hi = yc
+        while p_lo > pad_y and float(work_scores[p_lo - 1]) >= 0.995 * peak_val:
+            p_lo -= 1
+        while p_hi + 1 < rh - pad_y and float(work_scores[p_hi + 1]) >= 0.995 * peak_val:
+            p_hi += 1
+        yc = (p_lo + p_hi) // 2
         cand_rows.append(yc)
         work_scores[max(0, yc - suppress_r) : min(rh, yc + suppress_r + 1)] = 0.0
 
@@ -132,9 +198,8 @@ def snap_hp_bar_in_roi(
             continue
 
         col_green = is_green[r0:r1, :].mean(axis=0) >= 0.45
-        col_warn = is_warn_hp[r0:r1, :].mean(axis=0) >= 0.50
         col_shield = shield_flat[r0:r1, :].mean(axis=0) >= 0.60
-        col_active = col_green | col_warn | col_shield
+        col_active = col_green | col_shield
         if int(col_active.sum()) < int(min_active_cols):
             continue
 
@@ -185,8 +250,8 @@ def snap_hp_bar_in_roi(
             act_span = ax1 - ax0 + 1
             if act_span < max(3, int(round(4.0 * sx))):
                 continue
-            # Reject overly wide pure-white floor slabs that lack green/warn HP pixels & sharp borders
-            has_colored_hp = bool(np.any(col_green[ax0 : ax1 + 1]) or np.any(col_warn[ax0 : ax1 + 1]))
+            # Reject overly wide pure-white floor slabs that lack allied green HP pixels & sharp borders
+            has_colored_hp = bool(np.any(col_green[ax0 : ax1 + 1]))
             if not has_colored_hp and float(horiz_border_col[ax0 : ax1 + 1].mean()) < 0.65:
                 continue
 
@@ -347,6 +412,80 @@ def snap_hp_bar_in_roi(
             if _is_hud_zone_ref(cx_px * (1280.0 / float(img_w)), cy_px * (720.0 / float(img_h))):
                 continue
 
+            # Reject borderless white explosion flashes / bright sky gaps that lack allied green HP pixels
+            # and lack paired left/right vertical container endcaps (outer step or inner dark groove dip).
+            if not has_colored_hp:
+                left_outer = abs(float(v_band[best_xl]) - float(v_band[max(0, best_xl - 1)]))
+                left_groove = (
+                    float(v_band[best_xl]) - float(v_band[best_xl + 1])
+                    if best_xl + 1 < rw
+                    else 0.0
+                )
+                right_outer = abs(float(v_band[best_xr]) - float(v_band[min(rw - 1, best_xr + 1)]))
+                right_groove = (
+                    float(v_band[best_xr]) - float(v_band[best_xr - 1])
+                    if best_xr >= 1
+                    else 0.0
+                )
+                if max(left_outer, left_groove) < 24.0 or max(right_outer, right_groove) < 24.0:
+                    continue
+
+            # Layer 1: Hard-reject enemy armor interior fills (red Light, yellow Heavy, purple Elastic, saturated cyan Special).
+            iy0 = min(max(0, y_bot - 1), y_top + max(1, int(round(2.0 * sy))))
+            iy1 = max(iy0 + 1, min(rh, y_bot))
+            ix0 = min(max(0, best_xr - 1), best_xl + max(1, int(round(2.0 * sx))))
+            ix1 = max(ix0 + 1, min(rw, best_xr - max(1, int(round(1.0 * sx)))))
+            in_h = h_ch[iy0:iy1, ix0:ix1]
+            in_s = s_ch[iy0:iy1, ix0:ix1]
+            in_v = v_ch[iy0:iy1, ix0:ix1]
+
+            ally_green_px = int(((in_h >= 30) & (in_h <= 84) & (in_s >= 150) & (in_v >= 70)).sum())
+            warm_enemy = ((in_h <= 29) | (in_h >= 165)) & (in_s >= 120) & (in_v >= 90)
+            purple_enemy = (in_h >= 125) & (in_h <= 164) & (in_s >= 90) & (in_v >= 90)
+            sat_cyan_enemy = (in_h >= 85) & (in_h <= 118) & (in_s >= 120) & (in_v >= 90)
+            enemy_armor_mask = warm_enemy | purple_enemy | sat_cyan_enemy
+
+            # Exempt narrow vertical buff/debuff icons crossing an established allied green bar.
+            if ally_green_px >= max(8, int(round(12.0 * sx * sy))) and np.any(enemy_armor_mask):
+                above_y0, above_y1 = max(0, y_top - max(2, int(round(2.0 * sy)))), y_top
+                below_y0, below_y1 = min(rh, y_bot + 1), min(rh, y_bot + 1 + max(2, int(round(2.0 * sy))))
+                if above_y1 > above_y0 and below_y1 > below_y0:
+                    def _armor_any_col(r_a: int, r_b: int) -> np.ndarray:
+                        ah, as_, av = h_ch[r_a:r_b, ix0:ix1], s_ch[r_a:r_b, ix0:ix1], v_ch[r_a:r_b, ix0:ix1]
+                        w_m = ((ah <= 29) | (ah >= 165)) & (as_ >= 120) & (av >= 90)
+                        p_m = (ah >= 125) & (ah <= 164) & (as_ >= 90) & (av >= 90)
+                        return np.any(w_m | p_m, axis=0)
+
+                    crossing_cols = _armor_any_col(above_y0, above_y1) & _armor_any_col(below_y0, below_y1)
+                    if 0 < int(crossing_cols.sum()) <= max_bridge_gap:
+                        enemy_armor_mask = enemy_armor_mask & (~crossing_cols[None, :])
+
+            enemy_armor_px = int(enemy_armor_mask.sum())
+            min_armor_px = max(3, int(round(6.0 * sx * sy)))
+            if enemy_armor_px >= min_armor_px and enemy_armor_px > 0.35 * float(ally_green_px):
+                continue
+
+            # Layer 2: Hard-reject enemy HP bars carrying the left dark-blue demon-eye emblem.
+            ally_green_guard = max(10, int(round(40.0 * sx * sy)))
+            if ally_green_px < ally_green_guard:
+                chk_embed = ally_green_px < max(3, int(round(6.0 * sx * sy)))
+                if full_img_bgr is not None:
+                    has_badge = _has_enemy_left_badge(
+                        full_img_bgr, gx1, gy1, gy2, sx=sx, sy=sy, check_embedded_left=chk_embed
+                    )
+                else:
+                    has_badge = _has_enemy_left_badge(
+                        roi_bgr,
+                        float(best_xl),
+                        float(y_top),
+                        float(y_bot + 1),
+                        sx=sx,
+                        sy=sy,
+                        check_embedded_left=chk_embed,
+                    )
+                if has_badge:
+                    continue
+
             # Final confidence score combining active fill evidence, tray continuity, border contrast & horizontal alignment
             in_a = min(rw - 1, best_xl + 1)
             in_b = max(in_a + 1, best_xr)
@@ -422,19 +561,22 @@ def ground_hp_bars_on_frame(
     seed_points: Optional[Sequence[Sequence[float]]] = None,
     dataset_classes: Sequence[str] = (),
     formation: Sequence[str] = (),
+    ally_formation: Optional[Sequence[str]] = None,
+    enemy_formation: Sequence[str] = (),
     slot_count: int = 3,
     schaledb: Optional[SchaleDbCatalog] = None,
     scan_unanchored: Optional[bool] = None,
     min_score: float = 0.46,
 ) -> List[Dict[str, Any]]:
-    """Ground new `#12 · stu_h_bar` outer-frame boxes on one combat frame.
+    """Ground new allied `#12 · stu_h_bar` outer-frame boxes on one combat frame.
 
-    - Anchors above existing/predicted student character boxes (`top_y - 36*sy .. top_y + 20*sy`,
-      covering both floating overhead bars and bars tucked below tall halos/ears).
+    - Anchors above existing/predicted allied student character boxes (`top_y - 36*sy .. top_y + 20*sy`),
+      pruning enemy-only classes (`enemy_formation - ally_formation`) while letting mirror classes rely
+      on interior armor color and left dark-blue demon-eye badge rejection.
     - Also supports explicit `seed_points` (`[[x_norm, y_norm], ...]`) and automatic full-battlefield
       unanchored scanning on heavy-smoke frames (`0` character boxes) when `scan_unanchored` is True
       (or `None` and `len(char_boxes) == 0`).
-    - Returns ONLY newly grounded `stu_h_bar` boxes (deduplicated against `existing_hp_bars`).
+    - Returns ONLY newly grounded allied `stu_h_bar` boxes (deduplicated against `existing_hp_bars`).
     """
     img_h, img_w = frame_bgr.shape[:2]
     sx = max(float(img_w) / 1280.0, 0.25)
@@ -442,13 +584,20 @@ def ground_hp_bars_on_frame(
 
     ds_id_by_name = {str(name): idx for idx, name in enumerate(dataset_classes)}
     hbar_cid = ds_id_by_name.get("stu_h_bar")
-    formation_canon: set[str] = set()
+    ally_seq = formation if ally_formation is None else ally_formation
+    ally_canon: set[str] = set()
+    enemy_canon: set[str] = set()
     if schaledb is not None:
-        for fn in formation:
-            formation_canon.add(schaledb.canonicalize_name(fn) or str(fn))
-            formation_canon.add(str(fn))
+        for fn in ally_seq:
+            ally_canon.add(schaledb.canonicalize_name(fn) or str(fn))
+            ally_canon.add(str(fn))
+        for ef in enemy_formation:
+            enemy_canon.add(schaledb.canonicalize_name(ef) or str(ef))
+            enemy_canon.add(str(ef))
     else:
-        formation_canon = {str(fn) for fn in formation}
+        ally_canon = {str(fn) for fn in ally_seq}
+        enemy_canon = {str(ef) for ef in enemy_formation}
+    enemy_only_classes = enemy_canon - ally_canon
 
     existing_hp_bars: List[Mapping[str, Any]] = []
     char_boxes: List[Mapping[str, Any]] = []
@@ -463,11 +612,15 @@ def ground_hp_bars_on_frame(
         if cname in TS_SUMMON_ALLOWLIST:
             # Exclude ~92 px gold-framed TS vehicle bars (e.g. Toramaru)
             continue
+        canon_c = (schaledb.canonicalize_name(cname) or cname) if (cname and schaledb is not None) else cname
+        if enemy_only_classes and (cname in enemy_only_classes or canon_c in enemy_only_classes):
+            # Layer 3: Fast-path anchor pruning for known enemy-only classes.
+            continue
         if cname and schaledb is not None and schaledb.is_loaded:
-            if formation_canon and cname not in formation_canon and not schaledb.is_known_student(cname):
+            if ally_canon and cname not in ally_canon and not schaledb.is_known_student(cname):
                 # Skip non-student Bosses (e.g. Nighttime Nero, Binah, Yesod)
                 continue
-            if not formation_canon and not schaledb.is_known_student(cname):
+            if not ally_canon and not schaledb.is_known_student(cname):
                 continue
         char_boxes.append(b)
 
@@ -499,6 +652,7 @@ def ground_hp_bars_on_frame(
             expected_cx_px=cx_px,
             char_bh_ref=bh_ref,
             min_score=min_score,
+            full_img_bgr=frame_bgr,
         )
         if snapped is not None:
             if hbar_cid is not None:
@@ -524,6 +678,7 @@ def ground_hp_bars_on_frame(
                 img_h=img_h,
                 expected_cx_px=px,
                 min_score=min_score,
+                full_img_bgr=frame_bgr,
             )
             if snapped is not None:
                 if hbar_cid is not None:
@@ -534,11 +689,11 @@ def ground_hp_bars_on_frame(
     do_unanchored = (len(char_boxes) == 0 and not seed_points) if scan_unanchored is None else bool(scan_unanchored)
     if do_unanchored:
         hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        # Seed strictly from allied green HP fill outside static 2D HUD zones (avoids crimson Boss armor/fire false seeds)
+        # Seed strictly from allied green HP fill outside static 2D HUD zones (avoids enemy armor & fire false seeds)
         seed_mask = (
-            (hsv_full[:, :, 0] >= 34)
-            & (hsv_full[:, :, 0] <= 90)
-            & (hsv_full[:, :, 1] >= 145)
+            (hsv_full[:, :, 0] >= 30)
+            & (hsv_full[:, :, 0] <= 84)
+            & (hsv_full[:, :, 1] >= 155)
             & (hsv_full[:, :, 2] >= 88)
         ).astype(np.uint8)
         y_top_cut = int(round(108.0 * sy))
@@ -584,6 +739,7 @@ def ground_hp_bars_on_frame(
                 img_w=img_w,
                 img_h=img_h,
                 min_score=max(min_score, 0.55),
+                full_img_bgr=frame_bgr,
             )
             if snapped is not None:
                 if hbar_cid is not None:

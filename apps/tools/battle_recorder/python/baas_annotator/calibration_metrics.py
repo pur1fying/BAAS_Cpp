@@ -11,11 +11,15 @@ _EDGES = ("left", "top", "right", "bottom")
 _IOU_THRESHOLD = 0.5
 
 
-def student_classes(names, mains, catalog):
-    """Include off-roster students for error reporting, never infer a boss is a body."""
-    students = set(mains)
+def student_classes(names, mains, catalog, *, enemy_formation=(), has_enemy_students=False):
+    """Include off-roster and enemy students for error reporting, never infer a boss is a body."""
+    students = set(mains) | set(enemy_formation)
     if catalog is not None and catalog.is_loaded:
-        students.update(name for name in names if catalog.is_known_student(name) and catalog.get_role(name) == "main")
+        for name in names:
+            if not catalog.is_known_student(name):
+                continue
+            if has_enemy_students or catalog.get_role(name) == "main" or name in students:
+                students.add(name)
     return students
 
 

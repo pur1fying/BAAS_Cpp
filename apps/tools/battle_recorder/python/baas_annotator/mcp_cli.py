@@ -142,6 +142,7 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "name": "inspect_sample",
         "description": (
             "Inspect one battle sample: metadata, squad formation_roles ([Main] vs [Support]), "
+            "enemy_formation / enemy_formation_roles / has_enemy_students, "
             "labels_sha256, writer_lease, box stats (incl. hp_bar_box_count & frames_missing_hp_bars_with_chars "
             "for #12 stu_h_bar backfill auditing), and compact RLE timeline spans."
         ),
@@ -343,8 +344,9 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "name": "register_yolo_class",
         "description": (
             "Append a canonical student class (or built-in 'stu_h_bar') to the tail of yolo_classes.yaml "
-            "(preserving IDs 0..16+). AI agents may only register students present in recorded sample formations "
-            "plus universal 'stu_h_bar'."
+            "(preserving IDs 0..16+). AI agents may register students present in recorded sample formations or "
+            "enemy_formations, any known SchaleDB student when workspace samples have has_enemy_students=True "
+            "without explicit enemy_formation, plus universal 'stu_h_bar'."
         ),
         "inputSchema": {
             "type": "object",
@@ -466,6 +468,17 @@ class McpToolDispatcher:
                 return None
         return None
 
+    def _resolve_enemy_formation_roles(self, store: ColumnarSampleStore) -> Optional[List[Dict[str, Any]]]:
+        if not store.enemy_formation:
+            return []
+        assist = self._get_assist()
+        if assist is not None and hasattr(assist, "resolve_formation_roles"):
+            try:
+                return assist.resolve_formation_roles(store.enemy_formation, store.yolo_class_names)
+            except Exception:
+                return None
+        return None
+
     def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         args = dict(arguments or {})
         extra_content: List[Dict[str, Any]] = []
@@ -506,7 +519,9 @@ class McpToolDispatcher:
                     s
                     for s in samples
                     if needle in (s.get("formation") or [])
+                    or needle in (s.get("enemy_formation") or [])
                     or needle in (s.get("unregistered_formation_members") or [])
+                    or needle in (s.get("unregistered_enemy_formation_members") or [])
                 ]
             if args.get("has_open_issues") is not None:
                 want = bool(args["has_open_issues"])
@@ -536,7 +551,11 @@ class McpToolDispatcher:
                 raise ValidationFailureError("sample_id is required.")
             store = self.workspace.get_sample_store(sid)
             roles = self._resolve_formation_roles(store)
-            return store.inspect_sample_compact(formation_roles=roles), extra_content
+            enemy_roles = self._resolve_enemy_formation_roles(store)
+            return store.inspect_sample_compact(
+                formation_roles=roles,
+                enemy_formation_roles=enemy_roles,
+            ), extra_content
 
         if name == "query_frames":
             sid = str(args.get("sample_id") or "").strip()
@@ -598,7 +617,12 @@ class McpToolDispatcher:
             known_names = self._known_schaledb_names()
 
             def _auto_reg(cname: str) -> int:
-                reg = self.workspace.register_class(cname, actor="ai_agent", known_schaledb_names=known_names)
+                reg = self.workspace.register_class(
+                    cname,
+                    actor="ai_agent",
+                    known_schaledb_names=known_names,
+                    sample_id=sid,
+                )
                 return int(reg["cls_id"])
 
             params = args.get("params") or {}
@@ -669,7 +693,12 @@ class McpToolDispatcher:
             known_names = self._known_schaledb_names()
 
             def _auto_reg(cname: str) -> int:
-                reg = self.workspace.register_class(cname, actor="ai_agent", known_schaledb_names=known_names)
+                reg = self.workspace.register_class(
+                    cname,
+                    actor="ai_agent",
+                    known_schaledb_names=known_names,
+                    sample_id=sid,
+                )
                 return int(reg["cls_id"])
 
             pr = store.apply_operations(

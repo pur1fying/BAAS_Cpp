@@ -302,6 +302,9 @@ def run_qa_scan(
     yolo_conf: Optional[np.ndarray] = None,
     class_names: Sequence[str] = (),
     formation: Sequence[str] = (),
+    enemy_formation: Sequence[str] = (),
+    has_enemy_students: Optional[bool] = None,
+    known_students: Optional[Sequence[str] | set[str]] = None,
     slot_count: int = 3,
     img_width: int = 1280,
     img_height: int = 720,
@@ -346,8 +349,36 @@ def run_qa_scan(
     for fn in formation:
         canon = catalog.canonicalize_name(fn) or fn
         formation_counts[canon] = formation_counts.get(canon, 0) + 1
+    enemy_counts: Dict[str, int] = {}
+    for ef in enemy_formation:
+        canon = catalog.canonicalize_name(ef) or ef
+        enemy_counts[canon] = enemy_counts.get(canon, 0) + 1
+    eff_has_enemy = bool(has_enemy_students) if has_enemy_students is not None else bool(enemy_counts)
+
     main_names = [r["name"] for r in roles if r["role"] == "main"]
     support_non_ts = {r["name"] for r in roles if r["role"] == "support" and not r["is_ts_summoner"]}
+    ally_on_field_counts = {k: v for k, v in formation_counts.items() if k not in support_non_ts}
+
+    known_student_set: Optional[set[str]] = None
+    if known_students is not None:
+        known_student_set = set()
+        for ks in known_students:
+            s_ks = str(ks).strip()
+            if s_ks:
+                known_student_set.add(s_ks)
+                canon_ks = catalog.canonicalize_name(s_ks)
+                if canon_ks:
+                    known_student_set.add(canon_ks)
+
+    def _is_known_student_name(cname: str) -> bool:
+        if known_student_set is not None:
+            if cname in known_student_set:
+                return True
+            canon_c = catalog.canonicalize_name(cname)
+            return bool(canon_c and canon_c in known_student_set)
+        if catalog.is_loaded:
+            return catalog.is_known_student(cname)
+        return False
 
     num_vocab = max(len(class_names), int(cls_arr.max()) + 1 if n_boxes > 0 else 0)
     cname_of = [class_names[i] if i < len(class_names) else f"class_{i}" for i in range(num_vocab)]
@@ -403,16 +434,31 @@ def run_qa_scan(
     # ------------------------------------------------------------------
     # QA-01: Out-of-Formation & Off-Field Support Class Hallucinations
     # ------------------------------------------------------------------
-    if formation and n_boxes > 0 and num_vocab > 0:
+    if (formation or enemy_counts or eff_has_enemy) and n_boxes > 0 and num_vocab > 0:
         allowed_lut = np.zeros(num_vocab, dtype=bool)
         off_support_lut = np.zeros(num_vocab, dtype=bool)
         for cid, cname in enumerate(cname_of):
             if cname == "stu_h_bar":
                 allowed_lut[cid] = True
-            elif cname in formation_counts:
-                if cname in support_non_ts:
-                    off_support_lut[cid] = True
-                else:
+            elif not eff_has_enemy:
+                if cname in formation_counts:
+                    if cname in support_non_ts:
+                        off_support_lut[cid] = True
+                    else:
+                        allowed_lut[cid] = True
+            elif enemy_counts:
+                # Explicit enemy roster: allow ally on-field union enemy_formation (exempting enemy Support).
+                if cname in enemy_counts:
+                    allowed_lut[cid] = True
+                elif cname in formation_counts:
+                    if cname in support_non_ts:
+                        off_support_lut[cid] = True
+                    else:
+                        allowed_lut[cid] = True
+            else:
+                # Fallback enemy-student stage without explicit enemy_formation: allow all known SchaleDB students,
+                # still blocking non-students / mobs / typos.
+                if cname in formation_counts or _is_known_student_name(cname):
                     allowed_lut[cid] = True
 
         # Determine which Main Strikers have 0 boxes across the sample (candidate relabel targets)
@@ -427,7 +473,7 @@ def run_qa_scan(
                 bad_name = cname_of[int(bad_cid)]
                 for s_f, e_f in ranges:
                     patch: Optional[Dict[str, Any]] = None
-                    if len(missing_mains) == 1:
+                    if not eff_has_enemy and len(missing_mains) == 1:
                         tgt_name = missing_mains[0]
                         patch = {
                             "op": "relabel_box_class_range",
@@ -440,12 +486,24 @@ def run_qa_scan(
                                 else {"to_cls_name": tgt_name}
                             ),
                         }
+                    if enemy_counts:
+                        msg = (
+                            f"Out-of-formation class '{bad_name}' (id={int(bad_cid)}) not in ally squad "
+                            f"{list(formation)} or enemy squad {list(enemy_formation)}."
+                        )
+                    elif eff_has_enemy:
+                        msg = (
+                            f"Non-student or unknown class '{bad_name}' (id={int(bad_cid)}) boxed on "
+                            f"enemy-student stage (only ally/enemy SchaleDB students allowed)."
+                        )
+                    else:
+                        msg = f"Out-of-formation class '{bad_name}' (id={int(bad_cid)}) not in squad {list(formation)}."
                     _emit(
                         "QA-01_OUT_OF_FORMATION",
                         "error",
                         s_f,
                         e_f,
-                        f"Out-of-formation class '{bad_name}' (id={int(bad_cid)}) not in squad {list(formation)}.",
+                        msg,
                         proposed_patch=patch,
                     )
 
@@ -513,12 +571,13 @@ def run_qa_scan(
     # ------------------------------------------------------------------
     # QA-03: Per-Frame Cardinality Violation & High-IoU Duplicate Boxes
     # ------------------------------------------------------------------
+    multi_instance_cids: set[int] = set()
     if n_boxes >= 2:
         act_idx = np.flatnonzero(active_box_mask)
         if len(act_idx) >= 2:
             f_act = frame_of_box[act_idx]
             c_act = cls_arr[act_idx]
-            # 3A: Same-class cardinality (`count(c, t) > formation.count(c)`)
+            # 3A: Same-class cardinality (`count(c, t) > max_allowed(c)`)
             order_cf = np.lexsort((f_act, c_act))
             f_s = f_act[order_cf]
             c_s = c_act[order_cf]
@@ -534,12 +593,21 @@ def run_qa_scan(
                 for cid, cname in enumerate(cname_of):
                     if cname == "stu_h_bar":
                         max_allowed_lut[cid] = 12
+                    elif eff_has_enemy:
+                        if enemy_counts:
+                            ally_c = ally_on_field_counts.get(cname, 0)
+                            enemy_c = enemy_counts.get(cname, 0)
+                            max_allowed_lut[cid] = max(1, ally_c + enemy_c)
+                        elif cname in formation_counts or _is_known_student_name(cname):
+                            max_allowed_lut[cid] = 2
                     elif cname in formation_counts:
                         max_allowed_lut[cid] = max(1, formation_counts[cname])
                 dup_frames_by_cls: Dict[int, List[int]] = {}
                 for ri in dup_runs:
                     b_start = int(bounds[ri])
                     cid_v = int(c_s[b_start])
+                    if not is_hbar_lut[cid_v] and int(max_allowed_lut[cid_v]) > 1:
+                        multi_instance_cids.add(cid_v)
                     if int(run_lens[ri]) > int(max_allowed_lut[cid_v]):
                         dup_frames_by_cls.setdefault(cid_v, []).append(int(f_s[b_start]))
                 for cid_v, d_frames in dup_frames_by_cls.items():
@@ -549,14 +617,16 @@ def run_qa_scan(
                             "error",
                             s_f,
                             e_f,
-                            f"Duplicate boxes of class '{cname_of[cid_v]}' (id={cid_v}) within the same frame.",
+                            f"Duplicate boxes of class '{cname_of[cid_v]}' (id={cid_v}) within the same frame "
+                            f"(limit={int(max_allowed_lut[cid_v])}).",
                         )
 
-            # 3B: Intra-frame box overlap (`IoU > 0.55` or `IoMin > 0.78`) via CSR shift vectorization
-            max_k = int(min(15, box_counts[labeled_mask].max() if n_labeled > 0 else 0))
+            # 3B: Intra-frame box overlap (`IoU > 0.55` or `IoMin > 0.78`) across BOTH cross-class and same-class pairs
+            # so mirror matches permit 2 non-overlapping same-class instances while catching double-boxed duplicates.
+            max_k = int(min(24, box_counts[labeled_mask].max() if n_labeled > 0 else 0))
             overlap_frames: List[int] = []
             for k in range(1, max_k):
-                same_f = (f_act[:-k] == f_act[k:]) & (c_act[:-k] != c_act[k:])
+                same_f = f_act[:-k] == f_act[k:]
                 if not np.any(same_f):
                     continue
                 ia = act_idx[:-k][same_f]
@@ -575,15 +645,20 @@ def run_qa_scan(
                         "warning",
                         s_f,
                         e_f,
-                        "Two different-class boxes overlap heavily (IoU > 0.55 or IoMin > 0.78); check NMS double-box.",
+                        "Two boxes on the same frame overlap heavily (IoU > 0.55 or IoMin > 0.78); check NMS double-box.",
                     )
 
     # ------------------------------------------------------------------
     # QA-04: Temporal Box Pop / Flicker / Identity Swap
     # ------------------------------------------------------------------
     if n_boxes >= 2:
-        # Exclude multi-instance anonymous `stu_h_bar` anchors from 1-box-per-(cls, frame) trajectory diffing
-        act_idx = np.flatnonzero(active_box_mask & (~is_hbar_lut[cls_arr]))
+        # Exclude anonymous `stu_h_bar` anchors and multi-instance mirror classes from 1-box-per-(cls, frame) diffing.
+        is_multi_lut = is_hbar_lut.copy()
+        for m_cid in multi_instance_cids:
+            if 0 <= m_cid < len(is_multi_lut):
+                is_multi_lut[m_cid] = True
+
+        act_idx = np.flatnonzero(active_box_mask & (~is_multi_lut[cls_arr]))
         if len(act_idx) >= 2:
             f_act = frame_of_box[act_idx]
             c_act = cls_arr[act_idx]
@@ -683,6 +758,82 @@ def run_qa_scan(
                             f"'{cname_of[cid_v]}' jumps >95 px in 1 tick ({f1 - 1}->{f1}, IoU<0.20); check for ID swap.",
                             anchor_f=f1,
                         )
+
+        # 4B-Multi: Nearest-neighbor adjacent-frame jump check for multi-instance mirror classes
+        # so ally/enemy order swaps never falsely trigger >95 px teleports.
+        for cid_v in sorted(multi_instance_cids):
+            m_idx = np.flatnonzero(active_box_mask & (cls_arr == cid_v))
+            if len(m_idx) < 2:
+                continue
+            m_f = frame_of_box[m_idx]
+            f_change = np.empty(len(m_f) + 1, dtype=bool)
+            f_change[0] = True
+            f_change[-1] = True
+            f_change[1:-1] = m_f[1:] != m_f[:-1]
+            f_bounds = np.flatnonzero(f_change)
+            n_u = len(f_bounds) - 1
+            emitted_multi = 0
+            for ui in range(n_u - 1):
+                if emitted_multi >= max_issues_per_rule:
+                    break
+                fa = int(m_f[f_bounds[ui]])
+                fb = int(m_f[f_bounds[ui + 1]])
+                if fb != fa + 1:
+                    continue
+                if ref_frame is not None and len(ref_frame) == T and int(ref_frame[fa]) == int(ref_frame[fb]):
+                    continue
+                if phase_by_frame is not None and fb < len(phase_by_frame):
+                    if phase_by_frame[fb] != "COMBAT_HUD" or phase_by_frame[fa] != "COMBAT_HUD":
+                        continue
+                a_ids = m_idx[f_bounds[ui] : f_bounds[ui + 1]]
+                b_ids = m_idx[f_bounds[ui + 1] : f_bounds[ui + 2]]
+                na, nb = len(a_ids), len(b_ids)
+                # Pairwise center distance (px) and IoU
+                dx = (cx_arr[a_ids][:, None] - cx_arr[b_ids][None, :]) * img_width
+                dy = (cy_arr[a_ids][:, None] - cy_arr[b_ids][None, :]) * img_height
+                dist_mat = np.hypot(dx, dy)
+                pairs: List[Tuple[int, int]] = []
+                if na == 2 and nb == 2:
+                    if dist_mat[0, 0] + dist_mat[1, 1] <= dist_mat[0, 1] + dist_mat[1, 0]:
+                        pairs = [(0, 0), (1, 1)]
+                    else:
+                        pairs = [(0, 1), (1, 0)]
+                else:
+                    used_a: set[int] = set()
+                    used_b: set[int] = set()
+                    flat_order = np.argsort(dist_mat.ravel())
+                    for flat_k in flat_order:
+                        ai, bi = divmod(int(flat_k), nb)
+                        if ai in used_a or bi in used_b:
+                            continue
+                        used_a.add(ai)
+                        used_b.add(bi)
+                        pairs.append((ai, bi))
+                        if len(pairs) >= min(na, nb):
+                            break
+                jumped = False
+                for ai, bi in pairs:
+                    if float(dist_mat[ai, bi]) > 95.0:
+                        ia_i, ib_i = int(a_ids[ai]), int(b_ids[bi])
+                        pair_iou, _ = _vectorized_iou_arrays(
+                            cx_arr[ia_i : ia_i + 1], cy_arr[ia_i : ia_i + 1],
+                            w_arr[ia_i : ia_i + 1], h_arr[ia_i : ia_i + 1],
+                            cx_arr[ib_i : ib_i + 1], cy_arr[ib_i : ib_i + 1],
+                            w_arr[ib_i : ib_i + 1], h_arr[ib_i : ib_i + 1],
+                        )
+                        if float(pair_iou[0]) < 0.20:
+                            jumped = True
+                            break
+                if jumped:
+                    _emit(
+                        "QA-04B_TEMPORAL_JUMP_SWAP",
+                        "warning",
+                        fa,
+                        fb,
+                        f"'{cname_of[cid_v]}' (multi-instance) jumps >95 px in 1 tick ({fa}->{fb}, IoU<0.20); check for ID swap.",
+                        anchor_f=fb,
+                    )
+                    emitted_multi += 1
 
     # ------------------------------------------------------------------
     # QA-05: Tight/Loose Geometry Bounds, Scale Drift & HUD Contamination
@@ -943,14 +1094,18 @@ class VisualPromptRenderer:
         formation: Sequence[str],
         yolo_classes: Sequence[str] = (),
         target_width: int = 1024,
+        enemy_formation: Sequence[str] = (),
     ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
-        """Render V1 Formation Reference Header BGR banner + structured slot legend."""
+        """Render V1 Formation Reference Header BGR banner + structured slot legend (optional enemy strip)."""
         roles = self.schaledb.resolve_formation_roles(formation, yolo_classes)
         mains = [r for r in roles if r["role"] == "main"]
         supports = [r for r in roles if r["role"] == "support"]
-        collisions = self.schaledb.detect_alt_collisions(formation)
+        enemy_roles = self.schaledb.resolve_formation_roles(enemy_formation, yolo_classes) if enemy_formation else []
+        collisions = self.schaledb.detect_alt_collisions([*formation, *enemy_formation])
 
-        header_h = 156 if not collisions else 178
+        ally_h = 156 if not collisions else 178
+        enemy_h = 138 if enemy_roles else 0
+        header_h = ally_h + enemy_h
         banner = np.full((header_h, target_width, 3), (30, 26, 24), dtype=np.uint8)
         cv2.rectangle(banner, (0, 0), (target_width - 1, header_h - 1), (75, 70, 65), 1)
 
@@ -991,7 +1146,7 @@ class VisualPromptRenderer:
                 1,
                 cv2.LINE_AA,
             )
-            legend.append({"slot": slot_letter, **r})
+            legend.append({"slot": slot_letter, "side": "ally", **r})
 
         if supports:
             sup_str = "OFF-FIELD SUPPORT: " + ", ".join(
@@ -1018,6 +1173,57 @@ class VisualPromptRenderer:
                 1,
                 cv2.LINE_AA,
             )
+
+        if enemy_roles:
+            ey0 = ally_h
+            cv2.rectangle(banner, (1, ey0), (target_width - 2, header_h - 2), (34, 24, 32), -1)
+            cv2.line(banner, (1, ey0), (target_width - 2, ey0), (95, 78, 125), 1)
+            cv2.putText(
+                banner,
+                "ENEMY STUDENTS (3D BODY ONLY - NEVER BOX ENEMY RED/YELLOW/CYAN/PURPLE HP BARS)",
+                (10, ey0 + 16),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (115, 130, 248),
+                1,
+                cv2.LINE_AA,
+            )
+            en_cols = max(1, len(enemy_roles))
+            en_col_w = min(200, max(112, (target_width - 16) // en_cols))
+            for idx, er in enumerate(enemy_roles):
+                slot_tag = f"E{idx + 1}"
+                x0 = 8 + idx * en_col_w
+                if x0 + 48 >= target_width:
+                    break
+                portraits = self.schaledb.load_reference_portraits_for_name(er["name"], target_height=76)
+                px = x0 + 4
+                for pim in portraits[:1]:
+                    pw = min(pim.shape[1], max(32, en_col_w - 10))
+                    p_rsz = cv2.resize(pim, (pw, 76), interpolation=cv2.INTER_AREA)
+                    if px + pw < target_width - 4:
+                        banner[ey0 + 40 : ey0 + 40 + 76, px : px + pw] = p_rsz
+                cid_txt = f"id={er['cls_id']}" if er["cls_id"] is not None else "NEW"
+                cv2.putText(
+                    banner,
+                    f"[{slot_tag}] {er['name'][:14]}",
+                    (x0 + 4, ey0 + 34),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.40,
+                    (120, 145, 252),
+                    1,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    banner,
+                    f"ENEMY ({cid_txt})",
+                    (x0 + 4, ey0 + 131),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35,
+                    (185, 175, 200),
+                    1,
+                    cv2.LINE_AA,
+                )
+                legend.append({"slot": slot_tag, "side": "enemy", **er})
         return banner, legend
 
     def render_som_frame(
@@ -1030,6 +1236,7 @@ class VisualPromptRenderer:
         yolo_classes: Sequence[str] = (),
         slot_count: int = 3,
         quality: int = 85,
+        enemy_formation: Sequence[str] = (),
     ) -> Dict[str, Any]:
         """Render V2 Set-of-Mark arena overlay with dimmed HUD, exterior `#1..#N` tags & `10x6` grid."""
         canvas = frame_bgr.copy()
@@ -1098,8 +1305,13 @@ class VisualPromptRenderer:
             marks_meta.append({"mark_id": idx, "cls_id": cid, "cls_name": cname, "xyxy_px": [x1, y1, x2, y2]})
 
         legend: List[Dict[str, Any]] = []
-        if formation:
-            hdr, legend = self.build_formation_header_image(formation, yolo_classes, target_width=w)
+        if formation or enemy_formation:
+            hdr, legend = self.build_formation_header_image(
+                formation,
+                yolo_classes,
+                target_width=w,
+                enemy_formation=enemy_formation,
+            )
             canvas = np.vstack([hdr, canvas])
 
         out_path, fbytes = self._save_webp(canvas, f"v2_som_{sample_id}_f{frame_idx}", quality=quality)
@@ -1127,6 +1339,7 @@ class VisualPromptRenderer:
         tile_h: int = 192,
         cols: int = 6,
         quality: int = 85,
+        enemy_formation: Sequence[str] = (),
     ) -> Dict[str, Any]:
         """Render V3 `1:1` Multi-Crop Contact Grid paired with V1 SchaleDB Formation Header."""
         items = list(crop_items)[:36]
@@ -1218,8 +1431,13 @@ class VisualPromptRenderer:
             marks_meta.append({"mark_id": idx, "frame_idx": f_idx, "cls_id": cid, "cls_name": cname})
 
         legend: List[Dict[str, Any]] = []
-        if formation:
-            hdr, legend = self.build_formation_header_image(formation, yolo_classes, target_width=sheet_w)
+        if formation or enemy_formation:
+            hdr, legend = self.build_formation_header_image(
+                formation,
+                yolo_classes,
+                target_width=sheet_w,
+                enemy_formation=enemy_formation,
+            )
             sheet = np.vstack([hdr, tiles_canvas])
         else:
             sheet = tiles_canvas

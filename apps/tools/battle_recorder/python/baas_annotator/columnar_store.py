@@ -46,11 +46,14 @@ from .models import (
     append_yolo_class_atomic,
     atomic_write_bytes,
     atomic_write_json,
+    detect_has_enemy_students,
     load_review_sidecar,
     load_yolo_classes_yaml,
     make_review_issue,
     merge_yolo_classes_atomic,
     normalize_actor_role,
+    parse_formation_field,
+    read_sample_metadata_custom_data,
     resolve_class_ref,
     save_review_sidecar_cas,
     sha256_bytes,
@@ -497,36 +500,47 @@ class ColumnarSampleStore:
         if mcap_candidates and frame_count_override is None:
             self._mcap_sample = McapBattleSample(self.sample_dir)
             m = self._mcap_sample.meta
+            cd = read_sample_metadata_custom_data(self.sample_dir)
+            meta_ov = dict(metadata_override or {})
             self.sample_id = m.sample_id or self.sample_dir.name
             self.frame_count = int(self._mcap_sample.frame_count)
             self.unique_png_count = int(self._mcap_sample.entity_count)
             self.ref_frame = np.asarray(self._mcap_sample.ref_frame, dtype=np.int32)
             self.manual_flags = np.asarray(self._mcap_sample.manual_flags, dtype=np.uint32)
+            battle_type = m.battle_type or str(cd.get("baas.battle_type") or meta_ov.get("battle_type") or "unknown")
+            scene_tags = list(m.scene_tags) or parse_formation_field(cd.get("baas.scene_tags")) or parse_formation_field(meta_ov.get("scene_tags"))
+            enemy_formation = (
+                parse_formation_field(getattr(m, "enemy_formation", None))
+                or parse_formation_field(cd.get("baas.enemy_formation"))
+                or parse_formation_field(meta_ov.get("enemy_formation"))
+            )
+            has_enemy_students = bool(meta_ov.get("has_enemy_students")) or detect_has_enemy_students(
+                battle_type=battle_type,
+                scene_tags=scene_tags,
+                enemy_formation=enemy_formation,
+            )
             self.metadata: Dict[str, Any] = {
                 "sample_id": self.sample_id,
                 "width": int(m.width or 1280),
                 "height": int(m.height or 720),
                 "target_fps": round(float(m.target_fps), 3),
                 "actual_fps": round(float(m.actual_fps), 3),
-                "battle_type": m.battle_type or "unknown",
+                "battle_type": battle_type,
                 "slot_count": int(m.slot_count or 3),
                 "max_cost": float(m.max_cost or (20.0 if int(m.slot_count or 3) == 5 else 10.0)),
                 "boss": m.boss or "",
                 "server": m.server or "CN",
                 "language": m.language or "zh-cn",
                 "formation": list(m.formation),
-                "scene_tags": list(m.scene_tags),
+                "enemy_formation": enemy_formation,
+                "has_enemy_students": has_enemy_students,
+                "scene_tags": scene_tags,
                 "has_local_mcap": True,
                 "mcap_filename": self._mcap_sample.mcap_path.name,
             }
         else:
             meta_ov = dict(metadata_override or {})
-            md_yaml = self.sample_dir / "metadata.yaml"
-            cd: Dict[str, Any] = {}
-            if md_yaml.is_file():
-                doc = yaml.safe_load(md_yaml.read_text(encoding="utf-8")) or {}
-                bag = doc.get("rosbag2_bagfile_information") or {}
-                cd = bag.get("custom_data") or {}
+            cd = read_sample_metadata_custom_data(self.sample_dir)
             self.sample_id = str(meta_ov.get("sample_id") or cd.get("baas.sample_id") or self.sample_dir.name)
             fc = frame_count_override if frame_count_override is not None else int(meta_ov.get("frame_count") or cd.get("baas.frame_count") or 0)
             self.frame_count = int(fc)
@@ -536,9 +550,27 @@ class ColumnarSampleStore:
             else:
                 self.ref_frame = np.arange(self.frame_count, dtype=np.int32)
             self.manual_flags = np.zeros(self.frame_count, dtype=np.uint32)
-            formation_raw = meta_ov.get("formation")
-            if formation_raw is None and "baas.formation" in cd:
-                formation_raw = [x.strip() for x in str(cd["baas.formation"]).split(",") if x.strip()]
+            formation_raw = (
+                parse_formation_field(meta_ov.get("formation"))
+                if meta_ov.get("formation") is not None
+                else parse_formation_field(cd.get("baas.formation"))
+            )
+            enemy_formation_raw = (
+                parse_formation_field(meta_ov.get("enemy_formation"))
+                if meta_ov.get("enemy_formation") is not None
+                else parse_formation_field(cd.get("baas.enemy_formation"))
+            )
+            scene_tags_raw = (
+                parse_formation_field(meta_ov.get("scene_tags"))
+                if meta_ov.get("scene_tags") is not None
+                else parse_formation_field(cd.get("baas.scene_tags"))
+            )
+            battle_type = str(meta_ov.get("battle_type") or cd.get("baas.battle_type") or "normal")
+            has_enemy_students = bool(meta_ov.get("has_enemy_students")) or detect_has_enemy_students(
+                battle_type=battle_type,
+                scene_tags=scene_tags_raw,
+                enemy_formation=enemy_formation_raw,
+            )
             slot_count = int(meta_ov.get("slot_count") or cd.get("baas.slot_count") or 3)
             self.metadata = {
                 "sample_id": self.sample_id,
@@ -546,14 +578,16 @@ class ColumnarSampleStore:
                 "height": int(meta_ov.get("height") or 720),
                 "target_fps": float(meta_ov.get("target_fps") or cd.get("baas.target_fps") or 30.0),
                 "actual_fps": float(meta_ov.get("actual_fps") or cd.get("baas.actual_fps") or 30.0),
-                "battle_type": str(meta_ov.get("battle_type") or cd.get("baas.battle_type") or "normal"),
+                "battle_type": battle_type,
                 "slot_count": slot_count,
                 "max_cost": float(meta_ov.get("max_cost") or (20.0 if slot_count == 5 else 10.0)),
                 "boss": str(meta_ov.get("boss") or cd.get("baas.boss") or ""),
                 "server": str(meta_ov.get("server") or cd.get("baas.server") or "CN"),
                 "language": str(meta_ov.get("language") or cd.get("baas.language") or "zh-cn"),
-                "formation": list(formation_raw or []),
-                "scene_tags": list(meta_ov.get("scene_tags") or []),
+                "formation": list(formation_raw),
+                "enemy_formation": list(enemy_formation_raw),
+                "has_enemy_students": has_enemy_students,
+                "scene_tags": list(scene_tags_raw),
                 "has_local_mcap": False,
                 "mcap_filename": str(meta_ov.get("mcap_filename") or f"{self.sample_id}_0.mcap"),
             }
@@ -657,6 +691,22 @@ class ColumnarSampleStore:
     @property
     def formation(self) -> List[str]:
         return list(self.metadata.get("formation", []))
+
+    @property
+    def enemy_formation(self) -> List[str]:
+        return list(self.metadata.get("enemy_formation", []))
+
+    @property
+    def has_enemy_students(self) -> bool:
+        return bool(self.metadata.get("has_enemy_students", False))
+
+    @property
+    def battle_type(self) -> str:
+        return str(self.metadata.get("battle_type", "unknown"))
+
+    @property
+    def scene_tags(self) -> List[str]:
+        return list(self.metadata.get("scene_tags", []))
 
     def get_entity_png_bytes(self, entity_id: int) -> bytes:
         if self._mcap_sample is None:
@@ -883,6 +933,7 @@ class ColumnarSampleStore:
         self,
         *,
         formation_roles: Optional[List[Dict[str, Any]]] = None,
+        enemy_formation_roles: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Build GET /api/v1/samples/{sample_id} response (<5 ms even at T=100,000)."""
         with self._lock:
@@ -891,10 +942,10 @@ class ColumnarSampleStore:
             bc_b64 = base64.b64encode(box_counts).decode("ascii")
             review_sha = sha256_file(self.review_path)
             yolo_classes_list = [{"id": idx, "name": cname} for idx, cname in enumerate(self.yolo_class_names)]
+            cls_lookup = {name: idx for idx, name in enumerate(self.yolo_class_names)}
             if formation_roles is None:
                 slot_count = int(self.metadata.get("slot_count", 3))
                 main_cap = 6 if slot_count == 5 else 4
-                cls_lookup = {name: idx for idx, name in enumerate(self.yolo_class_names)}
                 formation_roles = [
                     {
                         "name": sname,
@@ -902,6 +953,15 @@ class ColumnarSampleStore:
                         "cls_id": cls_lookup.get(sname),
                     }
                     for i, sname in enumerate(self.metadata.get("formation", []))
+                ]
+            if enemy_formation_roles is None:
+                enemy_formation_roles = [
+                    {
+                        "name": sname,
+                        "role": "main",
+                        "cls_id": cls_lookup.get(sname),
+                    }
+                    for sname in self.metadata.get("enemy_formation", [])
                 ]
 
             return {
@@ -923,6 +983,9 @@ class ColumnarSampleStore:
                 "mcap_cached": self.has_local_mcap,
                 "formation": self.metadata["formation"],
                 "formation_roles": formation_roles,
+                "enemy_formation": self.enemy_formation,
+                "enemy_formation_roles": enemy_formation_roles,
+                "has_enemy_students": self.has_enemy_students,
                 "yolo_classes": yolo_classes_list,
                 "labels_sha256": self.labels_sha256,
                 "review_sha256": review_sha,
@@ -939,6 +1002,7 @@ class ColumnarSampleStore:
         self,
         *,
         formation_roles: Optional[List[Dict[str, Any]]] = None,
+        enemy_formation_roles: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Build token-bounded (<4 KB) MCP/CLI inspect_sample payload with RLE timeline spans."""
         with self._lock:
@@ -971,20 +1035,35 @@ class ColumnarSampleStore:
                     else np.zeros(self.frame_count, dtype=np.int64)
                 )
                 char_per_frame = counts - hbar_per_frame
+                ally_set = set(self.formation)
+                enemy_only_names = set(self.enemy_formation) - ally_set
+                if enemy_only_names:
+                    enemy_only_cids = {
+                        i for i, n in enumerate(self.yolo_class_names) if n in enemy_only_names
+                    }
+                    is_enemy_only_box = np.isin(self.yolo_cls, list(enemy_only_cids)) if enemy_only_cids else np.zeros(self.yolo_cls.size, dtype=bool)
+                    enemy_only_per_frame = (
+                        np.bincount(frame_of_box[is_enemy_only_box], minlength=self.frame_count)
+                        if np.any(is_enemy_only_box)
+                        else np.zeros(self.frame_count, dtype=np.int64)
+                    )
+                    ally_char_per_frame = np.maximum(0, char_per_frame - enemy_only_per_frame)
+                else:
+                    ally_char_per_frame = char_per_frame
                 frames_with_hp_bars = int(((hbar_per_frame > 0) & labeled_active).sum())
                 frames_hp_bar_only = int(((hbar_per_frame > 0) & (char_per_frame == 0) & labeled_active).sum())
                 frames_missing_hp_bars_with_chars = int(
-                    ((char_per_frame > 0) & (hbar_per_frame == 0) & labeled_active).sum()
+                    ((ally_char_per_frame > 0) & (hbar_per_frame == 0) & labeled_active).sum()
                 )
             else:
                 frames_with_hp_bars = 0
                 frames_hp_bar_only = 0
                 frames_missing_hp_bars_with_chars = 0
 
+            cls_lookup = {name: idx for idx, name in enumerate(self.yolo_class_names)}
             if formation_roles is None:
                 slot_count = int(self.metadata.get("slot_count", 3))
                 main_cap = 6 if slot_count == 5 else 4
-                cls_lookup = {name: idx for idx, name in enumerate(self.yolo_class_names)}
                 formation_roles = [
                     {
                         "name": sname,
@@ -992,6 +1071,15 @@ class ColumnarSampleStore:
                         "cls_id": cls_lookup.get(sname),
                     }
                     for i, sname in enumerate(self.metadata.get("formation", []))
+                ]
+            if enemy_formation_roles is None:
+                enemy_formation_roles = [
+                    {
+                        "name": sname,
+                        "role": "main",
+                        "cls_id": cls_lookup.get(sname),
+                    }
+                    for sname in self.metadata.get("enemy_formation", [])
                 ]
 
             return {
@@ -1012,6 +1100,9 @@ class ColumnarSampleStore:
                 "mcap_cached": self.has_local_mcap,
                 "formation": self.metadata["formation"],
                 "formation_roles": formation_roles,
+                "enemy_formation": self.enemy_formation,
+                "enemy_formation_roles": enemy_formation_roles,
+                "has_enemy_students": self.has_enemy_students,
                 "labels_sha256": self.labels_sha256,
                 "review_sha256": sha256_file(self.review_path),
                 "writer_lease": self.writer_lease,
@@ -2353,6 +2444,17 @@ class BattleDatasetWorkspace:
             pass
         return None
 
+    def _get_known_schaledb_names(self) -> Optional[set[str]]:
+        try:
+            from .assist.schaledb import SchaleDbCatalog
+
+            cat = SchaleDbCatalog(battle_root=self.battle_root)
+            if cat.is_loaded:
+                return set(cat.by_en_name.keys())
+        except Exception:
+            pass
+        return None
+
     def _merge_missing_classes_from_sample(self, sample_local_names: Sequence[str]) -> List[str]:
         with self._lock:
             res = merge_yolo_classes_atomic(
@@ -2445,23 +2547,85 @@ class BattleDatasetWorkspace:
         except Exception:
             return {}
 
-    def get_all_formation_students(self) -> set[str]:
+    def get_all_formation_students(self, *, sample_id: Optional[str] = None) -> set[str]:
         students: set[str] = set()
-        for row in self._read_manifest_map().values():
-            for name in row.get("formation") or []:
-                if name:
-                    students.add(str(name))
+        for sid, row in self._read_manifest_map().items():
+            if sample_id is not None and sid != sample_id:
+                continue
+            for name in parse_formation_field(row.get("formation")):
+                students.add(name)
+            for name in parse_formation_field(row.get("enemy_formation")):
+                students.add(name)
         if self.samples_root.is_dir():
-            for md in self.samples_root.glob("*/metadata.yaml"):
-                try:
-                    doc = yaml.safe_load(md.read_text(encoding="utf-8")) or {}
-                    raw = (doc.get("rosbag2_bagfile_information") or {}).get("custom_data", {}).get("baas.formation", "")
-                    for part in str(raw).split(","):
-                        if part.strip():
-                            students.add(part.strip())
-                except Exception:
-                    pass
+            md_iter = (
+                [self.samples_root / sample_id / "metadata.yaml"]
+                if sample_id is not None
+                else list(self.samples_root.glob("*/metadata.yaml"))
+            )
+            for md in md_iter:
+                if not md.is_file():
+                    continue
+                cd = read_sample_metadata_custom_data(md.parent)
+                for name in parse_formation_field(cd.get("baas.formation")):
+                    students.add(name)
+                for name in parse_formation_field(cd.get("baas.enemy_formation")):
+                    students.add(name)
+        for sid, st in self._stores.items():
+            if sample_id is not None and sid != sample_id:
+                continue
+            students.update(st.formation)
+            students.update(st.enemy_formation)
         return students
+
+    def has_unlisted_enemy_student_samples(self, *, sample_id: Optional[str] = None) -> bool:
+        """Return True if any scoped sample has has_enemy_students=True without explicit enemy_formation."""
+        checked_sids: set[str] = set()
+        for sid, st in self._stores.items():
+            if sample_id is not None and sid != sample_id:
+                continue
+            checked_sids.add(sid)
+            if st.has_enemy_students and not st.enemy_formation:
+                return True
+        if self.samples_root.is_dir():
+            md_iter = (
+                [self.samples_root / sample_id / "metadata.yaml"]
+                if sample_id is not None
+                else list(self.samples_root.glob("*/metadata.yaml"))
+            )
+            for md in md_iter:
+                if not md.is_file():
+                    continue
+                sid = md.parent.name
+                if sid in checked_sids:
+                    continue
+                checked_sids.add(sid)
+                cd = read_sample_metadata_custom_data(md.parent)
+                enemy_f = parse_formation_field(cd.get("baas.enemy_formation"))
+                has_enemy = detect_has_enemy_students(
+                    battle_type=str(cd.get("baas.battle_type") or ""),
+                    scene_tags=parse_formation_field(cd.get("baas.scene_tags")),
+                    enemy_formation=enemy_f,
+                )
+                if has_enemy and not enemy_f:
+                    return True
+        for sid, row in self._read_manifest_map().items():
+            if sample_id is not None and sid != sample_id:
+                continue
+            if sid in checked_sids:
+                continue
+            enemy_f = parse_formation_field(row.get("enemy_formation"))
+            has_enemy = (
+                bool(row["has_enemy_students"])
+                if row.get("has_enemy_students") is not None
+                else detect_has_enemy_students(
+                    battle_type=row.get("battle_type"),
+                    scene_tags=row.get("scene_tags"),
+                    enemy_formation=enemy_f,
+                )
+            )
+            if has_enemy and not enemy_f:
+                return True
+        return False
 
     def register_class(
         self,
@@ -2470,17 +2634,32 @@ class BattleDatasetWorkspace:
         actor: Any = "human_ui",
         expected_classes_sha256: Optional[str] = None,
         known_schaledb_names: Optional[set[str]] = None,
+        sample_id: Optional[str] = None,
+        allow_any_known_student: Optional[bool] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             role, _ = normalize_actor_role(actor)
             allowed = self.get_all_formation_students() if role == "ai_agent" else None
+            if sample_id is not None and role == "ai_agent" and allowed is not None:
+                allowed = allowed | self.get_all_formation_students(sample_id=sample_id)
+            allow_unlisted = False
+            eff_known = known_schaledb_names
+            if role == "ai_agent":
+                allow_unlisted = (
+                    bool(allow_any_known_student)
+                    if allow_any_known_student is not None
+                    else self.has_unlisted_enemy_student_samples(sample_id=sample_id)
+                )
+                if allow_unlisted and eff_known is None:
+                    eff_known = self._get_known_schaledb_names()
             res = append_yolo_class_atomic(
                 self.classes_yaml_path,
                 class_name,
                 actor_role=role,
                 expected_classes_sha256=expected_classes_sha256,
                 allowed_formation_students=allowed,
-                known_schaledb_names=known_schaledb_names,
+                known_schaledb_names=eff_known,
+                allow_any_known_student=allow_unlisted,
             )
             classes, _ = self.get_yolo_classes()
             for st in self._stores.values():
@@ -2622,6 +2801,9 @@ class BattleDatasetWorkspace:
                             "unique_png_count": st.unique_png_count,
                             "mcap_size_mb": 0.0,
                             "formation": st.metadata["formation"],
+                            "enemy_formation": st.enemy_formation,
+                            "has_enemy_students": st.has_enemy_students,
+                            "scene_tags": st.scene_tags,
                             "workflow_state": (tasks_map.get(st.sample_id) or {}).get("workflow_state", "raw"),
                             "split": (tasks_map.get(st.sample_id) or {}).get("split", "unassigned"),
                             "yolo_verified_frames": info["stats"]["verified_frames"],
@@ -2665,12 +2847,33 @@ class BattleDatasetWorkspace:
                 lsha = sha256_file(sdir / "labels.pb") if (sdir / "labels.pb").is_file() else str(row.get("label_sha256", ""))
                 wl = "ui"
 
-            formation = list(row.get("formation") or [])
+            formation = parse_formation_field(row.get("formation"))
+            if live is not None:
+                enemy_formation = live.enemy_formation
+                has_enemy_students = live.has_enemy_students
+            else:
+                if "enemy_formation" in row and row.get("enemy_formation") is not None:
+                    enemy_formation = parse_formation_field(row.get("enemy_formation"))
+                else:
+                    cd_row = read_sample_metadata_custom_data(sdir)
+                    enemy_formation = parse_formation_field(cd_row.get("baas.enemy_formation"))
+                has_enemy_students = (
+                    bool(row["has_enemy_students"])
+                    if row.get("has_enemy_students") is not None
+                    else detect_has_enemy_students(
+                        battle_type=row.get("battle_type"),
+                        scene_tags=row.get("scene_tags"),
+                        enemy_formation=enemy_formation,
+                    )
+                )
             unreg = [name for name in formation if name not in registered_set]
+            unreg_enemy = [name for name in enemy_formation if name not in registered_set]
             fc = int(row.get("frame_count", 0))
             samples_out.append(
                 {
                     **row,
+                    "enemy_formation": enemy_formation,
+                    "has_enemy_students": has_enemy_students,
                     "has_local_mcap": has_mcap,
                     "mcap_cached": has_mcap,
                     "has_skeleton": (sdir / "metadata.yaml").is_file(),
@@ -2678,6 +2881,7 @@ class BattleDatasetWorkspace:
                     "open_issue_count": open_issue_count,
                     "open_issues_count": open_issue_count,
                     "unregistered_formation_members": unreg,
+                    "unregistered_enemy_formation_members": unreg_enemy,
                     "yolo_verified_frames": vf,
                     "verified_frames": vf,
                     "yolo_prelabeled_frames": pf,

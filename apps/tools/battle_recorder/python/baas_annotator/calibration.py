@@ -125,7 +125,13 @@ def attach_calibration_metrics(workspace, appdata, store, report, operations, *,
                     name = b.get("cls_name") or store.yolo_class_names[cid]
                     candidates.append({**b, "cls_name": name})
                 try:
-                    body_names = student_classes((b["cls_name"] for b in refs + candidates), mains, catalog)
+                    body_names = student_classes(
+                        (b["cls_name"] for b in refs + candidates),
+                        mains,
+                        catalog,
+                        enemy_formation=getattr(store, "enemy_formation", ()),
+                        has_enemy_students=bool(getattr(store, "has_enemy_students", False)),
+                    )
                     row["metrics"] = evaluate_frame(refs, candidates, store.width, store.height, body_names=body_names)
                 except ValueError as exc:
                     raise ValidationFailureError(str(exc)) from exc

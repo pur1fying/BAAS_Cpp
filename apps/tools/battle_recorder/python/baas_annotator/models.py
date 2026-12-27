@@ -56,6 +56,77 @@ CLOSED_OPERATION_TYPES = frozenset(
     }
 )
 
+ENEMY_STUDENT_BATTLE_TYPES = frozenset(
+    {
+        "scrimmage",
+        "pvp",
+        "tactical_challenge",
+        "arena",
+        "hard_task",
+    }
+)
+
+ENEMY_STUDENT_SCENE_TAGS = frozenset(
+    {
+        "scrimmage",
+        "student_bosses",
+        "pvp",
+        "tactical_challenge",
+        "enemy_students",
+    }
+)
+
+
+def parse_formation_field(raw: Any) -> List[str]:
+    """Parse a formation/tag list from CSV string, YAML list string, or sequence."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = yaml.safe_load(text)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return []
+
+
+def read_sample_metadata_custom_data(sample_dir: Path) -> Dict[str, Any]:
+    """Read rosbag2_bagfile_information.custom_data from samples/<id>/metadata.yaml if present."""
+    md_path = sample_dir / "metadata.yaml"
+    if not md_path.is_file():
+        return {}
+    try:
+        doc = yaml.safe_load(md_path.read_text(encoding="utf-8")) or {}
+        bag = doc.get("rosbag2_bagfile_information") or {}
+        cd = bag.get("custom_data")
+        return dict(cd) if isinstance(cd, dict) else {}
+    except Exception:
+        return {}
+
+
+def detect_has_enemy_students(
+    battle_type: Optional[str] = None,
+    scene_tags: Optional[Sequence[str] | str] = None,
+    enemy_formation: Optional[Sequence[str] | str] = None,
+) -> bool:
+    """Return True when a sample may contain enemy student 3D bodies on the battlefield."""
+    if parse_formation_field(enemy_formation):
+        return True
+    if battle_type and str(battle_type).strip().lower() in ENEMY_STUDENT_BATTLE_TYPES:
+        return True
+    for tag in parse_formation_field(scene_tags):
+        if tag.lower() in ENEMY_STUDENT_SCENE_TAGS:
+            return True
+    return False
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -332,6 +403,7 @@ def append_yolo_class_atomic(
     expected_classes_sha256: Optional[str] = None,
     allowed_formation_students: Optional[set[str]] = None,
     known_schaledb_names: Optional[set[str]] = None,
+    allow_any_known_student: bool = False,
 ) -> Dict[str, Any]:
     """Append a new class at the tail of yolo_classes.yaml with CAS and formation guard."""
     canonical = class_name.strip()
@@ -366,7 +438,17 @@ def append_yolo_class_atomic(
                 exit_code=3,
                 details={"class_name": canonical},
             )
-        if allowed_formation_students is not None and canonical not in allowed_formation_students:
+        if allow_any_known_student:
+            if known_schaledb_names is None or len(known_schaledb_names) == 0:
+                if allowed_formation_students is not None and canonical not in allowed_formation_students:
+                    raise AnnotatorError(
+                        "FORMATION_PRIOR_REQUIRED",
+                        f"AI agent cannot register non-formation class {canonical!r} without SchaleDB catalog; human UI confirmation required.",
+                        status_code=403,
+                        exit_code=3,
+                        details={"class_name": canonical},
+                    )
+        elif allowed_formation_students is not None and canonical not in allowed_formation_students:
             raise AnnotatorError(
                 "FORMATION_PRIOR_REQUIRED",
                 f"AI agent cannot register non-formation class {canonical!r}; human UI confirmation required.",
