@@ -65,6 +65,10 @@ def main():
                 image = app.parent / "resource/ocr_models/test_images/en-us.png"
                 single = {"language": "en-us", "image": {"pass_method": 2, "local_path": str(image)}}
                 assert send("/ocr_for_single_line", single)["text"] == "I love Aris"
+                for pri in (-5, 0, 5, 8, 10, 99):
+                    assert send("/ocr_for_single_line", dict(single, pri=pri))["text"] == "I love Aris"
+                for bad_pri in ("high", 3.5, True, None):
+                    send("/ocr_for_single_line", dict(single, pri=bad_pri), expected=400)
                 def remote_once():
                     remote = subprocess.run([app, "ocr", "run", "--server-url", ready["url"],
                                              "--lang", "en-us", "--single-line", "--image", image, "--json"],
@@ -97,10 +101,17 @@ def main():
                 send("/create_shared_memory", {"shared_memory_name": legacy, "size": 768})
                 send("/release_shared_memory", {"name": legacy})
                 owner = {"Authorization": "Bearer " + token, "X-BAAS-Client": "fixture"}
+                other_owner = {"Authorization": "Bearer " + token, "X-BAAS-Client": "other-client"}
                 with subprocess.Popen([sys.executable, "-c", "input()"], stdin=-1) as child:
                     try:
                         send("/create_shared_memory", {"shared_memory_name": name, "size": 768,
                                                        "client_pid": child.pid}, headers=owner)
+                        # Idempotent reuse by the same (X-BAAS-Client, client_pid) must succeed.
+                        send("/create_shared_memory", {"shared_memory_name": name, "size": 768,
+                                                       "client_pid": child.pid}, headers=owner)
+                        # Different owner requesting the same slot must be rejected.
+                        send("/create_shared_memory", {"shared_memory_name": name, "size": 768,
+                                                       "client_pid": child.pid}, expected=400, headers=other_owner)
                         send("/release_model", language, expected=409)
                         send("/release_all", expected=409)
                     finally:

@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
+#include <cmath>
 #include <cstdint>
-#include <functional>
-#include <numeric>
+#include <limits>
 
+#include "BAASExceptions.h"
 #include "ocr/OcrUtils.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -81,6 +81,18 @@ std::vector<TextBox> findRsBoxes(
 }
 
 } // namespace
+
+cv::Mat db_probability_mask(
+        const cv::Mat& probabilities,
+        float threshold
+)
+{
+    // Match truncation to bytes followed by a strict threshold, without copying the map.
+    const float cutoff = static_cast<float>(std::floor(static_cast<double>(threshold) * 255.0) + 1.0) / 255.0f;
+    cv::Mat mask;
+    cv::compare(probabilities, cutoff, mask, cv::CMP_GE);
+    return mask;
+}
 
 DbNet::DbNet()
 {
@@ -162,50 +174,35 @@ std::vector<TextBox> DbNet::getTextBoxes(
 
     cv::Mat srcResize;
     cv::resize(src, srcResize, cv::Size(s.dstWidth, s.dstHeight));
-    std::vector<float> inputTensorValues = substractMeanNormalize(srcResize, meanValues, normValues);
-    const std::array<std::int64_t, 4> inputShape{1, srcResize.channels(), srcResize.rows, srcResize.cols};
-    auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
-    Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
-            memoryInfo,
-            inputTensorValues.data(),
-            inputTensorValues.size(),
-            inputShape.data(),
-            inputShape.size()
+    thread_local std::vector<float> input;
+    normalize_ocr_input(srcResize, meanValues, normValues, input);
+    const std::array<std::int64_t, 4> shape{1, 3, srcResize.rows, srcResize.cols};
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+    auto tensor = Ort::Value::CreateTensor<float>(
+            memory,
+            input.data(),
+            input.size(),
+            shape.data(),
+            shape.size()
     );
-    assert(inputTensor.IsTensor());
-
-    auto outputTensor = runner_.run(&inputTensor, 1);
-    assert(outputTensor.size() == 1 && outputTensor.front().IsTensor());
-
-    const std::vector<std::int64_t> outputShape = outputTensor[0].GetTensorTypeAndShapeInfo().GetShape();
-    const std::int64_t outputCount = std::accumulate(
-            outputShape.begin(),
-            outputShape.end(),
-            std::int64_t{1},
-            std::multiplies<std::int64_t>()
-    );
-    const float* floatArray = outputTensor.front().GetTensorData<float>();
-    std::vector<float> outputData(floatArray, floatArray + outputCount);
-
-    const int outHeight = static_cast<int>(outputShape[2]);
-    const int outWidth = static_cast<int>(outputShape[3]);
-    const auto area = static_cast<std::size_t>(outHeight) * static_cast<std::size_t>(outWidth);
-
-    std::vector<float> predData(area, 0.0f);
-    std::vector<unsigned char> cbufData(area, ' ');
-
-    for (std::size_t i = 0; i < area; ++i) {
-        predData[i] = outputData[i];
-        cbufData[i] = static_cast<unsigned char>(outputData[i] * 255.0f);
+    auto output = runner_.run(&tensor, 1);
+    const auto info = output.at(0).GetTensorTypeAndShapeInfo();
+    const auto dims = info.GetShape();
+    constexpr auto max_dim = (std::numeric_limits<int>::max)();
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+        dims.size() != 4 || dims[0] != 1 || dims[1] != 1 ||
+        dims[2] <= 0 || dims[2] > max_dim || dims[3] <= 0 || dims[3] > max_dim) {
+        throw RuntimeError("Unexpected detection output tensor.");
     }
 
-    cv::Mat predMat(outHeight, outWidth, CV_32F, predData.data());
-    cv::Mat cBufMat(outHeight, outWidth, CV_8UC1, cbufData.data());
-
-    constexpr double maxValue = 255.0;
-    const double threshold = static_cast<double>(boxThresh) * 255.0;
-    cv::Mat thresholdMat;
-    cv::threshold(cBufMat, thresholdMat, threshold, maxValue, cv::THRESH_BINARY);
+    // The ORT tensor owns this probability map until findRsBoxes has returned.
+    const cv::Mat predMat(
+            static_cast<int>(dims[2]),
+            static_cast<int>(dims[3]),
+            CV_32F,
+            output.front().GetTensorMutableData<float>()
+    );
+    const cv::Mat thresholdMat = db_probability_mask(predMat, boxThresh);
 
     cv::Mat dilateMat;
     cv::Mat dilateElement = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2));

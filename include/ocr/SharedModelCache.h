@@ -12,6 +12,19 @@
 
 BAAS_NAMESPACE_BEGIN
 
+[[nodiscard]] inline std::string make_ort_model_cache_key(
+        const std::string& model_identity,
+        int gpu_id,
+        int num_thread,
+        bool enable_cpu_memory_arena
+)
+{
+    return model_identity +
+           "|gpu=" + std::to_string(gpu_id) +
+           "|threads=" + std::to_string(num_thread) +
+           "|arena=" + (enable_cpu_memory_arena ? "1" : "0");
+}
+
 template <typename Net>
 class SharedModelCache {
 public:

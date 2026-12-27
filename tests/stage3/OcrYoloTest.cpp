@@ -1,5 +1,6 @@
 #include "inference/OrtSessionRunner.h"
 #include "ocr/BAASOCR.h"
+#include "ocr/OcrUtils.h"
 #include "ocr/SharedModelCache.h"
 #include "yolo/BAAS_yolo.h"
 
@@ -7,8 +8,11 @@
 #error "Inference/OCR/YOLO headers must never transitively include BAAS.h!"
 #endif
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +24,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
@@ -231,26 +237,19 @@ void test_utf8_unique_characters()
 void test_ocr_instance_thread_safety_and_json()
 {
     BAASOCR engine;
-    require_true(!engine.is_thread_pool_enabled(), "thread pool must default to disabled");
-    engine.enable_thread_pool(2);
-    require_true(engine.is_thread_pool_enabled(), "enable_thread_pool must activate pool");
-    engine.enable_thread_pool(3);
-    require_true(engine.is_thread_pool_enabled(), "re-enabling thread pool must replace cleanly");
-    engine.disable_thread_pool();
-    require_true(!engine.is_thread_pool_enabled(), "disable_thread_pool must stop pool");
-
     require_true(!engine.language_inited("zh-cn"), "uninitialized language must return false");
     require_true(!engine.release("zh-cn"), "releasing uninitialized language must return false");
 
-    // Concurrent readers & thread-pool toggles on BAASOCR must be race-free.
+    // Concurrent readers & runtime settings updates on BAASOCR must be race-free.
     std::vector<std::thread> threads;
     for (int i = 0; i < 6; ++i) {
         threads.emplace_back([&, i]() {
             for (int k = 0; k < 30; ++k) {
                 if (i == 0 && k % 10 == 0) {
-                    engine.enable_thread_pool(2);
-                } else if (i == 1 && k % 10 == 5) {
-                    engine.disable_thread_pool();
+                    baas::BAASOcrRuntimeSettings cfg;
+                    cfg.num_thread = 6;
+                    cfg.enable_cpu_memory_arena = true;
+                    engine.set_runtime_settings(cfg);
                 } else {
                     (void)engine.language_inited("en-us");
                     (void)engine.is_valid_language("ja-jp");
@@ -291,6 +290,217 @@ void test_ocr_instance_thread_safety_and_json()
     require_true(!j_min["text_list"][0].contains("angle_net"), "options=0 must omit angle_net");
     require_true(!j_min["text_list"][0].contains("char_scores"), "options=0 must omit char_scores");
     require_true(!j_min["text_list"][0].contains("position"), "options=0 must omit position");
+}
+
+void test_ctc_boundaries()
+{
+    const std::vector<std::string> keys{"#", "A", "B", " "};
+    const std::vector<float> scores{
+            0.1f, 0.8f, 0.1f, 0.0f,
+            0.0f, 0.9f, 0.1f, 0.0f,
+            0.8f, 0.1f, 0.1f, 0.0f,
+            0.0f, 0.7f, 0.3f, 0.0f,
+            0.0f, 0.1f, 0.2f, 0.7f
+    };
+    const auto full = baas::decode_ctc_scores(scores, 4, keys, {});
+    require_true(
+            full.text == "AA " && full.charScores == std::vector<float>{0.8f, 0.7f, 0.7f},
+            "CTC must include the final column, collapse runs and reset on blank"
+    );
+    const std::array<std::size_t, 3> restricted{0, 1, 2};
+    const auto subset = baas::decode_ctc_scores(scores, 4, keys, restricted);
+    require_true(
+            subset.text == "AAB" && subset.charScores.back() == 0.2f,
+            "last candidate must participate in the final step"
+    );
+    const std::array<float, 4> tie{0.0f, 0.5f, 0.5f, 0.0f};
+    const std::array<std::size_t, 3> reversed{0, 2, 1};
+    require_true(baas::decode_ctc_scores(tie, 4, keys, reversed).text == "B", "candidate tie order");
+    const std::array<std::size_t, 1> blank{0};
+    require_true(baas::decode_ctc_scores(scores, 4, keys, blank).text.empty(), "blank-only CTC");
+    require_true(baas::decode_ctc_scores({}, 4, keys, {}).text.empty(), "empty CTC");
+    const std::array<std::size_t, 2> invalid{0, 4};
+    for (const auto width : {0U, 3U, 4U}) {
+        bool rejected = false;
+        try {
+            (void)baas::decode_ctc_scores(scores, width, keys, invalid);
+        } catch (const ValueError&) {
+            rejected = true;
+        }
+        require_true(rejected, "invalid CTC shape or candidate must fail before reading scores");
+    }
+}
+
+void test_image_tensor_equivalence()
+{
+    const std::array<float, 3> mean{0.485f * 255.0f, 0.456f * 255.0f, 0.406f * 255.0f};
+    const std::array<float, 3> scale{1.0f / 0.229f / 255.0f, 1.0f / 0.224f / 255.0f, 1.0f / 0.225f / 255.0f};
+    cv::RNG rng(20261216);
+    cv::Mat storage(37, 263, CV_8UC3);
+    rng.fill(storage, cv::RNG::UNIFORM, 0, 256);
+    const auto src = storage(cv::Rect(1, 2, 257, 33));
+    for (int x = 0; x < 256; ++x) {
+        storage.at<cv::Vec3b>(2, x + 1) = cv::Vec3b(
+                static_cast<unsigned char>(x),
+                static_cast<unsigned char>(255 - x),
+                static_cast<unsigned char>(x)
+        );
+    }
+    std::vector<float> normalized;
+    baas::normalize_ocr_input(src, mean, scale, normalized);
+    require_true(normalized.size() == 3 * src.total(), "OCR CHW tensor size");
+    for (int y = 0; y < src.rows; ++y) {
+        for (int x = 0; x < src.cols; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                const auto index = static_cast<std::size_t>(c) * src.total() +
+                                   static_cast<std::size_t>(y) * static_cast<std::size_t>(src.cols) +
+                                   static_cast<std::size_t>(x);
+                const float v = static_cast<float>(src.at<cv::Vec3b>(y, x)[c]);
+                const float expected = v * scale[static_cast<std::size_t>(c)] -
+                                       mean[static_cast<std::size_t>(c)] * scale[static_cast<std::size_t>(c)];
+                require_true(std::abs(normalized[index] - expected) <= 5e-7f, "OCR CHW scalar parity");
+            }
+        }
+    }
+
+    const float reciprocal = 1.0f / 127.5f;
+    baas::normalize_ocr_input(
+            src,
+            {127.5f, 127.5f, 127.5f},
+            {reciprocal, reciprocal, reciprocal},
+            normalized
+    );
+    for (int x = 0; x < 256; ++x) {
+        const volatile float scaled = static_cast<float>(x) * reciprocal;
+        require_true(
+                normalized[static_cast<std::size_t>(x)] == scaled - 1.0f,
+                "REC must round before subtracting the bias"
+        );
+    }
+
+    bool rejected_empty = false;
+    try {
+        baas::normalize_ocr_input(cv::Mat(), mean, scale, normalized);
+    } catch (const ValueError&) {
+        rejected_empty = true;
+    }
+    require_true(rejected_empty, "normalize_ocr_input must reject empty Mat");
+}
+
+void test_detection_mask_equivalence()
+{
+    cv::Mat probabilities(3, 256, CV_32F);
+    for (int i = 0; i < 256; ++i) {
+        const float value = static_cast<float>(i) / 255.0f;
+        probabilities.at<float>(0, i) = std::nextafter(value, 0.0f);
+        probabilities.at<float>(1, i) = value;
+        probabilities.at<float>(2, i) = std::nextafter(value, 1.0f);
+    }
+    for (int i = 0; i < 256; ++i) {
+        const float threshold = static_cast<float>(i) / 255.0f;
+        const auto mask = baas::db_probability_mask(probabilities, threshold);
+        for (int y = 0; y < probabilities.rows; ++y) {
+            for (int x = 0; x < probabilities.cols; ++x) {
+                const auto byte = static_cast<unsigned char>(probabilities.at<float>(y, x) * 255.0f);
+                const int expected = byte > static_cast<double>(threshold) * 255.0 ? 255 : 0;
+                require_true(mask.at<unsigned char>(y, x) == expected, "DbNet byte threshold parity");
+            }
+        }
+    }
+}
+
+void test_unclip_oob_and_edge_cases()
+{
+    // Standard 4-point rectangle expands cleanly.
+    const std::vector<cv::Point2f> rect{{10.0f, 10.0f}, {110.0f, 10.0f}, {110.0f, 40.0f}, {10.0f, 40.0f}};
+    const cv::RotatedRect expanded = baas::unClip(rect, 1.6f);
+    require_true(
+            expanded.size.width > 30.0f && expanded.size.height > 30.0f,
+            "unClip must expand a valid rectangle"
+    );
+
+    // Fewer than 3 vertices must return safe fallback without OOB.
+    for (const std::vector<cv::Point2f>& small : {
+                 std::vector<cv::Point2f>{},
+                 std::vector<cv::Point2f>{{5.0f, 5.0f}},
+                 std::vector<cv::Point2f>{{5.0f, 5.0f}, {20.0f, 5.0f}}
+         }) {
+        const cv::RotatedRect fallback = baas::unClip(small, 1.6f);
+        require_true(
+                std::isfinite(fallback.size.width) && std::isfinite(fallback.size.height),
+                "unClip on <3 points must produce finite fallback"
+        );
+    }
+
+    // Zero-perimeter degenerate box must not divide by zero or produce NaN.
+    const std::vector<cv::Point2f> point_box{{50.0f, 50.0f}, {50.0f, 50.0f}, {50.0f, 50.0f}, {50.0f, 50.0f}};
+    const cv::RotatedRect deg = baas::unClip(point_box, 1.6f);
+    require_true(
+            std::isfinite(deg.size.width) && std::isfinite(deg.size.height),
+            "unClip on zero-perimeter box must be finite"
+    );
+
+    // Bowtie / pinched hourglass polygon with negative offset splits into multiple Clipper
+    // solution paths with different vertex counts (previously triggered heap OOB at OcrUtils.cpp:331).
+    const std::vector<cv::Point2f> asymmetric_hourglass{
+            {0.0f, 0.0f}, {40.0f, 0.0f}, {40.0f, 20.0f}, {50.0f, 20.0f},
+            {50.0f, 0.0f}, {200.0f, 0.0f}, {200.0f, 120.0f}, {50.0f, 120.0f},
+            {50.0f, 22.0f}, {40.0f, 22.0f}, {40.0f, 40.0f}, {0.0f, 40.0f}
+    };
+    const cv::RotatedRect split_res = baas::unClip(asymmetric_hourglass, -0.5f);
+    require_true(
+            std::isfinite(split_res.size.width) && std::isfinite(split_res.size.height),
+            "unClip must safely iterate multi-path Clipper solutions of differing sizes"
+    );
+
+    // Self-intersecting 4-point bowtie (can occur from noisy contour approximations).
+    const std::vector<cv::Point2f> bowtie{{0.0f, 0.0f}, {100.0f, 50.0f}, {100.0f, 0.0f}, {0.0f, 50.0f}};
+    const cv::RotatedRect bowtie_res = baas::unClip(bowtie, 1.6f);
+    require_true(
+            std::isfinite(bowtie_res.size.width) && std::isfinite(bowtie_res.size.height),
+            "unClip on self-intersecting quad must be finite and safe"
+    );
+}
+
+void test_shared_model_cache_key_isolation()
+{
+    const std::filesystem::path det_path = "models/det.onnx";
+    const std::filesystem::path rec_path = "models/rec.onnx";
+    const std::filesystem::path dict_path = "models/dict.txt";
+
+    const std::string det_base = DbNet::model_cache_key(det_path, -1, 6, true);
+    const std::string det_same = DbNet::model_cache_key(det_path, -1, 6, true);
+    const std::string det_gpu = DbNet::model_cache_key(det_path, 0, 6, true);
+    const std::string det_thr = DbNet::model_cache_key(det_path, -1, 4, true);
+    const std::string det_arena = DbNet::model_cache_key(det_path, -1, 6, false);
+
+    require_true(det_base == det_same, "identical DbNet config must produce identical cache key");
+    require_true(det_base != det_gpu, "gpu_id must isolate SharedModelCache key");
+    require_true(det_base != det_thr, "num_thread must isolate SharedModelCache key");
+    require_true(det_base != det_arena, "enable_cpu_memory_arena must isolate SharedModelCache key");
+
+    const std::string rec_base = baas::CrnnNet::model_cache_key(rec_path, dict_path, -1, 6, true);
+    const std::string rec_gpu = baas::CrnnNet::model_cache_key(rec_path, dict_path, 1, 6, true);
+    const std::string rec_thr = baas::CrnnNet::model_cache_key(rec_path, dict_path, -1, 2, true);
+    const std::string rec_arena = baas::CrnnNet::model_cache_key(rec_path, dict_path, -1, 6, false);
+
+    require_true(rec_base != rec_gpu, "CrnnNet gpu_id must isolate cache key");
+    require_true(rec_base != rec_thr, "CrnnNet num_thread must isolate cache key");
+    require_true(rec_base != rec_arena, "CrnnNet arena setting must isolate cache key");
+
+    SharedModelCache<FakeModel> cache;
+    auto [m1, c1] = cache.get_or_create(rec_base, [&]() { return std::make_shared<FakeModel>(rec_base, nullptr); });
+    auto [m2, c2] = cache.get_or_create(rec_arena, [&]() { return std::make_shared<FakeModel>(rec_arena, nullptr); });
+    auto [m3, c3] = cache.get_or_create(rec_gpu, [&]() { return std::make_shared<FakeModel>(rec_gpu, nullptr); });
+    auto [m4, c4] = cache.get_or_create(rec_thr, [&]() { return std::make_shared<FakeModel>(rec_thr, nullptr); });
+    require_true(c1 && c2 && c3 && c4, "distinct ORT config keys must create distinct cached entries");
+    require_true(m1.get() != m2.get() && m1.get() != m3.get() && m1.get() != m4.get(),
+                 "distinct ORT config keys must not alias instances");
+    m1.reset();
+    m2.reset();
+    m3.reset();
+    m4.reset();
+    require_true(cache.try_release_all() == 0, "all isolated cache entries must release cleanly");
 }
 
 void test_ort_and_yolo_safety()
@@ -517,6 +727,90 @@ void configure_ocr_test_environment(
     baas::init_path(temp_root);
     baas::static_config = BAASStaticConfig::getStaticConfig();
     baas::BAAS_OCR_MODEL_DIR = ocr_models_dir;
+}
+
+void test_ort_runner_reset_and_cuda_fallback(const std::filesystem::path& models)
+{
+    const auto digits_model = models / "PP-OCRv6_small_rec_digits_infer.onnx";
+
+    OrtSessionRunner runner;
+    OrtRunConfig gpu_cfg;
+    gpu_cfg.gpu_id = 0;
+    gpu_cfg.num_thread = 6;
+    gpu_cfg.enable_cpu_memory_arena = true;
+    gpu_cfg.component_tag = "FallbackTest";
+
+    // Requesting CUDA on a CPU-only build (or invalid GPU) must gracefully fall back to CPU.
+    runner.load_session(digits_model, gpu_cfg);
+    require_true(runner.is_loaded(), "runner must be loaded after CUDA->CPU fallback");
+    require_true(runner.model_path() == digits_model, "model_path must match loaded model");
+#ifndef __CUDA__
+    require_true(!runner.using_cuda(), "CPU build must not report using_cuda=true");
+    require_true(runner.degraded_to_cpu(), "CPU build with gpu_id>=0 must report degraded_to_cpu=true");
+    require_true(!runner.degraded_reason().empty(), "degraded_reason must explain fallback");
+#else
+    require_true(runner.using_cuda() || runner.degraded_to_cpu(), "CUDA build must use CUDA or record fallback");
+#endif
+
+    // reset() must clear model_path_ and degradation metadata cleanly.
+    runner.reset();
+    require_true(!runner.is_loaded(), "reset() must unload session");
+    require_true(runner.model_path().empty(), "reset() must clear model_path_");
+    require_true(!runner.using_cuda(), "reset() must clear using_cuda_");
+    require_true(!runner.degraded_to_cpu(), "reset() must clear degraded_to_cpu_");
+    require_true(runner.degraded_reason().empty(), "reset() must clear degraded_reason_");
+
+    // Normal CPU load must not report degradation.
+    OrtRunConfig cpu_cfg;
+    cpu_cfg.gpu_id = -1;
+    cpu_cfg.num_thread = 6;
+    cpu_cfg.enable_cpu_memory_arena = true;
+    runner.load_session(digits_model, cpu_cfg);
+    require_true(runner.is_loaded() && !runner.degraded_to_cpu() && runner.degraded_reason().empty(),
+                 "normal CPU load must not be marked degraded");
+    runner.reset();
+    require_true(runner.model_path().empty(), "second reset() must clear model_path_");
+}
+
+void test_shared_pool_concurrent_inference(const std::filesystem::path& models)
+{
+    baas::CrnnNet recognizer;
+    recognizer.configure(models / "PP-OCRv6_small_rec_infer.onnx", models / "dict_ppocr_v6_small.txt");
+    recognizer.initModel();
+    DbNet detector;
+    detector.configure(models / "PP-OCRv6_tiny_det_infer.onnx");
+    const auto line = make_single_line_image();
+    const auto original = line.clone();
+    const auto reference = recognizer.getTextLine(line);
+    const auto document = make_document_image();
+    const auto scale = baas::getScaleParam(document, 320);
+    const auto boxes = detector.getTextBoxes(document, scale, 0.5f, 0.3f, 1.6f);
+    require_true(!reference.text.empty() && !boxes.empty(), "real REC and DET reference outputs");
+    std::vector<std::future<void>> workers;
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.push_back(std::async(std::launch::async, [&, worker]() {
+            for (int round = 0; round < 3; ++round) {
+                if (worker == 0) {
+                    const auto actual = detector.getTextBoxes(document, scale, 0.5f, 0.3f, 1.6f);
+                    require_true(
+                            actual.size() == boxes.size() && actual.front().boxPoint == boxes.front().boxPoint,
+                            "shared ORT pool changed detection"
+                    );
+                } else {
+                    const auto actual = recognizer.getTextLines({line});
+                    require_true(
+                            actual.size() == 1 && actual[0].text == reference.text &&
+                            actual[0].charScores == reference.charScores,
+                            "shared REC output changed"
+                    );
+                }
+            }
+        }));
+    }
+    for (auto& worker : workers) {
+        worker.get();
+    }
+    require_true(cv::norm(line, original, cv::NORM_INF) == 0, "recognition must not alter borrowed pixels");
 }
 
 void test_lazy_dbnet_not_loaded_on_init_or_single_line()
@@ -750,6 +1044,11 @@ int main(int argc, char** argv)
     test_thread_pool_and_shared_model_cache_release();
     test_utf8_unique_characters();
     test_ocr_instance_thread_safety_and_json();
+    test_ctc_boundaries();
+    test_image_tensor_equivalence();
+    test_detection_mask_equivalence();
+    test_unclip_oob_and_edge_cases();
+    test_shared_model_cache_key_isolation();
     test_ort_and_yolo_safety();
 
     const std::filesystem::path ocr_models_dir = find_ocr_models_dir(argc > 0 ? argv[0] : nullptr);
@@ -758,6 +1057,8 @@ int main(int argc, char** argv)
     ScopedTempDir temp_dir;
     configure_ocr_test_environment(temp_dir.path(), ocr_models_dir);
 
+    test_ort_runner_reset_and_cuda_fallback(ocr_models_dir);
+    test_shared_pool_concurrent_inference(ocr_models_dir);
     test_lazy_dbnet_not_loaded_on_init_or_single_line();
     test_lazy_dbnet_first_detection_and_concurrent_load(ocr_models_dir);
     test_only_rec_profile_and_runtime_guards();
