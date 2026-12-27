@@ -161,8 +161,16 @@ void append_json_escaped(
         const std::vector<std::string>& secrets
 )
 {
-    const std::string sanitized = BAASTextUtil::sanitize_utf8(input);
-    const std::string cleaned = secrets.empty() ? sanitized : redact_string(sanitized, secrets);
+    std::string owned;
+    std::string_view cleaned = input;
+    if (!BAASTextUtil::validate_utf8(input).ok) {
+        owned = BAASTextUtil::sanitize_utf8(input);
+        cleaned = owned;
+    }
+    if (!secrets.empty()) {
+        owned = redact_string(std::string(cleaned), secrets);
+        cleaned = owned;
+    }
 
     dest.push_back('"');
     constexpr char kHex[] = "0123456789abcdef";
@@ -211,8 +219,16 @@ void append_text_cleaned(
         const std::vector<std::string>& secrets
 )
 {
-    const std::string sanitized = BAASTextUtil::sanitize_utf8(input);
-    const std::string cleaned = secrets.empty() ? sanitized : redact_string(sanitized, secrets);
+    std::string owned;
+    std::string_view cleaned = input;
+    if (!BAASTextUtil::validate_utf8(input).ok) {
+        owned = BAASTextUtil::sanitize_utf8(input);
+        cleaned = owned;
+    }
+    if (!secrets.empty()) {
+        owned = redact_string(std::string(cleaned), secrets);
+        cleaned = owned;
+    }
     for (const char ch : cleaned) {
         dest.push_back((ch == '\r' || ch == '\n') ? ' ' : ch);
     }
@@ -231,7 +247,7 @@ bool read_pod(
         T& out
 ) noexcept
 {
-    if (cursor + sizeof(T) > payload.size()) {
+    if (sizeof(T) > payload.size() - cursor) {
         return false;
     }
     std::memcpy(&out, payload.data() + cursor, sizeof(T));
@@ -252,13 +268,13 @@ bool decode_binary_record(
     std::uint16_t target_len = 0;
     std::uint16_t event_len = 0;
     std::uint16_t field_count = 0;
-    if (!read_pod(payload, cursor, target_len) || cursor + target_len > payload.size()) {
+    if (!read_pod(payload, cursor, target_len) || target_len > payload.size() - cursor) {
         return false;
     }
     out.target = payload.substr(cursor, target_len);
     cursor += target_len;
 
-    if (!read_pod(payload, cursor, event_len) || cursor + event_len > payload.size()) {
+    if (!read_pod(payload, cursor, event_len) || event_len > payload.size() - cursor) {
         return false;
     }
     out.event = payload.substr(cursor, event_len);
@@ -271,7 +287,7 @@ bool decode_binary_record(
     for (std::uint16_t i = 0; i < field_count; ++i) {
         std::uint16_t key_len = 0;
         std::uint8_t kind_raw = 0;
-        if (!read_pod(payload, cursor, key_len) || cursor + key_len > payload.size()) {
+        if (!read_pod(payload, cursor, key_len) || key_len > payload.size() - cursor) {
             return false;
         }
         BAASLogFieldView fv;
@@ -285,7 +301,8 @@ bool decode_binary_record(
         switch (fv.kind) {
             case BAASLogFieldKind::STRING: {
                 std::uint32_t str_len = 0;
-                if (!read_pod(payload, cursor, str_len) || cursor + str_len > payload.size()) {
+                if (!read_pod(payload, cursor, str_len) ||
+                    static_cast<std::size_t>(str_len) > payload.size() - cursor) {
                     return false;
                 }
                 fv.str_val = payload.substr(cursor, str_len);

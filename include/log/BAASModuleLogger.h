@@ -24,7 +24,7 @@ struct BAASLogTargetNode;
 struct BAASLogBoundContext;
 
 struct BAASLogThrottleState {
-    std::atomic<std::int64_t> last_emit_ms{std::numeric_limits<std::int64_t>::min()};
+    std::atomic<std::int64_t> last_emit_ms{(std::numeric_limits<std::int64_t>::min)()};
     std::atomic<std::uint64_t> suppressed{0};
 
     [[nodiscard]] bool try_acquire(
@@ -197,8 +197,7 @@ private:
     friend BAASModuleLogger baas_get_logger(std::string_view target);
 
     BAASModuleLogger(
-            const std::atomic<std::uint8_t>* level_ptr,
-            const BAASLogTargetNode* node,
+            std::shared_ptr<const BAASLogTargetNode> node,
             std::shared_ptr<const BAASLogBoundContext> bound
     ) noexcept;
 
@@ -265,7 +264,7 @@ private:
     }
 
     const std::atomic<std::uint8_t>* level_ptr_ = nullptr;
-    const BAASLogTargetNode* node_ = nullptr;
+    std::shared_ptr<const BAASLogTargetNode> node_;
     std::shared_ptr<const BAASLogBoundContext> bound_;
 };
 

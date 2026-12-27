@@ -180,21 +180,36 @@ private:
 
 class BAASFlushFenceSink final : public spdlog::sinks::sink {
 public:
+    explicit BAASFlushFenceSink(std::function<void()> flush_peers = {});
+
     void log(const spdlog::details::log_msg& msg) override;
     void flush() override;
     void set_pattern(const std::string& pattern) override;
     void set_formatter(std::unique_ptr<spdlog::formatter> sink_formatter) override;
 
-    [[nodiscard]] std::uint64_t current_epoch() const noexcept;
+    [[nodiscard]] std::mutex& post_mutex() noexcept
+    {
+        return post_mutex_;
+    }
+
+    [[nodiscard]] std::uint64_t allocate_epoch() noexcept;
+    void request_inline_flush(std::uint64_t target_epoch) noexcept;
+    void mark_shutdown() noexcept;
+    [[nodiscard]] bool is_shutdown() const noexcept;
     bool wait_for_epoch(
             std::uint64_t target_epoch,
             std::chrono::milliseconds timeout
     ) noexcept;
 
 private:
+    std::function<void()> flush_peers_;
+    std::mutex post_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    std::uint64_t requested_epoch_ = 0;
     std::uint64_t completed_epoch_ = 0;
+    std::atomic<std::uint64_t> inline_flush_target_{0};
+    bool shutdown_ = false;
 };
 
 std::size_t baas_sweep_log_retention(

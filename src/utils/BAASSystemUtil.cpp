@@ -13,16 +13,32 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
+#define BAAS_HAS_POSIX_SPAWN 1
+#include <spawn.h>
+#else
+#define BAAS_HAS_POSIX_SPAWN 0
+#endif
+#if BAAS_HAS_POSIX_SPAWN &&                                                                        \
+        (defined(__APPLE__) ||                                                                     \
+         (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))) ||   \
+         (defined(__ANDROID_API__) && __ANDROID_API__ >= 34))
+#define BAAS_HAS_POSIX_SPAWN_CHDIR 1
+#else
+#define BAAS_HAS_POSIX_SPAWN_CHDIR 0
+#endif
 #endif
 
 #include "utils/BAASSystemUtil.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -170,18 +186,15 @@ public:
             return false;
         }
         initialized_ = true;
-        if (!UpdateProcThreadAttribute(
-                    list_,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    handles.data(),
-                    handles.size() * sizeof(HANDLE),
-                    nullptr,
-                    nullptr
-            )) {
-            return false;
-        }
-        return true;
+        return UpdateProcThreadAttribute(
+                       list_,
+                       0,
+                       PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                       handles.data(),
+                       handles.size() * sizeof(HANDLE),
+                       nullptr,
+                       nullptr
+               ) != 0;
     }
 
     [[nodiscard]] LPPROC_THREAD_ATTRIBUTE_LIST get() const noexcept
@@ -225,24 +238,6 @@ bool create_capture_pipe(
     return true;
 }
 
-void drain_win_pipe(
-        HANDLE read_handle,
-        std::size_t max_bytes,
-        std::string& out
-)
-{
-    std::array<char, 4096> buffer{};
-    DWORD bytes_read = 0;
-    while (ReadFile(read_handle, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read, nullptr) &&
-           bytes_read > 0) {
-        if (out.size() < max_bytes) {
-            const std::size_t remaining = max_bytes - out.size();
-            const std::size_t to_copy = std::min<std::size_t>(remaining, static_cast<std::size_t>(bytes_read));
-            out.append(buffer.data(), to_copy);
-        }
-    }
-}
-
 void add_unique_handle(
         std::vector<HANDLE>& handles,
         HANDLE h
@@ -255,6 +250,113 @@ void add_unique_handle(
         handles.push_back(h);
     }
 }
+
+class ScopedPipeReaders {
+public:
+    ScopedPipeReaders() = default;
+
+    ~ScopedPipeReaders() noexcept
+    {
+        cancel_and_join();
+    }
+
+    ScopedPipeReaders(const ScopedPipeReaders&) = delete;
+    ScopedPipeReaders& operator=(const ScopedPipeReaders&) = delete;
+
+    void start_reader(
+            HANDLE read_handle,
+            std::size_t max_bytes,
+            std::string& out
+    )
+    {
+        if (read_handle == nullptr || read_handle == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        handles_.push_back(read_handle);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++active_readers_;
+        }
+        try {
+            threads_.emplace_back([this, read_handle, max_bytes, &out]() {
+                std::array<char, 4096> buffer{};
+                DWORD bytes_read = 0;
+                while (!cancel_.load(std::memory_order_acquire)) {
+                    const BOOL ok = ReadFile(
+                            read_handle,
+                            buffer.data(),
+                            static_cast<DWORD>(buffer.size()),
+                            &bytes_read,
+                            nullptr
+                    );
+                    if (!ok || bytes_read == 0) {
+                        break;
+                    }
+                    if (out.size() < max_bytes) {
+                        const std::size_t rem = max_bytes - out.size();
+                        out.append(
+                                buffer.data(),
+                                std::min<std::size_t>(rem, static_cast<std::size_t>(bytes_read))
+                        );
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    --active_readers_;
+                }
+                cv_.notify_all();
+            });
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                --active_readers_;
+            }
+            cv_.notify_all();
+            throw;
+        }
+    }
+
+    bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_until(lock, deadline, [&]() { return active_readers_ == 0; });
+    }
+
+    void join_all() noexcept
+    {
+        for (std::thread& t : threads_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        threads_.clear();
+    }
+
+    void cancel_and_join() noexcept
+    {
+        cancel_.store(true, std::memory_order_release);
+        for (;;) {
+            for (HANDLE h : handles_) {
+                (void)CancelIoEx(h, nullptr);
+            }
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (cv_.wait_for(lock, std::chrono::milliseconds(10), [&]() {
+                    return active_readers_ == 0;
+                })) {
+                break;
+            }
+        }
+        join_all();
+    }
+
+private:
+    std::atomic<bool> cancel_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    int active_readers_ = 0;
+    std::vector<HANDLE> handles_;
+    std::vector<std::thread> threads_;
+};
 
 #else
 
@@ -322,6 +424,89 @@ void set_nonblocking(int fd) noexcept
     if (flags >= 0) {
         (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+}
+
+int spawn_via_fork_exec(
+        const std::string& exe_utf8,
+        bool has_slash,
+        char* const* argv_ptrs,
+        const std::filesystem::path& working_dir,
+        int stdout_write_fd,
+        int stderr_write_fd,
+        pid_t& pid_out
+)
+{
+    ScopedFd err_read;
+    ScopedFd err_write;
+    if (!create_cloexec_pipe(err_read, err_write)) {
+        return errno != 0 ? errno : EIO;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return errno != 0 ? errno : EAGAIN;
+    }
+    if (pid == 0) {
+        err_read.reset();
+        auto fail_child = [&](int err_code) {
+            const int code = err_code != 0 ? err_code : EIO;
+            (void)::write(err_write.get(), &code, sizeof(code));
+            ::_exit(127);
+        };
+
+        if (!working_dir.empty() && ::chdir(working_dir.c_str()) != 0) {
+            fail_child(errno);
+        }
+
+        const int devnull_in = ::open("/dev/null", O_RDONLY);
+        if (devnull_in >= 0) {
+            (void)::dup2(devnull_in, STDIN_FILENO);
+            if (devnull_in > STDERR_FILENO) {
+                ::close(devnull_in);
+            }
+        }
+        if (stdout_write_fd >= 0) {
+            (void)::dup2(stdout_write_fd, STDOUT_FILENO);
+        } else {
+            const int devnull_out = ::open("/dev/null", O_WRONLY);
+            if (devnull_out >= 0) {
+                (void)::dup2(devnull_out, STDOUT_FILENO);
+                if (devnull_out > STDERR_FILENO) {
+                    ::close(devnull_out);
+                }
+            }
+        }
+        if (stderr_write_fd >= 0) {
+            (void)::dup2(stderr_write_fd, STDERR_FILENO);
+        } else {
+            const int devnull_err = ::open("/dev/null", O_WRONLY);
+            if (devnull_err >= 0) {
+                (void)::dup2(devnull_err, STDERR_FILENO);
+                if (devnull_err > STDERR_FILENO) {
+                    ::close(devnull_err);
+                }
+            }
+        }
+
+        if (has_slash) {
+            ::execv(exe_utf8.c_str(), argv_ptrs);
+        } else {
+            ::execvp(exe_utf8.c_str(), argv_ptrs);
+        }
+        fail_child(errno);
+    }
+
+    err_write.reset();
+    int child_errno = 0;
+    const ssize_t n = ::read(err_read.get(), &child_errno, sizeof(child_errno));
+    if (n == static_cast<ssize_t>(sizeof(child_errno)) && child_errno != 0) {
+        int st = 0;
+        (void)::waitpid(pid, &st, 0);
+        return child_errno;
+    }
+
+    pid_out = pid;
+    return 0;
 }
 
 #endif
@@ -437,7 +622,6 @@ BAASProcessResult BAASSystemUtil::run_process(
     ScopedWinHandle nul_in;
     ScopedWinHandle nul_out;
 
-    const bool use_std_handles = options.capture_stdout || options.capture_stderr;
     if (options.capture_stdout && !create_capture_pipe(stdout_read, stdout_write)) {
         result.error_message = "Failed to create stdout pipe: " + format_win32_error(GetLastError());
         return result;
@@ -447,6 +631,9 @@ BAASProcessResult BAASSystemUtil::run_process(
         return result;
     }
 
+    // Always bind standard handles unless caller explicitly requested raw parent inheritance.
+    const bool bind_std_handles =
+            !options.inherit_handles || options.capture_stdout || options.capture_stderr;
     std::vector<HANDLE> inherited_handles;
     STARTUPINFOEXW startup_ex{};
     startup_ex.StartupInfo.cb = sizeof(STARTUPINFOW);
@@ -454,7 +641,7 @@ BAASProcessResult BAASSystemUtil::run_process(
     BOOL inherit_flag = options.inherit_handles ? TRUE : FALSE;
     ScopedProcThreadAttrList attr_list;
 
-    if (use_std_handles) {
+    if (bind_std_handles) {
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
@@ -501,6 +688,26 @@ BAASProcessResult BAASSystemUtil::run_process(
         inherit_flag = TRUE;
     }
 
+    ScopedWinHandle job_handle;
+    if (options.timeout_ms > 0) {
+        HANDLE raw_job = CreateJobObjectW(nullptr, nullptr);
+        if (raw_job != nullptr) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_info{};
+            job_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (SetInformationJobObject(
+                        raw_job,
+                        JobObjectExtendedLimitInformation,
+                        &job_info,
+                        sizeof(job_info)
+                )) {
+                job_handle.reset(raw_job);
+                creation_flags |= CREATE_SUSPENDED;
+            } else {
+                CloseHandle(raw_job);
+            }
+        }
+    }
+
     const wchar_t* app_name = executable.has_parent_path() ? exe_wide.c_str() : nullptr;
     const std::wstring cwd_wide = options.working_directory.empty()
                                           ? std::wstring{}
@@ -537,25 +744,23 @@ BAASProcessResult BAASSystemUtil::run_process(
 
     ScopedWinHandle proc_handle(pi.hProcess);
     ScopedWinHandle thread_handle(pi.hThread);
+    if (job_handle.valid()) {
+        if (!AssignProcessToJobObject(job_handle.get(), proc_handle.get())) {
+            job_handle.reset();
+        }
+        ResumeThread(thread_handle.get());
+    }
     result.launched = true;
 
-    std::thread stdout_reader;
-    std::thread stderr_reader;
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto deadline = start_time + std::chrono::milliseconds(options.timeout_ms);
+
+    ScopedPipeReaders readers;
     if (options.capture_stdout && stdout_read.valid()) {
-        stdout_reader = std::thread(
-                drain_win_pipe,
-                stdout_read.get(),
-                options.max_output_bytes,
-                std::ref(result.stdout_text)
-        );
+        readers.start_reader(stdout_read.get(), options.max_output_bytes, result.stdout_text);
     }
     if (options.capture_stderr && stderr_read.valid()) {
-        stderr_reader = std::thread(
-                drain_win_pipe,
-                stderr_read.get(),
-                options.max_output_bytes,
-                std::ref(result.stderr_text)
-        );
+        readers.start_reader(stderr_read.get(), options.max_output_bytes, result.stderr_text);
     }
 
     const DWORD wait_ms = options.timeout_ms == 0 ? INFINITE : static_cast<DWORD>(options.timeout_ms);
@@ -563,17 +768,29 @@ BAASProcessResult BAASSystemUtil::run_process(
     if (wait_rc == WAIT_TIMEOUT) {
         result.timed_out = true;
         result.error_message = "Process timed out after " + std::to_string(options.timeout_ms) + " ms";
+        if (job_handle.valid()) {
+            TerminateJobObject(job_handle.get(), 1);
+        }
         TerminateProcess(proc_handle.get(), 1);
-        WaitForSingleObject(proc_handle.get(), 5000);
+        WaitForSingleObject(proc_handle.get(), 2000);
+        readers.cancel_and_join();
     } else if (wait_rc != WAIT_OBJECT_0) {
         result.error_message = "WaitForSingleObject failed: " + format_win32_error(GetLastError());
-    }
-
-    if (stdout_reader.joinable()) {
-        stdout_reader.join();
-    }
-    if (stderr_reader.joinable()) {
-        stderr_reader.join();
+        readers.cancel_and_join();
+    } else if (options.timeout_ms > 0) {
+        if (!readers.wait_until(deadline)) {
+            result.timed_out = true;
+            result.error_message =
+                    "Process output drain timed out after " + std::to_string(options.timeout_ms) + " ms";
+            if (job_handle.valid()) {
+                TerminateJobObject(job_handle.get(), 1);
+            }
+            readers.cancel_and_join();
+        } else {
+            readers.join_all();
+        }
+    } else {
+        readers.join_all();
     }
 
     DWORD exit_code = 0;
@@ -596,25 +813,6 @@ BAASProcessResult BAASSystemUtil::run_process(
         return result;
     }
 
-    posix_spawn_file_actions_t actions{};
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-#if defined(__APPLE__) || (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
-    if (!options.working_directory.empty()) {
-        posix_spawn_file_actions_addchdir_np(&actions, options.working_directory.c_str());
-    }
-#endif
-    if (options.capture_stdout) {
-        posix_spawn_file_actions_adddup2(&actions, stdout_write.get(), STDOUT_FILENO);
-    } else {
-        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    }
-    if (options.capture_stderr) {
-        posix_spawn_file_actions_adddup2(&actions, stderr_write.get(), STDERR_FILENO);
-    } else {
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    }
-
     const std::string exe_utf8 = executable.native();
     std::vector<std::string> argv_storage;
     argv_storage.reserve(args.size() + 1);
@@ -631,16 +829,53 @@ BAASProcessResult BAASSystemUtil::run_process(
 
     pid_t pid = -1;
     const bool has_slash = exe_utf8.find('/') != std::string::npos;
-    const int spawn_rc = has_slash
-                                 ? ::posix_spawn(&pid, exe_utf8.c_str(), &actions, nullptr, argv_ptrs.data(), environ)
-                                 : ::posix_spawnp(&pid, exe_utf8.c_str(), &actions, nullptr, argv_ptrs.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
+    int spawn_rc = 0;
+
+#if BAAS_HAS_POSIX_SPAWN
+    const bool can_use_posix_spawn =
+            options.working_directory.empty() || static_cast<bool>(BAAS_HAS_POSIX_SPAWN_CHDIR);
+    if (can_use_posix_spawn) {
+        posix_spawn_file_actions_t actions{};
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+#if BAAS_HAS_POSIX_SPAWN_CHDIR
+        if (!options.working_directory.empty()) {
+            posix_spawn_file_actions_addchdir_np(&actions, options.working_directory.c_str());
+        }
+#endif
+        if (options.capture_stdout) {
+            posix_spawn_file_actions_adddup2(&actions, stdout_write.get(), STDOUT_FILENO);
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (options.capture_stderr) {
+            posix_spawn_file_actions_adddup2(&actions, stderr_write.get(), STDERR_FILENO);
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        spawn_rc = has_slash
+                           ? ::posix_spawn(&pid, exe_utf8.c_str(), &actions, nullptr, argv_ptrs.data(), environ)
+                           : ::posix_spawnp(&pid, exe_utf8.c_str(), &actions, nullptr, argv_ptrs.data(), environ);
+        posix_spawn_file_actions_destroy(&actions);
+    } else
+#endif
+    {
+        spawn_rc = spawn_via_fork_exec(
+                exe_utf8,
+                has_slash,
+                argv_ptrs.data(),
+                options.working_directory,
+                options.capture_stdout ? stdout_write.get() : -1,
+                options.capture_stderr ? stderr_write.get() : -1,
+                pid
+        );
+    }
 
     stdout_write.reset();
     stderr_write.reset();
 
     if (spawn_rc != 0) {
-        result.error_message = std::string("posix_spawn failed: ") + std::strerror(spawn_rc);
+        result.error_message = std::string("Process spawn failed: ") + std::strerror(spawn_rc);
         return result;
     }
 
@@ -682,7 +917,7 @@ BAASProcessResult BAASSystemUtil::run_process(
     };
 
     while (!child_exited || stdout_read.valid() || stderr_read.valid()) {
-        if (!child_exited && options.timeout_ms > 0) {
+        if (options.timeout_ms > 0) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start_time
             ).count();
@@ -690,9 +925,11 @@ BAASProcessResult BAASSystemUtil::run_process(
                 result.timed_out = true;
                 result.error_message =
                         "Process timed out after " + std::to_string(options.timeout_ms) + " ms";
-                ::kill(pid, SIGKILL);
-                (void)::waitpid(pid, &status, 0);
-                child_exited = true;
+                if (!child_exited) {
+                    ::kill(pid, SIGKILL);
+                    (void)::waitpid(pid, &status, 0);
+                    child_exited = true;
+                }
                 break;
             }
         }

@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -49,6 +48,8 @@ namespace {
 
 constexpr std::uint8_t kLevelOff = static_cast<std::uint8_t>(BAASLogLevel::OFF);
 
+std::atomic<bool> g_registry_destroyed{false};
+
 struct LogRuntimeState {
     std::shared_ptr<spdlog::details::thread_pool> thread_pool;
     std::shared_ptr<spdlog::async_logger> async_logger;
@@ -59,17 +60,57 @@ struct LogRuntimeState {
     BAASLogClockFn clock_fn;
     BAASLogLevel default_level = BAASLogLevel::INFO;
     bool initialized = false;
+
+    ~LogRuntimeState() noexcept
+    {
+        try {
+            if (fence_sink) {
+                fence_sink->mark_shutdown();
+            }
+            if (async_logger) {
+                async_logger->flush();
+            }
+            // Destroy thread pool first so the single worker drains and joins before sinks close.
+            thread_pool.reset();
+            async_logger.reset();
+            file_sink.reset();
+            stderr_sink.reset();
+            ring_sink.reset();
+            fence_sink.reset();
+        } catch (...) {
+        }
+    }
 };
 
 struct LogRegistry {
-    // Stable deque storage ensures BAASLogTargetNode addresses remain valid across init/shutdown cycles.
+    // Nodes are shared_ptr-owned so static BAASModuleLogger handles never dangle during teardown.
     std::mutex mutex;
-    std::deque<BAASLogTargetNode> nodes;
-    std::unordered_map<std::string, BAASLogTargetNode*> by_target;
+    std::unordered_map<std::string, std::shared_ptr<BAASLogTargetNode>> by_target;
     std::map<std::string, BAASLogLevel> filters;
 
     std::shared_mutex runtime_mutex;
     std::shared_ptr<LogRuntimeState> runtime;
+
+    ~LogRegistry() noexcept
+    {
+        g_registry_destroyed.store(true, std::memory_order_release);
+        std::shared_ptr<LogRuntimeState> old_state;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            filters.clear();
+            for (auto& [name, node] : by_target) {
+                if (node) {
+                    node->level.store(kLevelOff, std::memory_order_relaxed);
+                }
+            }
+            std::unique_lock<std::shared_mutex> wlock(runtime_mutex);
+            old_state = std::move(runtime);
+        }
+        if (old_state && old_state->fence_sink) {
+            old_state->fence_sink->mark_shutdown();
+        }
+        old_state.reset();
+    }
 };
 
 LogRegistry& log_registry()
@@ -124,10 +165,13 @@ void refresh_all_target_levels_locked(
         BAASLogLevel default_level
 ) noexcept
 {
-    for (BAASLogTargetNode& node : reg.nodes) {
+    for (auto& [name, node] : reg.by_target) {
+        if (!node) {
+            continue;
+        }
         const BAASLogLevel lvl =
-                resolve_target_level_locked(reg, node.target, initialized, default_level);
-        node.level.store(static_cast<std::uint8_t>(lvl), std::memory_order_relaxed);
+                resolve_target_level_locked(reg, node->target, initialized, default_level);
+        node->level.store(static_cast<std::uint8_t>(lvl), std::memory_order_relaxed);
     }
 }
 
@@ -357,7 +401,7 @@ bool BAASLogThrottleState::try_acquire(
 
     std::int64_t prev = last_emit_ms.load(std::memory_order_relaxed);
     for (;;) {
-        const bool first_emit = (prev == std::numeric_limits<std::int64_t>::min());
+        const bool first_emit = (prev == (std::numeric_limits<std::int64_t>::min)());
         if (!first_emit && (now_ms - prev) < min_interval) {
             suppressed.fetch_add(1, std::memory_order_relaxed);
             suppressed_out = 0;
@@ -376,12 +420,11 @@ bool BAASLogThrottleState::try_acquire(
 }
 
 BAASModuleLogger::BAASModuleLogger(
-        const std::atomic<std::uint8_t>* level_ptr,
-        const BAASLogTargetNode* node,
+        std::shared_ptr<const BAASLogTargetNode> node,
         std::shared_ptr<const BAASLogBoundContext> bound
 ) noexcept
-    : level_ptr_(level_ptr),
-      node_(node),
+    : level_ptr_(node ? &node->level : nullptr),
+      node_(std::move(node)),
       bound_(std::move(bound))
 {
 }
@@ -418,7 +461,7 @@ BAASModuleLogger BAASModuleLogger::with_raw(
         owned.bool_val = fields[i].bool_val;
         next->fields.push_back(std::move(owned));
     }
-    return BAASModuleLogger(level_ptr_, node_, std::move(next));
+    return BAASModuleLogger(node_, std::move(next));
 }
 
 void BAASModuleLogger::emit_raw(
@@ -428,16 +471,13 @@ void BAASModuleLogger::emit_raw(
         std::size_t field_count
 ) const noexcept
 {
-    if (!should_log(level)) {
+    if (!should_log(level) || g_registry_destroyed.load(std::memory_order_acquire)) {
         return;
     }
     try {
         LogRegistry& reg = log_registry();
-        std::shared_ptr<LogRuntimeState> state;
-        {
-            std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-            state = reg.runtime;
-        }
+        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+        const auto& state = reg.runtime;
         if (!state || !state->initialized || !state->async_logger) {
             return;
         }
@@ -448,19 +488,19 @@ void BAASModuleLogger::emit_raw(
 
         const std::string_view target_sv = target();
         const auto target_len = static_cast<std::uint16_t>(
-                std::min<std::size_t>(target_sv.size(), std::numeric_limits<std::uint16_t>::max())
+                std::min<std::size_t>(target_sv.size(), (std::numeric_limits<std::uint16_t>::max)())
         );
         writer.write_pod(target_len);
         writer.write_bytes(target_sv.data(), target_len);
 
         const auto event_len = static_cast<std::uint16_t>(
-                std::min<std::size_t>(event.size(), std::numeric_limits<std::uint16_t>::max())
+                std::min<std::size_t>(event.size(), (std::numeric_limits<std::uint16_t>::max)())
         );
         writer.write_pod(event_len);
         writer.write_bytes(event.data(), event_len);
 
         const std::size_t bound_count = bound_ ? bound_->fields.size() : 0U;
-        const std::size_t max_fields = std::numeric_limits<std::uint16_t>::max();
+        const std::size_t max_fields = (std::numeric_limits<std::uint16_t>::max)();
         const std::size_t total_fields = std::min<std::size_t>(bound_count + field_count, max_fields);
         writer.write_pod(static_cast<std::uint16_t>(total_fields));
 
@@ -495,17 +535,19 @@ void BAASModuleLogger::emit_raw(
 
 BAASModuleLogger baas_get_logger(std::string_view target)
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return BAASModuleLogger{};
+    }
     LogRegistry& reg = log_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     const std::string key(target);
     auto it = reg.by_target.find(key);
-    if (it != reg.by_target.end()) {
-        return BAASModuleLogger(&it->second->level, it->second, nullptr);
+    if (it != reg.by_target.end() && it->second) {
+        return BAASModuleLogger(it->second, nullptr);
     }
 
-    reg.nodes.emplace_back();
-    BAASLogTargetNode& node = reg.nodes.back();
-    node.target = key;
+    auto node = std::make_shared<BAASLogTargetNode>();
+    node->target = key;
 
     bool initialized = false;
     BAASLogLevel default_level = BAASLogLevel::OFF;
@@ -516,14 +558,17 @@ BAASModuleLogger baas_get_logger(std::string_view target)
             default_level = reg.runtime->default_level;
         }
     }
-    const BAASLogLevel eff = resolve_target_level_locked(reg, node.target, initialized, default_level);
-    node.level.store(static_cast<std::uint8_t>(eff), std::memory_order_relaxed);
-    reg.by_target.emplace(node.target, &node);
-    return BAASModuleLogger(&node.level, &node, nullptr);
+    const BAASLogLevel eff = resolve_target_level_locked(reg, node->target, initialized, default_level);
+    node->level.store(static_cast<std::uint8_t>(eff), std::memory_order_relaxed);
+    reg.by_target.emplace(node->target, node);
+    return BAASModuleLogger(std::move(node), nullptr);
 }
 
 void BAASLogSystem::init(const BAASLogConfig& config)
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     shutdown();
 
     const bool wants_file =
@@ -600,7 +645,16 @@ void BAASLogSystem::init(const BAASLogConfig& config)
         sinks.push_back(state->ring_sink);
     }
 
-    state->fence_sink = std::make_shared<BAASFlushFenceSink>();
+    std::weak_ptr<BAASDailyRotatingFileSink> weak_file = state->file_sink;
+    std::weak_ptr<BAASNonBlockingStderrSink> weak_stderr = state->stderr_sink;
+    state->fence_sink = std::make_shared<BAASFlushFenceSink>([weak_file, weak_stderr]() {
+        if (auto fs = weak_file.lock()) {
+            fs->flush();
+        }
+        if (auto ss = weak_stderr.lock()) {
+            ss->flush();
+        }
+    });
     state->fence_sink->set_level(spdlog::level::trace);
     sinks.push_back(state->fence_sink);
 
@@ -633,36 +687,37 @@ void BAASLogSystem::init(const BAASLogConfig& config)
 
 void BAASLogSystem::shutdown() noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     try {
         LogRegistry& reg = log_registry();
         std::shared_ptr<LogRuntimeState> old_state;
         {
             std::lock_guard<std::mutex> lock(reg.mutex);
             reg.filters.clear();
-            for (BAASLogTargetNode& node : reg.nodes) {
-                node.level.store(kLevelOff, std::memory_order_relaxed);
+            for (auto& [name, node] : reg.by_target) {
+                if (node) {
+                    node->level.store(kLevelOff, std::memory_order_relaxed);
+                }
             }
             std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
             old_state = std::move(reg.runtime);
         }
-        if (old_state) {
-            if (old_state->async_logger) {
-                old_state->async_logger->flush();
-            }
-            // Destroy thread pool first so the single worker drains and joins before sinks close.
-            old_state->thread_pool.reset();
-            old_state->async_logger.reset();
-            old_state->file_sink.reset();
-            old_state->stderr_sink.reset();
-            old_state->ring_sink.reset();
-            old_state->fence_sink.reset();
+        if (old_state && old_state->fence_sink) {
+            old_state->fence_sink->mark_shutdown();
         }
+        // Resetting old_state runs ~LogRuntimeState() once no flush() waiter holds it.
+        old_state.reset();
     } catch (...) {
     }
 }
 
 bool BAASLogSystem::is_initialized() noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return false;
+    }
     LogRegistry& reg = log_registry();
     std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
     return reg.runtime && reg.runtime->initialized;
@@ -673,6 +728,9 @@ void BAASLogSystem::set_level_filter(
         BAASLogLevel level
 )
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     LogRegistry& reg = log_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     reg.filters[std::string(target_prefix)] = level;
@@ -691,6 +749,9 @@ void BAASLogSystem::set_level_filter(
 
 void BAASLogSystem::clear_level_filters()
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     LogRegistry& reg = log_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     reg.filters.clear();
@@ -709,6 +770,9 @@ void BAASLogSystem::clear_level_filters()
 
 void BAASLogSystem::flush() noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     try {
         LogRegistry& reg = log_registry();
         std::shared_ptr<LogRuntimeState> state;
@@ -719,13 +783,26 @@ void BAASLogSystem::flush() noexcept
         if (!state || !state->initialized || !state->async_logger || !state->fence_sink) {
             return;
         }
-        const std::uint64_t target_epoch = state->fence_sink->current_epoch() + 1;
-        state->async_logger->flush();
-        for (int attempt = 0; attempt < 40; ++attempt) {
-            if (state->fence_sink->wait_for_epoch(target_epoch, std::chrono::milliseconds(50))) {
+        const auto logger = state->async_logger;
+        const auto fence = state->fence_sink;
+        std::uint64_t target_epoch = 0;
+        {
+            std::lock_guard<std::mutex> post_lock(fence->post_mutex());
+            if (fence->is_shutdown()) {
                 return;
             }
-            state->async_logger->flush();
+            target_epoch = fence->allocate_epoch();
+            logger->flush();
+        }
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (fence->wait_for_epoch(target_epoch, std::chrono::milliseconds(5))) {
+                return;
+            }
+            if (fence->is_shutdown()) {
+                return;
+            }
+            fence->request_inline_flush(target_epoch);
+            logger->flush();
         }
     } catch (...) {
     }
@@ -733,6 +810,9 @@ void BAASLogSystem::flush() noexcept
 
 bool BAASLogSystem::emergency_flush_to(const std::filesystem::path& output_path) noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return false;
+    }
     try {
         LogRegistry& reg = log_registry();
         std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex, std::try_to_lock);
@@ -747,6 +827,9 @@ bool BAASLogSystem::emergency_flush_to(const std::filesystem::path& output_path)
 
 std::filesystem::path BAASLogSystem::current_log_file()
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return {};
+    }
     LogRegistry& reg = log_registry();
     std::shared_ptr<BAASDailyRotatingFileSink> sink;
     {
@@ -760,6 +843,9 @@ std::filesystem::path BAASLogSystem::current_log_file()
 
 std::uint64_t BAASLogSystem::stderr_dropped_count() noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return 0;
+    }
     LogRegistry& reg = log_registry();
     std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
     if (!reg.runtime || !reg.runtime->stderr_sink) {
@@ -770,6 +856,9 @@ std::uint64_t BAASLogSystem::stderr_dropped_count() noexcept
 
 std::size_t BAASLogSystem::queue_overrun_count() noexcept
 {
+    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+        return 0;
+    }
     LogRegistry& reg = log_registry();
     std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
     if (!reg.runtime || !reg.runtime->thread_pool) {

@@ -49,6 +49,10 @@
 
 #include "utils/BAASTextUtil.h"
 
+namespace baas_test {
+void verify_win32_macro_pollution_immunity();
+} // namespace baas_test
+
 namespace {
 
 const auto kStaticPreInitLog = baas::baas_get_logger("static.preinit");
@@ -896,6 +900,64 @@ void test_redaction_and_ringbuffer_emergency_flush()
             "Ringbuffer must retain exact sliding window 88..599");
 }
 
+void test_concurrent_log_flush_shutdown_init_stress()
+{
+    ScopedTempDir tmp("baas_log_lifecycle_stress");
+    std::atomic<bool> stop_workers{false};
+    std::atomic<int> worker_errors{0};
+
+    const auto log_a = baas::baas_get_logger("stress.alpha");
+    const auto log_b = baas::baas_get_logger("stress.beta");
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            try {
+                int i = 0;
+                while (!stop_workers.load(std::memory_order_relaxed)) {
+                    BAAS_LOG_INFO(log_a, "stress.msg", "t", t, "i", i++);
+                    BAAS_LOG_WARN(log_b, "stress.warn", "t", t, "i", i);
+                }
+            } catch (...) {
+                worker_errors.fetch_add(1);
+            }
+        });
+    }
+    for (int f = 0; f < 2; ++f) {
+        workers.emplace_back([&]() {
+            try {
+                while (!stop_workers.load(std::memory_order_relaxed)) {
+                    baas::BAASLogSystem::flush();
+                }
+            } catch (...) {
+                worker_errors.fetch_add(1);
+            }
+        });
+    }
+
+    for (int round = 0; round < 12; ++round) {
+        baas::BAASLogConfig cfg;
+        cfg.mode = (round % 2 == 0) ? baas::BAASLogMode::FILE_ONLY : baas::BAASLogMode::NULL_SINK;
+        cfg.log_dir = tmp.path() / ("round_" + std::to_string(round));
+        cfg.default_level = baas::BAASLogLevel::INFO;
+        cfg.role = (round == 0) ? std::string("bad\xFF" "role") : std::string("stress");
+        cfg.config_id = (round == 0) ? std::string("bad\xFE" "cfg") : std::string("c0");
+        baas::BAASLogSystem::init(cfg);
+        baas::BAASLogSystem::set_level_filter("stress.alpha", baas::BAASLogLevel::DEBUG);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        baas::BAASLogSystem::flush();
+        baas::BAASLogSystem::shutdown();
+    }
+
+    stop_workers.store(true, std::memory_order_relaxed);
+    for (auto& w : workers) {
+        w.join();
+    }
+    REQUIRE(worker_errors.load() == 0,
+            "Concurrent log + flush + init/shutdown stress must have zero errors or crashes");
+    baas_test::verify_win32_macro_pollution_immunity();
+}
+
 } // namespace
 
 int main()
@@ -910,6 +972,7 @@ int main()
         test_retention_skips_locked_files();
         test_nonblocking_stderr_full_pipe_and_file_only_zero_stderr();
         test_redaction_and_ringbuffer_emergency_flush();
+        test_concurrent_log_flush_shutdown_init_stress();
         baas::BAASLogSystem::shutdown();
         std::cout << "BAASLoggingTest PASSED all checks.\n";
         return 0;

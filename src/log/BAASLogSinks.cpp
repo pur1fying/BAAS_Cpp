@@ -42,9 +42,10 @@ std::tm to_local_tm(std::time_t t) noexcept
 
 std::string sanitize_filename_token(std::string_view token)
 {
+    const std::string valid_utf8 = BAASTextUtil::sanitize_utf8(token);
     std::string out;
-    out.reserve(token.size());
-    for (const char ch : token) {
+    out.reserve(valid_utf8.size());
+    for (const char ch : valid_utf8) {
         const auto byte = static_cast<unsigned char>(ch);
         if (byte < 0x20u || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
             ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
@@ -157,22 +158,21 @@ bool is_log_file_candidate(const std::filesystem::path& path)
 bool try_remove_unlocked_log_file(const std::filesystem::path& path) noexcept
 {
 #ifdef _WIN32
-    // Verify exclusive access before unlinking so active peer-process files are skipped safely.
-    HANDLE probe = CreateFileW(
+    // Atomically mark for removal under exclusive share mode so locked peer files are skipped cleanly.
+    HANDLE handle = CreateFileW(
             path.c_str(),
             DELETE,
             0,
             nullptr,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
             nullptr
     );
-    if (probe == INVALID_HANDLE_VALUE) {
+    if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }
-    CloseHandle(probe);
-    std::error_code ec;
-    return std::filesystem::remove(path, ec) && !ec;
+    CloseHandle(handle);
+    return true;
 #else
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -605,15 +605,38 @@ bool BAASRingBufferSink::try_emergency_flush_to(const std::filesystem::path& out
     }
 }
 
+BAASFlushFenceSink::BAASFlushFenceSink(std::function<void()> flush_peers)
+    : flush_peers_(std::move(flush_peers))
+{
+}
+
 void BAASFlushFenceSink::log(const spdlog::details::log_msg&)
 {
+    const std::uint64_t target = inline_flush_target_.exchange(0, std::memory_order_acq_rel);
+    if (target == 0) {
+        return;
+    }
+    if (flush_peers_) {
+        flush_peers_();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (completed_epoch_ < target) {
+            completed_epoch_ = target;
+        }
+    }
+    cv_.notify_all();
 }
 
 void BAASFlushFenceSink::flush()
 {
+    const std::uint64_t target = inline_flush_target_.exchange(0, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++completed_epoch_;
+        if (completed_epoch_ < target) {
+            completed_epoch_ = target;
+        }
     }
     cv_.notify_all();
 }
@@ -626,10 +649,35 @@ void BAASFlushFenceSink::set_formatter(std::unique_ptr<spdlog::formatter>)
 {
 }
 
-std::uint64_t BAASFlushFenceSink::current_epoch() const noexcept
+std::uint64_t BAASFlushFenceSink::allocate_epoch() noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return completed_epoch_;
+    return ++requested_epoch_;
+}
+
+void BAASFlushFenceSink::request_inline_flush(std::uint64_t target_epoch) noexcept
+{
+    std::uint64_t cur = inline_flush_target_.load(std::memory_order_relaxed);
+    while (cur < target_epoch &&
+           !inline_flush_target_.compare_exchange_weak(
+                   cur, target_epoch, std::memory_order_release, std::memory_order_relaxed
+           )) {
+    }
+}
+
+void BAASFlushFenceSink::mark_shutdown() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shutdown_ = true;
+    }
+    cv_.notify_all();
+}
+
+bool BAASFlushFenceSink::is_shutdown() const noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return shutdown_;
 }
 
 bool BAASFlushFenceSink::wait_for_epoch(
@@ -638,7 +686,9 @@ bool BAASFlushFenceSink::wait_for_epoch(
 ) noexcept
 {
     std::unique_lock<std::mutex> lock(mutex_);
-    return cv_.wait_for(lock, timeout, [&]() { return completed_epoch_ >= target_epoch; });
+    return cv_.wait_for(lock, timeout, [&]() {
+        return shutdown_ || completed_epoch_ >= target_epoch;
+    });
 }
 
 std::size_t baas_sweep_log_retention(

@@ -66,6 +66,7 @@ _baas_register_strict_infra_test(
         BAASLoggingTest.cpp
         BAAS::Logging
 )
+target_sources(BAASLoggingTest PRIVATE BAASLoggingWinMacroCheck.cpp)
 
 _baas_register_strict_infra_test(
         BAASSystemUtilTest

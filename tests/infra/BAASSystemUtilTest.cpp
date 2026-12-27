@@ -10,6 +10,8 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <atomic>
@@ -159,6 +161,49 @@ int run_child_mode(const std::vector<std::string>& args)
         std::cout << baas::BAASTextUtil::path_to_utf8(std::filesystem::current_path()) << '\n';
         return 0;
     }
+    if (mode == "--child-run-uncaptured") {
+        const std::filesystem::path self_exe = current_executable_path(args[0].c_str());
+        baas::BAASProcessOptions opts;
+        opts.capture_stdout = false;
+        opts.capture_stderr = false;
+        const auto res = baas::BAASSystemUtil::run_process(
+                self_exe, {"--child-echo", "MUST_NOT_LEAK_TO_PARENT"}, opts
+        );
+        return res.ok() ? 0 : 11;
+    }
+    if (mode == "--child-spawn-sleeper") {
+        // Spawn a grandchild inheriting our stdout/stderr pipes, then exit immediately.
+        const std::filesystem::path self_exe = current_executable_path(args[0].c_str());
+#ifdef _WIN32
+        std::wstring cmd = baas::BAASSystemUtil::quote_windows_arg(self_exe.wstring()) +
+                           L" --child-sleep 10000";
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(
+                    self_exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                    nullptr, nullptr, &si, &pi
+            )) {
+            return 12;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
+#else
+        const pid_t gp = ::fork();
+        if (gp == 0) {
+            std::string exe = self_exe.native();
+            std::string arg1 = "--child-sleep";
+            std::string arg2 = "10000";
+            char* argv_child[] = {exe.data(), arg1.data(), arg2.data(), nullptr};
+            ::execv(exe.c_str(), argv_child);
+            ::_exit(127);
+        }
+        return gp > 0 ? 0 : 12;
+#endif
+    }
     return 99;
 }
 
@@ -278,6 +323,28 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
         );
         REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
                 "Non-existent executable must return launched=false with error message");
+    }
+
+    // Uncaptured child (capture_stdout=false, capture_stderr=false) must leak 0 bytes to parent streams.
+    {
+        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-run-uncaptured"});
+        REQUIRE(res.ok(), "Uncaptured wrapper child must exit 0");
+        REQUIRE(res.stdout_text.empty() && res.stderr_text.empty(),
+                "Uncaptured child must redirect stdout/stderr to NUL and leak 0 bytes to parent");
+    }
+
+    // Grandchild holding pipe write ends open after direct child exits must respect timeout_ms.
+    {
+        baas::BAASProcessOptions opts;
+        opts.timeout_ms = 250;
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-spawn-sleeper"}, opts);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start
+        ).count();
+        REQUIRE(res.launched && res.timed_out && !res.ok(),
+                "Grandchild holding pipe open past timeout_ms must trigger clean timeout");
+        REQUIRE(elapsed_ms < 2500, "Grandchild pipe timeout must not hang");
     }
 }
 
