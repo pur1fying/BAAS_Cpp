@@ -1,4 +1,8 @@
-# BAAS 批量多 Agent 自动标注流水线（Antigravity `run_workflow`）
+# BAAS 批量多 Agent 自动标注流水线（Antigravity `run_workflow` & `M4 Swarm`）
+
+> **推荐高吞吐生产流水线（`20×–60×` 提效，`OPT-01..21`）**：
+> - 若需对大批量 30fps 新战斗视频或历史/Legacy 数据执行高速多 Agent 标注（单路 `6,000–14,800 帧/小时`，含 `OPT-20` 宽武器枪管留白与 `OPT-21` 低流量阅后即焚轮换/无状态 API 批处理），请直接使用 [`./m4_swarm/README.md`](./m4_swarm/README.md) 与开箱即用交付提示词 [`./m4_swarm/HANDOFF_PROMPT.md`](./m4_swarm/HANDOFF_PROMPT.md)。
+> - 下方保留原有的逐帧 `run_workflow` 审计流水线（`batch_annotate_workflow.py` / `batch_pipeline_helper.py`）用于小规模单帧精审参考。
 
 本目录提供一套基于 Antigravity `run_workflow` 原语与离线确定性 CLI 助手的可复用批量标注流水线，用于对 `Pur1fy/BAAS-Dataset` 战斗录制样本进行分层视觉复核、独立盲审与单点安全合入。
 
