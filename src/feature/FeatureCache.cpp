@@ -60,12 +60,6 @@ void FeatureCache::set_screenshot(const cv::Mat& screenshot)
     set_frame(ScreenshotFrame::from_mat(screenshot));
 }
 
-cv::Mat FeatureCache::screenshot() const
-{
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return context_.frame.native();
-}
-
 cv::Mat FeatureCache::screenshot_clone() const
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);

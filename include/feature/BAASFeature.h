@@ -1,9 +1,12 @@
 #ifndef BAAS_CPP_FEATURE_BAASFEATURE_H_
 #define BAAS_CPP_FEATURE_BAASFEATURE_H_
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -24,17 +27,25 @@ public:
 
     static std::vector<std::string> get_feature_list();
 
-    [[nodiscard]] static inline bool contains(const std::string& feature_name) noexcept
-    {
-        return features.find(feature_name) != features.end();
-    }
+    [[nodiscard]] static bool contains(const std::string& feature_name);
+
+    [[nodiscard]] static std::uint64_t generation() noexcept;
 
 private:
-    static void validate_references();
+    using FeatureMap = std::map<std::string, std::unique_ptr<BaseFeature>>;
 
-    static int load_from_json(const std::filesystem::path& json_path);
+    static void validate_references(FeatureMap& staged);
 
-    static std::map<std::string, std::unique_ptr<BaseFeature>> features;
+    static void validate_acyclic(const FeatureMap& staged);
+
+    static int load_from_json(
+            const std::filesystem::path& json_path,
+            FeatureMap& staged
+    );
+
+    static FeatureMap features;
+    static std::shared_mutex features_mutex_;
+    static std::atomic<std::uint64_t> registry_generation_;
 };
 
 class BAASFeatureError : public BAASException {

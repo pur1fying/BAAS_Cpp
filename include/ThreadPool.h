@@ -1,72 +1,66 @@
 #ifndef BAAS_CPP_THREADPOOL_H_
 #define BAAS_CPP_THREADPOOL_H_
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "SafeQueue.h"
+#include "BAASExceptions.h"
 
 BAAS_NAMESPACE_BEGIN
 
 class ThreadPool {
 private:
-    class ThreadWorker {
-    private:
-        int m_id;
-        ThreadPool* m_pool;
-
-    public:
-        ThreadWorker(
-                ThreadPool* pool,
-                int id
-        )
-            : m_id(id),
-              m_pool(pool)
-        {
-            (void)m_id;
-        }
-
-        void operator()()
-        {
-            while (true) {
-                std::function<void()> func;
-                {
-                    std::unique_lock<std::mutex> lock(m_pool->m_conditional_mutex);
-                    m_pool->m_conditional_lock.wait(lock, [this]() {
-                        return m_pool->m_shutdown.load() || !m_pool->m_queue.empty();
-                    });
-                    if (!m_pool->m_queue.pop(func)) {
-                        if (m_pool->m_shutdown.load()) {
-                            return;
-                        }
-                        continue;
+    void worker_loop()
+    {
+        while (true) {
+            std::function<void()> func;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [this]() {
+                    return m_shutdown || !m_queue.empty();
+                });
+                if (m_queue.empty()) {
+                    if (m_shutdown) {
+                        return;
                     }
+                    continue;
                 }
-                func();
+                func = std::move(m_queue.front());
+                m_queue.pop();
             }
+            func();
         }
-    };
+    }
 
-    std::atomic<bool> m_shutdown{false};
-    SafeQueue<std::function<void()>> m_queue;
+    bool m_shutdown = false;
+    std::queue<std::function<void()>> m_queue;
     std::vector<std::thread> m_threads;
-    std::mutex m_conditional_mutex;
-    std::condition_variable m_conditional_lock;
+    std::mutex m_mutex;
+    std::mutex m_shutdown_mutex;
+    std::condition_variable m_cv;
 
 public:
     explicit ThreadPool(int n_threads)
-        : m_shutdown(false),
-          m_threads(static_cast<std::size_t>(n_threads > 0 ? n_threads : 0))
     {
+        const std::size_t count = n_threads > 0 ? static_cast<std::size_t>(n_threads) : std::size_t{1};
+        m_threads.reserve(count);
+        try {
+            for (std::size_t i = 0; i < count; ++i) {
+                m_threads.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
+        }
     }
 
     ~ThreadPool()
@@ -79,26 +73,26 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
     ThreadPool& operator=(ThreadPool&&) = delete;
 
-    void init()
+    // Workers are started eagerly in the constructor; retained as an idempotent no-op for legacy callers.
+    void init() noexcept
     {
-        for (std::size_t i = 0; i < m_threads.size(); ++i) {
-            m_threads[i] = std::thread(ThreadWorker(this, static_cast<int>(i)));
-        }
     }
 
     void shutdown()
     {
+        std::lock_guard<std::mutex> shutdown_lock(m_shutdown_mutex);
         {
-            std::lock_guard<std::mutex> lock(m_conditional_mutex);
-            m_shutdown.store(true);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_shutdown = true;
         }
-        m_conditional_lock.notify_all();
+        m_cv.notify_all();
 
-        for (std::size_t i = 0; i < m_threads.size(); ++i) {
-            if (m_threads[i].joinable()) {
-                m_threads[i].join();
+        for (auto& worker : m_threads) {
+            if (worker.joinable()) {
+                worker.join();
             }
         }
+        m_threads.clear();
     }
 
     template <typename F, typename... Args>
@@ -140,10 +134,13 @@ public:
         };
 
         {
-            std::lock_guard<std::mutex> lock(m_conditional_mutex);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_shutdown) {
+                throw RuntimeError("Cannot submit task to a shut down ThreadPool.");
+            }
             m_queue.push(std::move(wrapper_func));
         }
-        m_conditional_lock.notify_one();
+        m_cv.notify_one();
 
         return future;
     }

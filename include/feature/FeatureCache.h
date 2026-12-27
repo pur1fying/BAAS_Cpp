@@ -38,8 +38,6 @@ public:
 
     void set_screenshot(const cv::Mat& screenshot);
 
-    [[nodiscard]] cv::Mat screenshot() const;
-
     [[nodiscard]] cv::Mat screenshot_clone() const;
 
     [[nodiscard]] FeatureContext context(bool show_log) const;

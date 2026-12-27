@@ -6,7 +6,6 @@
 #include <regex>
 
 #include "BAASExceptions.h"
-#include "BAASImageResource.h"
 #include "config/BAASStaticConfig.h"
 #include "config/GameServer.h"
 #include "device/BAASAdbUtils.h"
@@ -54,9 +53,6 @@ void BAASConnection::init_session()
     set_activity();
     set_language();
     resolved_.serial = serial;
-    if (resource != nullptr) {
-        resource->load(resolved_.server, resolved_.language);
-    }
     check_mumu_app_keep_alive();
 }
 

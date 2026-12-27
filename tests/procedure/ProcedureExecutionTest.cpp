@@ -7,6 +7,8 @@
 #error "Procedure headers must never transitively include BAAS.h!"
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -17,11 +19,13 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "RuntimePaths.h"
+#include "feature/BAASFeature.h"
 #include "log/BAASLogSystem.h"
 #include "utils/BAASRandomUtil.h"
 
@@ -411,21 +415,159 @@ void test_baas_procedure_registry_loads_procedure_type_from_entry()
     std::filesystem::remove_all(scratch, ec);
 }
 
+std::filesystem::path find_repo_root(const char* argv0)
+{
+    std::vector<std::filesystem::path> starts;
+    starts.push_back(std::filesystem::current_path());
+    if (argv0 != nullptr && *argv0 != '\0') {
+        std::error_code ec;
+        const auto exe = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && exe.has_parent_path()) {
+            starts.push_back(exe.parent_path());
+        }
+    }
+    for (const auto& base : starts) {
+        std::filesystem::path cur = base;
+        for (int depth = 0; depth < 8; ++depth) {
+            if (std::filesystem::is_regular_file(cur / "apps" / "BAAS" / "resource" / "procedure" / "common.json") &&
+                std::filesystem::is_regular_file(cur / "apps" / "BAAS" / "resource" / "procedure" / "fight.json") &&
+                std::filesystem::is_directory(cur / "apps" / "BAAS" / "resource" / "feature")) {
+                return cur;
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) {
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return {};
+}
+
+void test_procedure_feature_reference_validation_and_repo_jsons(const char* argv0)
+{
+    const auto prev_paths = baas::runtime_paths();
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto scratch = std::filesystem::temp_directory_path() /
+                         ("baas_proc_val_test_" + std::to_string(stamp) + "_" +
+                          std::to_string(baas::BAASRandomUtil::genRandInt(1000, 999999)));
+    std::filesystem::create_directories(scratch / "resource" / "feature");
+    std::filesystem::create_directories(scratch / "resource" / "procedure");
+
+    // 1. Missing end & possible feature references are reported by validate_feature_references().
+    {
+        baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(scratch));
+        {
+            std::ofstream out(scratch / "resource" / "feature" / "feats.json");
+            out << json{
+                {"known_end", json::object()},
+                {"known_possible", json::object()}
+            };
+        }
+        {
+            std::ofstream out(scratch / "resource" / "procedure" / "procs.json");
+            out << json{
+                {"valid_proc", {
+                    {"procedure_type", 0},
+                    {"ends", "known_end"},
+                    {"possibles", json::array({json::array({"known_possible", 10, 20})})}
+                }},
+                {"broken_proc", {
+                    {"procedure_type", 0},
+                    {"ends", json::array({"known_end", "missing_end_feat"})},
+                    {"possibles", json::array({
+                        json::array({"known_possible", 10, 20}),
+                        json::array({"missing_possible_feat", 30, 40})
+                    })}
+                }}
+            };
+        }
+
+        baas::BAASFeature::load();
+        BAASProcedure::load();
+
+        const auto missing = BAASProcedure::validate_feature_references();
+        require(missing.size() == 2, "validate_feature_references must detect exactly 2 missing features");
+        require(
+                std::find(missing.begin(), missing.end(),
+                        std::pair<std::string, std::string>{"broken_proc", "missing_end_feat"}) != missing.end(),
+                "validate_feature_references must report missing_end_feat"
+        );
+        require(
+                std::find(missing.begin(), missing.end(),
+                        std::pair<std::string, std::string>{"broken_proc", "missing_possible_feat"}) != missing.end(),
+                "validate_feature_references must report missing_possible_feat"
+        );
+    }
+
+    // 2. Real repo apps/BAAS/resource/{feature,procedure} must have zero missing feature refs
+    //    and zero obsolete duplicate procedures in common.json.
+    const std::filesystem::path repo_root = find_repo_root(argv0);
+    require(!repo_root.empty(), "failed to locate BAAS_Cpp repo root");
+    {
+        baas::RuntimePaths paths = baas::RuntimePaths::from_project_dir(repo_root / "apps" / "BAAS");
+        baas::apply_runtime_paths(paths);
+        baas::BAASFeature::load();
+        BAASProcedure::load();
+
+        const auto missing = BAASProcedure::validate_feature_references();
+        require(missing.empty(), "Production procedure JSONs must have zero missing feature references");
+        require(BAASProcedure::contains("UI-FROM_PAGE_formation_TO_PAGE_fighting"),
+                "common.json must retain UI-FROM_PAGE_formation_TO_PAGE_fighting");
+        require(BAASProcedure::contains("UI-GO-TO_fight_pause_page") &&
+                BAASProcedure::contains("fight_execute_restart") &&
+                BAASProcedure::contains("fight_confirm_skip_animation"),
+                "fight.json procedures must be loaded");
+        require(!BAASProcedure::contains("UI-GO-TO_PAGE_fight-pause") &&
+                !BAASProcedure::contains("fight_confirm_restart"),
+                "common.json obsolete duplicate procedures must be removed");
+
+        // Concurrent BAASProcedure reads across 6 threads.
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> readers;
+        readers.reserve(6);
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&]() {
+                for (int iter = 0; iter < 100; ++iter) {
+                    if (!BAASProcedure::contains("fight_execute_restart") ||
+                        BAASProcedure::get_procedure("fight_execute_restart").get_name() != "fight_execute_restart" ||
+                        BAASProcedure::get_procedure_list().empty() ||
+                        !BAASProcedure::validate_feature_references().empty()) {
+                        ok.store(false);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : readers) {
+            th.join();
+        }
+        require(ok.load(), "Concurrent BAASProcedure registry reads must be thread-safe");
+    }
+
+    BAASProcedure::clear();
+    baas::BAASFeature::clear();
+    baas::apply_runtime_paths(prev_paths);
+    std::error_code ec;
+    std::filesystem::remove_all(scratch, ec);
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
         test_end_match_and_click_progression();
         test_procedure_patch_overrides_and_const_reentrancy();
         test_ping_pong_limit_and_timeouts_and_cancellation();
         test_baas_procedure_registry_loads_procedure_type_from_entry();
+        test_procedure_feature_reference_validation_and_repo_jsons(argc > 0 ? argv[0] : nullptr);
 
         baas::BAASLogSystem::shutdown();
         std::cout << "ProcedureExecutionTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& ex) {
         BAASProcedure::clear();
+        baas::BAASFeature::clear();
         baas::BAASLogSystem::shutdown();
         std::cerr << "ProcedureExecutionTest FAILED: " << ex.what() << '\n';
         return 1;
