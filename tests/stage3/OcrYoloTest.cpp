@@ -332,6 +332,180 @@ void test_ctc_boundaries()
         }
         require_true(rejected, "invalid CTC shape or candidate must fail before reading scores");
     }
+
+    // Deterministic NaN / +Inf / -Inf argmax tests (MSVC vectorized std::max_element regression).
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // 1. Leading qNaN in 5-class row (exact Stage 2 audit P2-1 reproducer).
+    {
+        const std::vector<std::string> keys5{"#", "A", "B", "C", " "};
+        const std::vector<float> row_nan{qnan, 0.9f, 0.1f, 0.0f, 0.0f};
+        const auto res = baas::decode_ctc_scores(row_nan, 5, keys5, {});
+        require_true(
+                res.text == "A" && res.charScores.size() == 1 && res.charScores[0] == 0.9f,
+                "decode_ctc_scores must ignore leading qNaN and select finite peak"
+        );
+    }
+
+    // 2. Wide SIMD-path rows (65 classes: 4*16 + 1 tail) with NaN, +Inf, -Inf, negative finite, and all-non-finite.
+    {
+        constexpr std::size_t kWide = 65;
+        std::vector<std::string> wide_keys(kWide, "X");
+        wide_keys[0] = "#";
+        wide_keys[17] = "K";
+        wide_keys[64] = "Z";
+
+        std::vector<float> wide_scores(5 * kWide, ninf);
+        // Step 0: qNaN at 0, +Inf at 3, finite max 0.75 at 17, tie 0.75 at 40 -> must pick first index 17 ("K").
+        wide_scores[0] = qnan;
+        wide_scores[3] = pinf;
+        wide_scores[17] = 0.75f;
+        wide_scores[40] = 0.75f;
+        // Step 1: all non-finite (mix of qNaN, +Inf, -Inf) -> blank (0), resets previous.
+        for (std::size_t c = 0; c < kWide; ++c) {
+            wide_scores[kWide + c] = (c % 3 == 0) ? qnan : ((c % 3 == 1) ? pinf : ninf);
+        }
+        // Step 2: negative finite peak in scalar tail (index 64) amid qNaN/+Inf/-Inf -> picks "Z".
+        wide_scores[2 * kWide + 0] = qnan;
+        wide_scores[2 * kWide + 10] = pinf;
+        wide_scores[2 * kWide + 20] = -10.0f;
+        wide_scores[2 * kWide + 64] = -2.5f;
+        // Step 3: exact duplicate "Z" -> collapsed by CTC.
+        wide_scores[3 * kWide + 64] = -1.0f;
+        // Step 4: finite peak at 17 again -> emitted because Step 2 changed previous.
+        wide_scores[4 * kWide + 17] = 0.5f;
+
+        const auto wide_res = baas::decode_ctc_scores(wide_scores, kWide, wide_keys, {});
+        require_true(
+                wide_res.text == "KZK" &&
+                wide_res.charScores == std::vector<float>({0.75f, -2.5f, 0.5f}),
+                "SIMD decode_ctc_scores must handle NaN/+Inf/-Inf, ties, negative finite, and tail cleanly"
+        );
+        for (const float sc : wide_res.charScores) {
+            require_true(std::isfinite(sc), "decode_ctc_scores must never emit non-finite charScores");
+        }
+
+        // Candidate subset mode with NaN/+Inf/-Inf.
+        const std::array<std::size_t, 4> cands{0, 3, 17, 64};
+        const auto cand_res = baas::decode_ctc_scores(wide_scores, kWide, wide_keys, cands);
+        require_true(
+                cand_res.text == "KZK" &&
+                cand_res.charScores == std::vector<float>({0.75f, -2.5f, 0.5f}),
+                "candidate-mode decode_ctc_scores must ignore NaN/+Inf/-Inf and never emit non-finite scores"
+        );
+    }
+}
+
+void test_rotate_crop_image_equivalence_and_edge_cases()
+{
+    cv::Mat src(720, 1280, CV_8UC3);
+    cv::RNG rng(20261228);
+    rng.fill(src, cv::RNG::UNIFORM, 0, 256);
+    const cv::Mat src_snapshot = src.clone();
+
+    auto reference_rotate_crop = [](const cv::Mat& image_in, std::vector<cv::Point> points) -> cv::Mat {
+        cv::Mat image = image_in.clone();
+        const std::array<int, 4> xs = {points[0].x, points[1].x, points[2].x, points[3].x};
+        const std::array<int, 4> ys = {points[0].y, points[1].y, points[2].y, points[3].y};
+        const int left = *std::min_element(xs.begin(), xs.end());
+        const int right = *std::max_element(xs.begin(), xs.end());
+        const int top = *std::min_element(ys.begin(), ys.end());
+        const int bottom = *std::max_element(ys.begin(), ys.end());
+        cv::Mat imgCrop;
+        image(cv::Rect(left, top, right - left, bottom - top)).copyTo(imgCrop);
+        for (auto& pt : points) {
+            pt.x -= left;
+            pt.y -= top;
+        }
+        const double dx_w = static_cast<double>(points[0].x - points[1].x);
+        const double dy_w = static_cast<double>(points[0].y - points[1].y);
+        const double dx_h = static_cast<double>(points[0].x - points[3].x);
+        const double dy_h = static_cast<double>(points[0].y - points[3].y);
+        const int w = (std::max)(1, static_cast<int>(std::sqrt(dx_w * dx_w + dy_w * dy_w)));
+        const int h = (std::max)(1, static_cast<int>(std::sqrt(dx_h * dx_h + dy_h * dy_h)));
+        cv::Point2f ptsDst[4] = {
+                {0.0f, 0.0f},
+                {static_cast<float>(w), 0.0f},
+                {static_cast<float>(w), static_cast<float>(h)},
+                {0.0f, static_cast<float>(h)}
+        };
+        cv::Point2f ptsSrc[4] = {
+                {static_cast<float>(points[0].x), static_cast<float>(points[0].y)},
+                {static_cast<float>(points[1].x), static_cast<float>(points[1].y)},
+                {static_cast<float>(points[2].x), static_cast<float>(points[2].y)},
+                {static_cast<float>(points[3].x), static_cast<float>(points[3].y)}
+        };
+        const cv::Mat M = cv::getPerspectiveTransform(ptsSrc, ptsDst);
+        cv::Mat part;
+        cv::warpPerspective(imgCrop, part, M, cv::Size(w, h), cv::BORDER_REPLICATE);
+        if (static_cast<float>(part.rows) >= static_cast<float>(part.cols) * 1.5f) {
+            cv::Mat t;
+            cv::transpose(part, t);
+            cv::flip(t, t, 0);
+            return t;
+        }
+        return part;
+    };
+
+    // 1. Bit-exact equivalence on axis-aligned, rotated, portrait-transposed, edge-touching, and 1px-border boxes.
+    const std::vector<std::vector<cv::Point>> valid_boxes = {
+            {{420, 310}, {620, 310}, {620, 342}, {420, 342}},
+            {{420, 320}, {613, 268}, {621, 299}, {428, 351}},
+            {{100, 100}, {130, 100}, {130, 220}, {100, 220}}, // portrait -> transposed
+            {{0, 0}, {120, 0}, {120, 32}, {0, 32}},           // top-left edge
+            {{1180, 680}, {1280, 680}, {1280, 720}, {1180, 720}}, // bottom-right edge
+            {{500, 400}, {501, 400}, {501, 401}, {500, 401}}  // 1x1 tiny valid box
+    };
+    for (const auto& box : valid_boxes) {
+        const cv::Mat actual = baas::getRotateCropImage(src, box);
+        const cv::Mat expected = reference_rotate_crop(src, box);
+        require_true(
+                actual.size() == expected.size() && actual.type() == expected.type() &&
+                cv::norm(actual, expected, cv::NORM_INF) == 0.0,
+                "getRotateCropImage must be 100% bit-exact vs reference on valid boxes"
+        );
+    }
+
+    // 2. Clamped OOB and degenerate boxes must never crash or throw cv::Exception.
+    const std::vector<std::vector<cv::Point>> edge_boxes = {
+            {{-20, -10}, {80, -10}, {80, 30}, {-20, 30}},
+            {{1240, 700}, {1310, 700}, {1310, 740}, {1240, 740}},
+            {{-50, -50}, {-10, -50}, {-10, -10}, {-50, -10}},
+            {{1400, 800}, {1450, 800}, {1450, 840}, {1400, 840}},
+            {{50, 50}, {50, 50}, {50, 50}, {50, 50}},           // 4 identical points
+            {{10, 50}, {100, 50}, {100, 50}, {10, 50}},         // zero-height line
+            {{1279, 10}, {1279, 10}, {1279, 90}, {1279, 90}}    // zero-width at far right edge
+    };
+    for (const auto& box : edge_boxes) {
+        const cv::Mat out = baas::getRotateCropImage(src, box);
+        require_true(!out.empty() && out.type() == CV_8UC3, "clamped/degenerate getRotateCropImage must return valid Mat");
+    }
+
+    // Tiny 1x1 source image must also succeed cleanly.
+    const cv::Mat one_px(1, 1, CV_8UC3, cv::Scalar(11, 22, 33));
+    const cv::Mat one_out = baas::getRotateCropImage(one_px, {{0, 0}, {0, 0}, {0, 0}, {0, 0}});
+    require_true(one_out.rows == 1 && one_out.cols == 1 && one_out.at<cv::Vec3b>(0, 0) == cv::Vec3b(11, 22, 33),
+                 "1x1 source getRotateCropImage must preserve single pixel");
+
+    // Empty source or <4 vertices must throw ValueError.
+    bool rejected_empty = false;
+    try {
+        (void)baas::getRotateCropImage(cv::Mat(), valid_boxes[0]);
+    } catch (const ValueError&) {
+        rejected_empty = true;
+    }
+    require_true(rejected_empty, "getRotateCropImage must reject empty Mat");
+
+    bool rejected_short = false;
+    try {
+        (void)baas::getRotateCropImage(src, {{0, 0}, {10, 0}, {10, 10}});
+    } catch (const ValueError&) {
+        rejected_short = true;
+    }
+    require_true(rejected_short, "getRotateCropImage must reject <4 points");
+    require_true(cv::norm(src, src_snapshot, cv::NORM_INF) == 0.0, "getRotateCropImage must not mutate src");
 }
 
 void test_image_tensor_equivalence()
@@ -379,6 +553,34 @@ void test_image_tensor_equivalence()
                 normalized[static_cast<std::size_t>(x)] == scaled - 1.0f,
                 "REC must round before subtracting the bias"
         );
+    }
+
+    // Odd and SIMD-boundary widths for both contiguous and non-contiguous ROI steps.
+    for (const int width : {1, 3, 7, 15, 16, 17, 31, 32, 33, 640}) {
+        const int height = (width == 640) ? 4 : 5;
+        cv::Mat full_buf(height + 2, width + 11, CV_8UC3);
+        rng.fill(full_buf, cv::RNG::UNIFORM, 0, 256);
+        const cv::Mat roi_noncontig = full_buf(cv::Rect(3, 1, width, height));
+        const cv::Mat roi_contig = roi_noncontig.clone();
+
+        for (const cv::Mat& candidate : {roi_noncontig, roi_contig}) {
+            std::vector<float> out_det;
+            baas::normalize_ocr_input(candidate, mean, scale, out_det);
+            require_true(out_det.size() == 3 * candidate.total(), "normalize_ocr_input odd-width tensor size");
+            for (int y = 0; y < candidate.rows; ++y) {
+                for (int x = 0; x < candidate.cols; ++x) {
+                    const cv::Vec3b px = candidate.at<cv::Vec3b>(y, x);
+                    for (int c = 0; c < 3; ++c) {
+                        const std::size_t idx = static_cast<std::size_t>(c) * candidate.total() +
+                                                static_cast<std::size_t>(y) * static_cast<std::size_t>(candidate.cols) +
+                                                static_cast<std::size_t>(x);
+                        const volatile float scaled = static_cast<float>(px[c]) * scale[static_cast<std::size_t>(c)];
+                        const float expected = scaled - mean[static_cast<std::size_t>(c)] * scale[static_cast<std::size_t>(c)];
+                        require_true(out_det[idx] == expected, "normalize_ocr_input bit-exact odd-width parity");
+                    }
+                }
+            }
+        }
     }
 
     bool rejected_empty = false;
@@ -1285,6 +1487,7 @@ int main(int argc, char** argv)
     test_utf8_unique_characters();
     test_ocr_instance_thread_safety_and_json();
     test_ctc_boundaries();
+    test_rotate_crop_image_equivalence_and_edge_cases();
     test_image_tensor_equivalence();
     test_detection_mask_equivalence();
     test_unclip_oob_and_edge_cases();
