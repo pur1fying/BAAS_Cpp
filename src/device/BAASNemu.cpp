@@ -664,13 +664,14 @@ void BAASNemu::init_dll()
             lib_->handle = loaded;
             break;
         }
+        const DWORD load_err = GetLastError();
         BAAS_LOG_ERROR(
                 kLog,
                 "nemu.dll_load_failed",
                 "path",
                 wstring_to_utf8(w_full),
                 "win32_error",
-                static_cast<std::uint64_t>(GetLastError())
+                static_cast<std::uint64_t>(load_err)
         );
     }
 

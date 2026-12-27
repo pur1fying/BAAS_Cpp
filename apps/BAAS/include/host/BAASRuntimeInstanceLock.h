@@ -14,7 +14,8 @@ BAAS_NAMESPACE_BEGIN
 
 struct BAASRuntimeLockOptions {
     std::string expected_role;
-    std::string expected_event = "ready";
+    // Empty allows recovery from leftover files regardless of prior event stage (e.g. "starting").
+    std::string expected_event;
     std::size_t max_existing_file_bytes = 16384;
 };
 
@@ -32,8 +33,8 @@ public:
 
     BAASRuntimeInstanceLock(const BAASRuntimeInstanceLock&) = delete;
     BAASRuntimeInstanceLock& operator=(const BAASRuntimeInstanceLock&) = delete;
-    BAASRuntimeInstanceLock(BAASRuntimeInstanceLock&& other) noexcept;
-    BAASRuntimeInstanceLock& operator=(BAASRuntimeInstanceLock&& other) noexcept;
+    BAASRuntimeInstanceLock(BAASRuntimeInstanceLock&&) = delete;
+    BAASRuntimeInstanceLock& operator=(BAASRuntimeInstanceLock&&) = delete;
 
     void publish(const std::string& data);
 
@@ -43,21 +44,6 @@ public:
 
     [[nodiscard]] bool is_locked() const noexcept;
 
-    [[nodiscard]] const std::filesystem::path& runtime_file() const noexcept
-    {
-        return file_;
-    }
-
-    [[nodiscard]] const std::filesystem::path& lock_file() const noexcept
-    {
-        return lock_file_;
-    }
-
-    [[nodiscard]] const std::string& expected_role() const noexcept
-    {
-        return options_.expected_role;
-    }
-
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -65,6 +51,7 @@ private:
     std::filesystem::path lock_file_;
     BAASRuntimeLockOptions options_;
     std::string published_;
+    bool has_published_ = false;
 };
 
 [[nodiscard]] std::string baas_random_ipc_token();

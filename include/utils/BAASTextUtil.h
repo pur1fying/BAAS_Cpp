@@ -13,11 +13,13 @@ BAAS_NAMESPACE_BEGIN
 struct BAASUtfValidationResult {
     bool ok = true;
     std::size_t error_offset = 0;
-    std::string error_code;
+    std::string_view error_code;
 };
 
 class BAASTextUtil {
 public:
+    [[nodiscard]] static bool is_valid_utf8(std::string_view input) noexcept;
+
     [[nodiscard]] static BAASUtfValidationResult validate_utf8(std::string_view input) noexcept;
 
     [[nodiscard]] static BAASUtfValidationResult validate_utf16le(std::u16string_view input) noexcept;

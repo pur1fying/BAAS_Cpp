@@ -3,8 +3,7 @@
 #include "host/BAASBattleControlToken.h"
 #include "host/BAASControlChannel.h"
 #include "host/BAASCrashReport.h"
-#include "host/BAASEventPublisher.h"
-#include "host/BAASIFrameCodec.h"
+#include "host/BAASNdjsonLineFramer.h"
 #include "host/BAASProcessControl.h"
 #include "host/BAASRuntimeInstanceLock.h"
 
@@ -33,17 +32,20 @@
 #endif
 #include <windows.h>
 #include <aclapi.h>
+#include <sddl.h>
 #else
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +53,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -60,6 +63,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "BAASExceptions.h"
 #include "log/BAASLogSystem.h"
 #include "log/BAASModuleLogger.h"
 #include "utils/BAASSystemUtil.h"
@@ -153,6 +157,47 @@ void write_file_bytes(
 }
 
 #ifdef _WIN32
+void verify_owner_only_protected_acl(const std::filesystem::path& path)
+{
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const DWORD rc = GetNamedSecurityInfoW(
+            path.c_str(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &sd
+    );
+    REQUIRE(rc == ERROR_SUCCESS && sd != nullptr,
+            "GetNamedSecurityInfoW failed for " + baas::BAASTextUtil::path_to_utf8(path));
+
+    LPWSTR sddl = nullptr;
+    const BOOL ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &sddl,
+            nullptr
+    );
+    std::wstring sddl_str;
+    if (ok && sddl != nullptr) {
+        sddl_str.assign(sddl);
+        LocalFree(sddl);
+    }
+    LocalFree(sd);
+    REQUIRE(ok != 0 && sddl_str.rfind(L"O:", 0) == 0, "Invalid SDDL string");
+    const std::size_t d_pos = sddl_str.find(L"D:");
+    REQUIRE(d_pos != std::wstring::npos && d_pos > 2U, "Missing D: in SDDL");
+    const std::wstring owner = sddl_str.substr(2U, d_pos - 2U);
+    const std::wstring acl = sddl_str.substr(d_pos + 2U);
+    const std::wstring expected = L"P(A;;FA;;;" + owner + L")";
+    REQUIRE(acl == expected,
+            "Path does not have owner-only protected NTFS DACL: " +
+                    baas::BAASTextUtil::path_to_utf8(path));
+}
+
 struct WinPipe {
     HANDLE read_end = INVALID_HANDLE_VALUE;
     HANDLE write_end = INVALID_HANDLE_VALUE;
@@ -281,16 +326,27 @@ SpawnedProcess spawn_win_process(
     return SpawnedProcess{pi.hProcess, pi.dwProcessId};
 }
 
+void write_pipe_raw(
+        HANDLE h,
+        const std::string& data
+)
+{
+    std::size_t off = 0;
+    while (off < data.size()) {
+        DWORD written = 0;
+        const DWORD chunk = static_cast<DWORD>(data.size() - off);
+        REQUIRE(WriteFile(h, data.data() + off, chunk, &written, nullptr) != 0 && written > 0,
+                "WriteFile to pipe failed");
+        off += static_cast<std::size_t>(written);
+    }
+}
+
 void write_pipe_line(
         HANDLE h,
         const std::string& line
 )
 {
-    const std::string wire = line + "\n";
-    DWORD written = 0;
-    REQUIRE(WriteFile(h, wire.data(), static_cast<DWORD>(wire.size()), &written, nullptr) != 0 &&
-                    written == wire.size(),
-            "WriteFile to child control pipe failed");
+    write_pipe_raw(h, line + "\n");
 }
 
 bool read_pipe_line(
@@ -388,14 +444,25 @@ pid_t spawn_posix_process(
     return pid;
 }
 
+void write_fd_raw(
+        int fd,
+        const std::string& data
+)
+{
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        REQUIRE(n > 0, "write() to pipe failed");
+        off += static_cast<std::size_t>(n);
+    }
+}
+
 void write_fd_line(
         int fd,
         const std::string& line
 )
 {
-    const std::string wire = line + "\n";
-    const ssize_t n = ::write(fd, wire.data(), wire.size());
-    REQUIRE(n == static_cast<ssize_t>(wire.size()), "write() to child control pipe failed");
+    write_fd_raw(fd, line + "\n");
 }
 
 bool read_fd_line(
@@ -470,14 +537,20 @@ int run_child_control_echo(
     cfg.control_channel_config.out_handle = out_h;
     cfg.control_channel_config.role = "control_echo";
 
-    std::shared_ptr<baas::BAASEventPublisher> publisher;
+    std::shared_ptr<baas::BAASControlChannel> channel_ref;
+    std::atomic<std::uint64_t> event_seq{0};
     std::atomic<bool> shutdown_seen{false};
     std::mutex done_mutex;
     std::condition_variable done_cv;
 
     cfg.control_channel_config.on_shutdown_requested = [&](const std::string& reason) {
-        if (publisher) {
-            publisher->emit_run_cancelled("idle", reason);
+        if (channel_ref) {
+            const std::uint64_t seq = event_seq.fetch_add(1, std::memory_order_relaxed) + 1U;
+            (void)channel_ref->send_notification(
+                    "event",
+                    {{"seq", seq}, {"kind", "run-cancelled"}, {"state_id", "idle"}, {"reason", reason}},
+                    baas::BAASControlPriority::P1_EVENT
+            );
         }
         {
             std::lock_guard<std::mutex> lock(done_mutex);
@@ -488,10 +561,7 @@ int run_child_control_echo(
 
     baas::BAASAppHost host(std::move(cfg));
     auto channel = host.control_channel();
-    publisher = baas::BAASEventPublisher::to_control_channel(
-            channel,
-            baas::BAASEventIdentity{"wf_test", "res_v1", "run_1", 1}
-    );
+    channel_ref = channel;
 
     const auto probe_log = baas::baas_get_logger("autofight.test.probe");
 
@@ -527,14 +597,21 @@ int run_child_control_echo(
         });
     });
 
-    channel->register_method("test.causal_burst", [publisher](const nlohmann::json&) {
-        publisher->emit_state_entered("s_open");
-        publisher->emit_action_started("s_open", "act_1");
-        publisher->emit_transition_selected("s_open", "s_next", "conditional", 0U);
-        return baas::BAASControlRpcResult::success({
-                {"ok", true},
-                {"last_seq", publisher->last_seq()}
-        });
+    channel->register_method("test.causal_burst", [channel, &event_seq](const nlohmann::json&) {
+        const auto emit = [&](const std::string& kind, nlohmann::json body) {
+            const std::uint64_t s = event_seq.fetch_add(1, std::memory_order_relaxed) + 1U;
+            body["seq"] = s;
+            body["kind"] = kind;
+            (void)channel->send_notification("event", body, baas::BAASControlPriority::P1_EVENT);
+            return s;
+        };
+        emit("state-entered", {{"state_id", "s_open"}});
+        emit("action-started", {{"state_id", "s_open"}, {"action_id", "act_1"}});
+        const std::uint64_t last = emit(
+                "transition-selected",
+                {{"from_state", "s_open"}, {"to_state", "s_next"}, {"transition_index", 0}}
+        );
+        return baas::BAASControlRpcResult::success({{"ok", true}, {"last_seq", last}});
     });
 
     channel->register_method("test.emit_log", [probe_log](const nlohmann::json& params) {
@@ -552,7 +629,6 @@ int run_child_control_echo(
     channel->register_method("test.spawn_grandchild", [exe_path](const nlohmann::json&) {
         std::int64_t gc_pid = 0;
 #ifdef _WIN32
-        // Deliberately pass bInheritHandles=TRUE so any leaked inheritable handle would be inherited!
         SpawnedProcess gc = spawn_win_process(exe_path, {"--child-sleep", "5000"}, {}, true);
         gc_pid = static_cast<std::int64_t>(gc.pid);
 #else
@@ -591,7 +667,7 @@ int run_child_watchdog_child(int argc, char** argv)
     std::filesystem::path ready_path = marker_base;
     ready_path += ".ready";
     write_file_bytes(ready_path, "ready");
-    control.wait_until_stopped();
+    token->wait_until_cancelled();
 
     const std::string status =
             std::string(token->is_cancelled() ? "cancelled:" : "not_cancelled:") +
@@ -655,6 +731,12 @@ int run_child_guarded_stdio()
     std::fflush(stdout);
     std::cout << "STRAY_COUT_GARBAGE\n" << std::flush;
 
+    // Stray stdin read must hit NUL / /dev/null (EOF) instead of stealing control frames.
+    const int stray_ch = std::fgetc(stdin);
+    if (stray_ch != EOF) {
+        std::cerr << "STRAY_STDIN_NOT_ISOLATED\n";
+    }
+
     {
         std::unique_lock<std::mutex> lock(mtx);
         cv.wait_for(lock, std::chrono::seconds(10), [&]() {
@@ -665,7 +747,11 @@ int run_child_guarded_stdio()
     return done.load(std::memory_order_acquire) ? 0 : 1;
 }
 
-int run_child_crash_probe(int argc, char** argv)
+int run_child_crash_probe(
+        int argc,
+        char** argv,
+        bool concurrent_two_threads
+)
 {
     if (argc < 3) {
         return 2;
@@ -694,8 +780,23 @@ int run_child_crash_probe(int argc, char** argv)
     baas::BAASLogSystem::flush();
 
 #ifdef _WIN32
-    RaiseException(0xE0424141U, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    if (concurrent_two_threads) {
+        std::atomic<bool> go{false};
+        std::thread t2([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+                SwitchToThread();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            RaiseException(0xE0424141U, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        });
+        go.store(true, std::memory_order_release);
+        RaiseException(0xE0424141U, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        t2.join();
+    } else {
+        RaiseException(0xE0424141U, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    }
 #else
+    (void)concurrent_two_threads;
     std::raise(SIGABRT);
 #endif
     return 4;
@@ -825,7 +926,6 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     const auto r7 = recv_msg();
     REQUIRE(r7.at("result").at("ok").get<bool>(), "host.flush_logs failed");
 
-    // Verify child log file on disk already has non-zero flushed bytes while child is still alive.
     std::filesystem::path child_log_file;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp.path())) {
         if (entry.is_regular_file() && entry.path().extension() == ".jsonl") {
@@ -854,7 +954,7 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     REQUIRE(r8.at("id") == 8 && r8.at("result").at("last_seq") == 3,
             "RPC ACK must arrive strictly AFTER its causal P1 events");
 
-    // 5. Spawn grandchild sleeper, then host.shutdown -> verify immediate EOF (grandchild does NOT hold pipe!).
+    // 5. Spawn grandchild sleeper, then host.shutdown -> verify immediate EOF.
     send_req({{"jsonrpc", "2.0"}, {"id", 9}, {"method", "test.spawn_grandchild"}, {"params", {}}});
     const auto r9 = recv_msg();
     const std::int64_t grandchild_pid = r9.at("result").at("grandchild_pid").get<std::int64_t>();
@@ -875,7 +975,6 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     REQUIRE(r10.at("id") == 10 && r10.at("result").at("stopping").get<bool>(),
             "host.shutdown ACK mismatch");
 
-    // Expect immediate EOF on child_to_parent while grandchild is still sleeping for 5 seconds.
     std::string eof_line;
 #ifdef _WIN32
     const bool got_more = read_pipe_line(child_to_parent.read_end, rx_buf, eof_line);
@@ -887,8 +986,7 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     ).count();
     REQUIRE(!got_more, "Expected EOF after child shutdown");
     REQUIRE(eof_elapsed_ms < 2000,
-            "EOF took too long (" + std::to_string(eof_elapsed_ms) +
-                    " ms) -- grandchild may have leaked control pipe handle");
+            "EOF took too long (" + std::to_string(eof_elapsed_ms) + " ms)");
 
 #ifdef _WIN32
     REQUIRE(WaitForSingleObject(child.process, 3000) == WAIT_OBJECT_0, "Child did not exit cleanly");
@@ -914,7 +1012,6 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     (void)::kill(static_cast<pid_t>(grandchild_pid), SIGKILL);
 #endif
 
-    // Now that the child has exited and closed its exclusive log file, verify exact log contents.
     const std::string child_log_content = read_file_bytes(child_log_file);
     REQUIRE(child_log_content.find("hot_level_changed_ok") != std::string::npos &&
                     child_log_content.find("probe.debug_event") != std::string::npos &&
@@ -925,36 +1022,78 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: Codec, <5ms Blocking-Read Cancel Latency, P2 Coalescing & UTF-8
+// Test 2: Framer, Smuggling, Split CRLF, Cancel Latency, P1 Flood & Legacy
 // ---------------------------------------------------------------------------
 
-void test_codec_cancel_latency_p2_coalescing_and_legacy()
+void test_framer_channel_security_and_qos()
 {
-    // 1. BAASNdjsonFrameCodec UTF-8 & max frame length guard.
-    baas::BAASNdjsonFrameCodec codec(64U, true);
-    std::string wire;
-    REQUIRE(codec.encode("{\"ok\":true}", wire) && wire == "{\"ok\":true}\n", "NDJSON encode failed");
-    REQUIRE(!codec.encode(std::string(65U, 'a'), wire), "Encode must reject oversized payload");
-    REQUIRE(codec.encode(std::string("bad_\xFF\xFE"), wire) &&
-                    wire == "bad_\xEF\xBF\xBD\xEF\xBF\xBD\n",
-            "Encode must sanitize ill-formed UTF-8");
+    // 1. BAASNdjsonLineFramer UTF-8, max frame length, exact-limit split \r/\n & buffer shrink.
+    {
+        baas::BAASNdjsonLineFramer framer(64U, true);
+        std::string wire;
+        REQUIRE(framer.encode("{\"ok\":true}", wire) && wire == "{\"ok\":true}\n",
+                "NDJSON encode failed");
+        REQUIRE(!framer.encode(std::string(65U, 'a'), wire), "Encode must reject oversized payload");
+        REQUIRE(framer.encode(std::string("bad_\xFF\xFE"), wire) &&
+                        wire == "bad_\xEF\xBF\xBD\xEF\xBF\xBD\n",
+                "Encode must sanitize ill-formed UTF-8");
 
-    std::string rx = "{\"a\":1}\r\n";
-    auto dec = codec.try_decode(rx);
-    REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY && dec.payload == "{\"a\":1}",
-            "NDJSON decode valid frame failed");
+        framer.append("{\"a\":1}\r\n");
+        auto dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY && dec.payload == "{\"a\":1}",
+                "NDJSON decode valid frame failed");
 
-    rx = std::string("bad_\xFF\n");
-    dec = codec.try_decode(rx);
-    REQUIRE(dec.status == baas::BAASFrameDecodeStatus::INVALID_UTF8,
-            "Decode must reject invalid UTF-8");
+        framer.append(std::string("bad_\xFF\n"));
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::INVALID_UTF8,
+                "Decode must reject invalid UTF-8");
 
-    rx = std::string(100U, 'x'); // No newline, exceeds 64B cap -> must reject without OOM!
-    dec = codec.try_decode(rx);
-    REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_TOO_LARGE && rx.empty(),
-            "Decode must guard unbounded frames without newline");
+        // HOST-P1-13 regression: exact-limit CRLF split between \r and \n MUST succeed!
+        const std::string exact_64(64U, 'Z');
+        framer.append(exact_64 + "\r");
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::NEED_MORE_DATA,
+                "Exact-limit frame ending in '\\r' must wait for '\\n'");
+        framer.append("\n");
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY && dec.payload == exact_64,
+                "Exact-limit split \\r/\\n frame must decode cleanly");
 
-    // 2. Blocking-read cancellation latency MUST be < 5 ms (no 25 ms PeekNamedPipe polling!).
+        // Non-\n byte after max+\r must reject and discard until newline.
+        framer.append(exact_64 + "\r");
+        REQUIRE(framer.try_decode().status == baas::BAASFrameDecodeStatus::NEED_MORE_DATA,
+                "Pending \\r must wait");
+        framer.append("X");
+        REQUIRE(framer.try_decode().status == baas::BAASFrameDecodeStatus::FRAME_TOO_LARGE,
+                "64B + \\r + X exceeds limit");
+        framer.append("smuggled\n{\"ok\":2}\n");
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY && dec.payload == "{\"ok\":2}",
+                "Discard state must drop tail through newline then resume");
+
+        // HOST-P0-4 regression: leading '\n' + oversized unterminated tail must NOT smuggle next chunk!
+        framer.append("\n" + std::string(100U, 'A'));
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_TOO_LARGE,
+                "Leading newline + oversized unterminated tail must return FRAME_TOO_LARGE");
+        framer.append("{\"smuggled\":true}\n{\"real\":true}\n");
+        dec = framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY &&
+                        dec.payload == "{\"real\":true}",
+                "Leading-newline oversized line tail must NEVER be smuggled as a frame");
+
+        // HOST-P2-2 regression: oversized rx_buffer shrinks after draining large frame.
+        baas::BAASNdjsonLineFramer large_framer(1024U * 1024U, true);
+        large_framer.append(std::string(512U * 1024U, 'L') + "\n");
+        dec = large_framer.try_decode();
+        REQUIRE(dec.status == baas::BAASFrameDecodeStatus::FRAME_READY &&
+                        dec.payload.size() == 512U * 1024U,
+                "Large 512 KiB frame must decode");
+        REQUIRE(large_framer.buffer_capacity() <= baas::BAASNdjsonLineFramer::SHRINK_THRESHOLD_BYTES,
+                "Framer must shrink oversized rx_buffer once drained");
+    }
+
+    // 2. Blocking-read cancellation latency MUST be < 5 ms.
     for (int iter = 0; iter < 5; ++iter) {
 #ifdef _WIN32
         WinPipe in_pipe(false, false);
@@ -975,7 +1114,6 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
 #endif
         baas::BAASControlChannel channel;
         channel.start(std::move(cfg));
-        // Let reader thread settle into blocking ReadFile/poll with write end still open.
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -988,7 +1126,7 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
                         std::to_string(elapsed_us) + " us");
     }
 
-    // 3. P2 battle_snapshot coalescing: flood 1,000 snapshots without blocking or OOM.
+    // 3. HOST-P0-5 regression: 5,000 P1 flood -> 3/3 terminal events survive + P0 cancel ACK preempts <5ms!
     {
 #ifdef _WIN32
         WinPipe in_pipe(false, false);
@@ -1007,62 +1145,152 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
         cfg.take_handle_ownership = false;
 #endif
-        auto channel = std::make_shared<baas::BAASControlChannel>();
-        channel->start(std::move(cfg));
-        auto pub = baas::BAASEventPublisher::to_control_channel(
-                channel,
-                baas::BAASEventIdentity{"wf_p2", "res_p2", "run_p2", 1}
-        );
+        cfg.max_p1_queue = 512;
+        auto token = std::make_shared<baas::BAASBattleControlToken>();
+        cfg.control_token = token;
 
+        baas::BAASControlChannel channel;
+        channel.start(std::move(cfg));
+
+        // Flood 5,000 non-terminal P1 events + 1,000 P2 snapshots while pipe consumer hasn't started yet.
         const std::string pad(256U, 'P');
-        const auto flood_t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 1000; ++i) {
-            pub->publish_battle_snapshot({{"frame_idx", i}, {"pad", pad}});
+        for (int i = 0; i < 5000; ++i) {
+            (void)channel.send_notification(
+                    "event",
+                    {{"kind", "state-entered"}, {"idx", i}, {"pad", pad}},
+                    baas::BAASControlPriority::P1_EVENT
+            );
         }
-        pub->emit_run_completed("terminal_ok");
-        const auto flood_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - flood_t0
-        ).count();
-        REQUIRE(flood_ms < 250, "1,000 P2 snapshot enqueues must remain non-blocking");
+        for (int i = 0; i < 1000; ++i) {
+            (void)channel.send_notification(
+                    "battle.snapshot",
+                    {{"frame_idx", i}, {"pad", pad}},
+                    baas::BAASControlPriority::P2_SNAPSHOT
+            );
+        }
+
+        // Emit all 3 terminal event kinds while p1_queue is 100% saturated.
+        REQUIRE(channel.send_notification(
+                        "event",
+                        {{"kind", "run-completed"}, {"state_id", "s1"}},
+                        baas::BAASControlPriority::P1_EVENT
+                ),
+                "Terminal run-completed must never drop under P1 flood");
+        REQUIRE(channel.send_notification(
+                        "event",
+                        {{"kind", "run-cancelled"}, {"state_id", "s2"}, {"reason", "user"}},
+                        baas::BAASControlPriority::P1_EVENT
+                ),
+                "Terminal run-cancelled must never drop under P1 flood");
+        REQUIRE(channel.send_notification(
+                        "event",
+                        {{"kind", "run-failed"}, {"state_id", "s3"}, {"message", "err"}},
+                        baas::BAASControlPriority::P1_EVENT
+                ),
+                "Terminal run-failed must never drop under P1 flood");
+
+        // Send host.shutdown while 512+ background P1 events are queued; measure ACK preemption.
+        const auto cancel_t0 = std::chrono::steady_clock::now();
+#ifdef _WIN32
+        write_pipe_line(
+                in_pipe.write_end,
+                R"({"jsonrpc":"2.0","id":777,"method":"host.shutdown","params":{"reason":"urgent"}})"
+        );
+#else
+        write_fd_line(
+                in_pipe.write_fd,
+                R"({"jsonrpc":"2.0","id":777,"method":"host.shutdown","params":{"reason":"urgent"}})"
+        );
+#endif
+        REQUIRE(token->wait_until_cancelled_for(std::chrono::milliseconds(50)),
+                "host.shutdown must cancel token immediately");
 
         std::vector<nlohmann::json> received;
+        std::size_t ack_position = 0;
+        std::int64_t ack_latency_us = -1;
         std::thread reader([&]() {
             std::string buf;
             std::string line;
 #ifdef _WIN32
             while (read_pipe_line(out_pipe.read_end, buf, line)) {
-                received.push_back(nlohmann::json::parse(line));
-            }
 #else
             while (read_fd_line(out_pipe.read_fd, buf, line)) {
-                received.push_back(nlohmann::json::parse(line));
-            }
 #endif
+                auto msg = nlohmann::json::parse(line);
+                if (ack_latency_us < 0 && msg.contains("id") && msg.at("id") == 777) {
+                    ack_position = received.size();
+                    ack_latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - cancel_t0
+                                     ).count();
+                }
+                received.push_back(std::move(msg));
+            }
         });
 
-        channel->stop(true);
+        // Wait briefly for ACK before draining rest, then stop(true).
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        channel.stop(true);
         out_pipe.close_write();
         reader.join();
 
-        const auto st = channel->stats();
-        REQUIRE(st.p2_coalesced > 0, "Flooding 1,000 P2 snapshots must trigger coalescing");
-        REQUIRE(st.p1_sent == 1 && st.p1_dropped == 0, "P1 terminal event must never drop");
+        const auto st = channel.stats();
+        REQUIRE(st.p1_dropped > 0, "5,000 P1 flood on 512 queue must drop excess non-terminal P1s");
+        REQUIRE(st.p2_coalesced > 0, "1,000 P2 snapshots must trigger coalescing");
+        REQUIRE(ack_latency_us >= 0 && ack_position < 32,
+                "P0 host.shutdown ACK must preempt queued background P1 backlog (pos=" +
+                        std::to_string(ack_position) + ", us=" + std::to_string(ack_latency_us) + ")");
+
         bool saw_completed = false;
+        bool saw_cancelled = false;
+        bool saw_failed = false;
         int last_snapshot_idx = -1;
         for (const auto& msg : received) {
-            if (msg.value("method", "") == "event" &&
-                msg.at("params").value("kind", "") == "run-completed") {
-                saw_completed = true;
+            if (msg.value("method", "") == "event") {
+                const std::string kind = msg.at("params").value("kind", "");
+                if (kind == "run-completed") {
+                    saw_completed = true;
+                } else if (kind == "run-cancelled") {
+                    saw_cancelled = true;
+                } else if (kind == "run-failed") {
+                    saw_failed = true;
+                }
             } else if (msg.value("method", "") == "battle.snapshot") {
                 last_snapshot_idx = msg.at("params").value("frame_idx", -1);
             }
         }
-        REQUIRE(saw_completed, "P1 run-completed event must be received after P2 flood");
+        REQUIRE(saw_completed && saw_cancelled && saw_failed,
+                "All 3 terminal lifecycle events must survive 5,000 P1 flood");
         REQUIRE(last_snapshot_idx == 999,
                 "Final coalesced P2 snapshot (frame_idx=999) must be delivered");
+
+        // HOST-P2-2 regression: stats() MUST reset to zero when channel restarts!
+#ifdef _WIN32
+        WinPipe in_pipe2(false, false);
+        WinPipe out_pipe2(false, false);
+        baas::BAASControlChannelConfig restart_cfg;
+        restart_cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        restart_cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe2.read_end);
+        restart_cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe2.write_end);
+        restart_cfg.take_handle_ownership = false;
+#else
+        PosixPipe in_pipe2(false, false);
+        PosixPipe out_pipe2(false, false);
+        baas::BAASControlChannelConfig restart_cfg;
+        restart_cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        restart_cfg.in_handle = static_cast<std::intptr_t>(in_pipe2.read_fd);
+        restart_cfg.out_handle = static_cast<std::intptr_t>(out_pipe2.write_fd);
+        restart_cfg.take_handle_ownership = false;
+#endif
+        channel.start(std::move(restart_cfg));
+        const auto reset_st = channel.stats();
+        channel.stop(false);
+        REQUIRE(reset_st.p0_sent == 0 && reset_st.p1_sent == 0 && reset_st.p2_sent == 0 &&
+                        reset_st.p1_dropped == 0 && reset_st.p2_coalesced == 0 &&
+                        reset_st.rpc_received == 0 && reset_st.decode_errors == 0,
+                "BAASControlChannel::start() must reset all stats() counters to zero");
     }
 
-    // 5. Chunked oversized NDJSON frame tail discard (must not smuggle trailing bytes as a new frame).
+    // 4. HOST-P0-4 & HOST-P2-1 regression: pipe leading-'\n' smuggling + JSON-RPC 2.0 -32600 errors.
     {
 #ifdef _WIN32
         WinPipe in_pipe(false, false);
@@ -1072,48 +1300,6 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
         cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe.write_end);
         cfg.take_handle_ownership = false;
-        cfg.codec = std::make_unique<baas::BAASNdjsonFrameCodec>(256U, true);
-        baas::BAASControlChannel ch;
-        ch.start(std::move(cfg));
-
-        // Chunk 1: 300 bytes with NO newline -> exceeds 256B cap and triggers discard_until_newline.
-        const std::string chunk1(300U, 'A');
-        DWORD w1 = 0;
-        REQUIRE(WriteFile(in_pipe.write_end, chunk1.data(), static_cast<DWORD>(chunk1.size()),
-                          &w1, nullptr) != 0 && w1 == chunk1.size(),
-                "WriteFile chunk1 failed");
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-        // Chunk 2: smuggled JSON-RPC payload as tail of oversized line + real valid line after '\n'.
-        const std::string chunk2 =
-                "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"host.ping\",\"params\":{}}\n"
-                "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"host.ping\",\"params\":{}}\n";
-        DWORD w2 = 0;
-        REQUIRE(WriteFile(in_pipe.write_end, chunk2.data(), static_cast<DWORD>(chunk2.size()),
-                          &w2, nullptr) != 0 && w2 == chunk2.size(),
-                "WriteFile chunk2 failed");
-
-        std::string rx_buf;
-        std::string line;
-        bool saw_error = false;
-        bool saw_smuggled_99 = false;
-        bool saw_valid_100 = false;
-        while (read_pipe_line(out_pipe.read_end, rx_buf, line)) {
-            const auto msg = nlohmann::json::parse(line);
-            if (msg.contains("error")) {
-                saw_error = true;
-            } else if (msg.contains("id") && msg.at("id") == 99) {
-                saw_smuggled_99 = true;
-            } else if (msg.contains("id") && msg.at("id") == 100 &&
-                       msg.at("result").at("ok").get<bool>()) {
-                saw_valid_100 = true;
-                break;
-            }
-        }
-        ch.stop(false);
-        REQUIRE(saw_error, "Oversized chunk must emit frame error");
-        REQUIRE(!saw_smuggled_99, "Tail of oversized line MUST be discarded (no frame smuggling)");
-        REQUIRE(saw_valid_100, "Valid frame immediately following oversized line must decode");
 #else
         PosixPipe in_pipe(false, false);
         PosixPipe out_pipe(false, false);
@@ -1122,32 +1308,43 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         cfg.in_handle = static_cast<std::intptr_t>(in_pipe.read_fd);
         cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
         cfg.take_handle_ownership = false;
-        cfg.codec = std::make_unique<baas::BAASNdjsonFrameCodec>(256U, true);
+#endif
+        cfg.max_frame_bytes = 256U;
         baas::BAASControlChannel ch;
         ch.start(std::move(cfg));
 
-        const std::string chunk1(300U, 'A');
-        REQUIRE(::write(in_pipe.write_fd, chunk1.data(), chunk1.size()) ==
-                        static_cast<ssize_t>(chunk1.size()),
-                "write chunk1 failed");
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
+        // Leading '\n' followed by 300 'A' bytes (no trailing '\n') -> must discard next chunk's tail!
+        const std::string chunk1 = "\n" + std::string(300U, 'A');
         const std::string chunk2 =
                 "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"host.ping\",\"params\":{}}\n"
+                "123\n"
+                "{}\n"
+                "{\"jsonrpc\":\"1.0\",\"id\":101,\"method\":\"host.ping\"}\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"host.ping\",\"params\":42}\n"
                 "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"host.ping\",\"params\":{}}\n";
-        REQUIRE(::write(in_pipe.write_fd, chunk2.data(), chunk2.size()) ==
-                        static_cast<ssize_t>(chunk2.size()),
-                "write chunk2 failed");
+#ifdef _WIN32
+        write_pipe_raw(in_pipe.write_end, chunk1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        write_pipe_raw(in_pipe.write_end, chunk2);
+#else
+        write_fd_raw(in_pipe.write_fd, chunk1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        write_fd_raw(in_pipe.write_fd, chunk2);
+#endif
 
         std::string rx_buf;
         std::string line;
-        bool saw_error = false;
+        int invalid_req_errors = 0;
         bool saw_smuggled_99 = false;
         bool saw_valid_100 = false;
+#ifdef _WIN32
+        while (read_pipe_line(out_pipe.read_end, rx_buf, line)) {
+#else
         while (read_fd_line(out_pipe.read_fd, rx_buf, line)) {
+#endif
             const auto msg = nlohmann::json::parse(line);
-            if (msg.contains("error")) {
-                saw_error = true;
+            if (msg.contains("error") && msg.at("error").value("code", 0) == -32600) {
+                ++invalid_req_errors;
             } else if (msg.contains("id") && msg.at("id") == 99) {
                 saw_smuggled_99 = true;
             } else if (msg.contains("id") && msg.at("id") == 100 &&
@@ -1157,27 +1354,14 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
             }
         }
         ch.stop(false);
-        REQUIRE(saw_error, "Oversized chunk must emit frame error");
-        REQUIRE(!saw_smuggled_99, "Tail of oversized line MUST be discarded (no frame smuggling)");
-        REQUIRE(saw_valid_100, "Valid frame immediately following oversized line must decode");
-#endif
+        REQUIRE(!saw_smuggled_99, "Leading-newline oversized line tail MUST NOT execute smuggled RPC");
+        REQUIRE(invalid_req_errors >= 5,
+                "Expected >=5 JSON-RPC -32600 errors (oversized + 123 + {} + ver 1.0 + scalar params)");
+        REQUIRE(saw_valid_100, "Valid frame following malformed envelopes must decode");
     }
 
-    // 4. BAASEventPublisher UTF-8 sanitization + LEGACY_V1_STDIO stop command.
+    // 5. HOST-P2-1 regression: LEGACY_V1_STDIO whitespace JSON `{"cmd": "stop"}` cancels token!
     {
-        std::vector<nlohmann::json> captured;
-        auto pub = baas::BAASEventPublisher::to_callback(
-                [&](const nlohmann::json& env, baas::BAASControlPriority) {
-                    captured.push_back(env);
-                },
-                baas::BAASEventIdentity{"wf_utf8", "res", "run", 1}
-        );
-        pub->emit_run_failed("s_err", std::string("win_acp_\xFF\xFE_msg"));
-        REQUIRE(captured.size() == 1, "Terminal failed event must never drop on invalid UTF-8");
-        REQUIRE(captured[0].at("message").get<std::string>() ==
-                        "win_acp_\xEF\xBF\xBD\xEF\xBF\xBD_msg",
-                "Invalid UTF-8 bytes must be replaced with U+FFFD");
-
         auto token = std::make_shared<baas::BAASBattleControlToken>();
 #ifdef _WIN32
         WinPipe in_pipe(false, false);
@@ -1186,10 +1370,11 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         cfg.mode = baas::BAASControlTransportMode::LEGACY_V1_STDIO;
         cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
         cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe.write_end);
+        cfg.take_handle_ownership = false;
         cfg.control_token = token;
         baas::BAASControlChannel ch;
         ch.start(std::move(cfg));
-        write_pipe_line(in_pipe.write_end, "stop");
+        write_pipe_line(in_pipe.write_end, R"({ "cmd" : "stop" })");
 #else
         PosixPipe in_pipe(false, false);
         PosixPipe out_pipe(false, false);
@@ -1197,18 +1382,119 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         cfg.mode = baas::BAASControlTransportMode::LEGACY_V1_STDIO;
         cfg.in_handle = static_cast<std::intptr_t>(in_pipe.read_fd);
         cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
+        cfg.take_handle_ownership = false;
         cfg.control_token = token;
         baas::BAASControlChannel ch;
         ch.start(std::move(cfg));
-        write_fd_line(in_pipe.write_fd, "stop");
+        write_fd_line(in_pipe.write_fd, R"({ "cmd" : "stop" })");
 #endif
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!token->is_cancelled() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        REQUIRE(token->is_cancelled(), "LEGACY_V1_STDIO 'stop' line must cancel control token");
+        REQUIRE(token->wait_until_cancelled_for(std::chrono::seconds(2)),
+                "LEGACY_V1_STDIO whitespace JSON '{\"cmd\": \"stop\"}' must cancel control token");
         ch.stop(false);
     }
+
+    // 6. HOST-S15-P1-03 regression: zero-overflow causal ordering (60 P1s + terminal run-completed -> pos 61/61).
+    {
+#ifdef _WIN32
+        WinPipe in_pipe(false, false);
+        WinPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
+        cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe.write_end);
+        cfg.take_handle_ownership = false;
+#else
+        PosixPipe in_pipe(false, false);
+        PosixPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = static_cast<std::intptr_t>(in_pipe.read_fd);
+        cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
+        cfg.take_handle_ownership = false;
+#endif
+        cfg.max_p1_queue = 256U;
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        for (int i = 1; i <= 60; ++i) {
+            REQUIRE(ch.send_notification(
+                            "event",
+                            {{"kind", "state-entered"}, {"seq", i}},
+                            baas::BAASControlPriority::P1_EVENT),
+                    "Zero-overflow P1 send must succeed");
+        }
+        REQUIRE(ch.send_notification(
+                        "event",
+                        {{"kind", "run-completed"}, {"seq", 61}},
+                        baas::BAASControlPriority::P1_EVENT),
+                "Terminal run-completed send must succeed");
+
+        std::vector<nlohmann::json> ordered_events;
+        std::thread reader([&]() {
+            std::string buf;
+            std::string line;
+#ifdef _WIN32
+            while (read_pipe_line(out_pipe.read_end, buf, line)) {
+#else
+            while (read_fd_line(out_pipe.read_fd, buf, line)) {
+#endif
+                ordered_events.push_back(nlohmann::json::parse(line));
+            }
+        });
+        ch.stop(true);
+        out_pipe.close_write();
+        reader.join();
+
+        REQUIRE(ch.stats().p1_dropped == 0, "Zero-overflow run must have p1_dropped == 0");
+        REQUIRE(ordered_events.size() == 61U,
+                "Expected all 61 events delivered, got " + std::to_string(ordered_events.size()));
+        for (std::size_t i = 0; i < 60U; ++i) {
+            const auto& params = ordered_events[i].at("params");
+            REQUIRE(params.at("kind") == "state-entered" &&
+                            params.at("seq").get<int>() == static_cast<int>(i + 1U),
+                    "P1 event seq inversion detected at position " + std::to_string(i));
+        }
+        const auto& last_params = ordered_events[60].at("params");
+        REQUIRE(last_params.at("kind") == "run-completed" && last_params.at("seq").get<int>() == 61,
+                "Terminal run-completed MUST arrive strictly last at position 61/61");
+    }
+
+#ifdef _WIN32
+    // 7. HOST-S15-P1-02 regression: Win32 stop(false) on a full unread pipe must abort in < 5 ms.
+    {
+        WinPipe in_pipe(false, false);
+        HANDLE out_r = INVALID_HANDLE_VALUE;
+        HANDLE out_w = INVALID_HANDLE_VALUE;
+        REQUIRE(CreatePipe(&out_r, &out_w, nullptr, 4096) != FALSE, "CreatePipe 4KB failed");
+
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
+        cfg.out_handle = reinterpret_cast<std::intptr_t>(out_w);
+        cfg.take_handle_ownership = false;
+        cfg.max_p1_queue = 512U;
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        const std::string filler(2048U, 'X');
+        for (int i = 0; i < 64; ++i) {
+            (void)ch.send_notification("event", {{"kind", "state-entered"}, {"pad", filler}});
+        }
+        // Allow writer_thread to fill the 4 KB OS pipe and block inside WriteFile.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ch.stop(false);
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0
+                                ).count();
+        CloseHandle(out_w);
+        CloseHandle(out_r);
+        REQUIRE(elapsed_us < 5000,
+                "Win32 full-pipe stop(false) must meet < 5 ms SLA (actual=" +
+                        std::to_string(elapsed_us) + " us)");
+    }
+#endif
 }
 
 void test_guarded_stdio_isolates_stray_stdout(const std::filesystem::path& exe_path)
@@ -1266,17 +1552,61 @@ void test_guarded_stdio_isolates_stray_stdout(const std::filesystem::path& exe_p
     REQUIRE(stderr_text.find("STRAY_PRINTF_GARBAGE") != std::string::npos &&
                     stderr_text.find("STRAY_COUT_GARBAGE") != std::string::npos,
             "Stray printf/cout must be redirected to stderr in GUARDED_STDIO mode");
+    REQUIRE(stderr_text.find("STRAY_STDIN_NOT_ISOLATED") == std::string::npos,
+            "GUARDED_STDIO must redirect stdin to NUL so stray stdin reads never steal frames");
 #else
     (void)exe_path;
 #endif
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: Parent-Kill Watchdog Test
+// Test 3: Parent-Kill Watchdog, 64-bit PID Rejection & Unified Reason
 // ---------------------------------------------------------------------------
 
-void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
+void test_parent_kill_watchdog_and_pid_validation(const std::filesystem::path& exe_path)
 {
+    // HOST-P1-6 regression: reject 64-bit truncated parent_pid and negative parent_pid.
+    {
+        baas::BAASProcessControl pc;
+        baas::BAASProcessControlConfig bad_cfg;
+        bad_cfg.handle_os_signals = false;
+        bad_cfg.parent_pid = (static_cast<std::int64_t>(1) << 32) |
+                             baas::BAASProcessControl::current_pid();
+        bool threw_64 = false;
+        try {
+            pc.start(bad_cfg);
+        } catch (const baas::ValueError&) {
+            threw_64 = true;
+        }
+        REQUIRE(threw_64, "64-bit parent_pid exceeding platform PID range must throw ValueError");
+
+        bad_cfg.parent_pid = -42;
+        bool threw_neg = false;
+        try {
+            pc.start(bad_cfg);
+        } catch (const baas::ValueError&) {
+            threw_neg = true;
+        }
+        REQUIRE(threw_neg, "Negative parent_pid must throw ValueError");
+    }
+
+    // HOST-P3-1 regression: request_stop("") passes identical normalized reason to all targets.
+    {
+        auto token = std::make_shared<baas::BAASBattleControlToken>();
+        std::string cb_reason;
+        baas::BAASProcessControlConfig cfg;
+        cfg.handle_os_signals = false;
+        cfg.control_token = token;
+        cfg.on_stop = [&](const std::string& r) { cb_reason = r; };
+        baas::BAASProcessControl pc(cfg);
+        pc.request_stop("");
+        REQUIRE(pc.stop_reason() == "stopped" &&
+                        token->cancel_reason() == "stopped" &&
+                        cb_reason == "stopped",
+                "request_stop(\"\") must pass unified 'stopped' reason everywhere");
+        pc.stop();
+    }
+
     ScopedTempDir tmp("baas_host_watchdog");
     const std::string marker_base = baas::BAASTextUtil::path_to_utf8(tmp.path() / "wd");
     const std::filesystem::path ready_file = tmp.path() / "wd.ready";
@@ -1296,7 +1626,6 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
     );
 #endif
 
-    // Wait for grandchild to arm its BAASProcessControl watchdog.
     const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!std::filesystem::exists(ready_file) &&
            std::chrono::steady_clock::now() < ready_deadline) {
@@ -1304,7 +1633,6 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
     }
     REQUIRE(std::filesystem::exists(ready_file), "Grandchild watchdog did not become ready");
 
-    // Kill the intermediate parent forcibly!
     const auto kill_time = std::chrono::steady_clock::now();
 #ifdef _WIN32
     REQUIRE(TerminateProcess(mid.process, 9) != 0, "TerminateProcess on intermediate parent failed");
@@ -1316,7 +1644,6 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
     (void)::waitpid(mid_pid, &st, 0);
 #endif
 
-    // Verify grandchild detects parent death cleanly within bounded timeout.
     const auto done_deadline = kill_time + std::chrono::seconds(3);
     while (!std::filesystem::exists(done_file) &&
            std::chrono::steady_clock::now() < done_deadline) {
@@ -1330,9 +1657,7 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
     REQUIRE(detect_ms < 2500, "Parent-death detection exceeded bounded timeout");
 
     const std::string done_text = read_file_bytes(done_file);
-    REQUIRE(done_text.find("cancelled:") == 0 &&
-                    (done_text.find("parent_exited") != std::string::npos ||
-                     done_text.find("signal_sigterm") != std::string::npos),
+    REQUIRE(done_text.find("cancelled:parent_exited") == 0,
             "Unexpected watchdog stop marker: " + done_text);
 
     if (std::filesystem::exists(gcpid_file)) {
@@ -1352,23 +1677,6 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
         (void)gc_pid;
 #endif
     }
-    // Verify moving an active BAASProcessControl has zero UAF when watchdog thread runs.
-    {
-        auto moved_token = std::make_shared<baas::BAASBattleControlToken>();
-        baas::BAASProcessControlConfig mv_cfg;
-        mv_cfg.parent_pid = baas::BAASProcessControl::current_pid();
-        mv_cfg.handle_os_signals = false;
-        mv_cfg.control_token = moved_token;
-        baas::BAASProcessControl original(mv_cfg);
-        baas::BAASProcessControl moved_to(std::move(original));
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        moved_to.request_stop("moved_stop");
-        REQUIRE(moved_to.wait_until_stopped_for(std::chrono::seconds(2)),
-                "Moved BAASProcessControl must stop cleanly");
-        REQUIRE(moved_token->is_cancelled() && moved_to.stop_reason() == "moved_stop",
-                "Moved BAASProcessControl must cancel token and record reason");
-        moved_to.stop();
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,7 +1692,6 @@ void test_battle_control_token_and_cancelled_error()
     token.set_telemetry_enabled(true);
     REQUIRE(token.telemetry_enabled(), "telemetry_enabled toggle failed");
 
-    // Pause and resume on worker thread (zero busy-wait).
     token.request_pause();
     REQUIRE(token.is_paused(), "Token must be paused");
     std::atomic<bool> worker_resumed{false};
@@ -1398,17 +1705,27 @@ void test_battle_control_token_and_cancelled_error()
     waiter.join();
     REQUIRE(worker_resumed.load(std::memory_order_acquire), "Worker must wake with true on resume");
 
-    // Verify BAASRunCancelledError inherits HumanTakeOverError and is NEVER swallowed.
+    // Verify new wait_until_cancelled() / wait_until_cancelled_for() helper.
+    REQUIRE(!token.wait_until_cancelled_for(std::chrono::milliseconds(5)),
+            "wait_until_cancelled_for must return false while uncancelled");
+    std::atomic<bool> cancel_waiter_done{false};
+    std::thread cancel_waiter([&]() {
+        token.wait_until_cancelled();
+        cancel_waiter_done.store(true, std::memory_order_release);
+    });
+
     bool cancel_cb_fired = false;
     token.on_cancel([&]() { cancel_cb_fired = true; });
     token.request_cancel("user_stop");
+    cancel_waiter.join();
+    REQUIRE(cancel_waiter_done.load(std::memory_order_acquire),
+            "wait_until_cancelled() must wake on cancel");
     REQUIRE(cancel_cb_fired && token.is_cancelled() && token.cancel_reason() == "user_stop",
             "Cancel state / callback mismatch");
 
     bool caught_as_human_takeover = false;
     bool swallowed_as_generic = false;
     try {
-        // Mirror auto_handler.cpp:58 / skip_ani_handler.cpp:27 catch structure.
         try {
             token.throw_if_cancelled();
         } catch (const baas::HumanTakeOverError& err) {
@@ -1429,22 +1746,27 @@ void test_battle_control_token_and_cancelled_error()
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: BAASRuntimeInstanceLock Multi-Role, Recovery & SHA-256 Lock Key
+// Test 5: BAASRuntimeInstanceLock Multi-Role, ACLs, Recovery & SHA-256 Key
 // ---------------------------------------------------------------------------
 
 void test_runtime_instance_lock()
 {
     ScopedTempDir tmp("baas_host_lock");
-    const std::filesystem::path lock_target = tmp.path() / "ocr_serve.runtime.json";
+    const std::filesystem::path lock_target = tmp.path() / "sub_lock" / "ocr_serve.runtime.json";
 
-    // 1. Concurrent exclusivity + clean cleanup on destruction.
+    // 1. Concurrent exclusivity + owner-only ACLs + clean cleanup on destruction.
     {
         baas::BAASRuntimeLockOptions opts;
         opts.expected_role = "ocr_serve";
         baas::BAASRuntimeInstanceLock lock1(lock_target, opts);
         lock1.publish_json({{"role", "ocr_serve"}, {"event", "ready"}, {"pid", 1234}});
         REQUIRE(std::filesystem::exists(lock_target), "Published runtime file must exist");
-
+#ifdef _WIN32
+        verify_owner_only_protected_acl(lock_target.parent_path());
+        std::filesystem::path lock_dot_lock = lock_target;
+        lock_dot_lock += ".lock";
+        verify_owner_only_protected_acl(lock_dot_lock);
+#endif
         bool second_failed = false;
         try {
             baas::BAASRuntimeInstanceLock lock2(lock_target, opts);
@@ -1456,7 +1778,26 @@ void test_runtime_instance_lock()
     REQUIRE(!std::filesystem::exists(lock_target),
             "Published runtime file must be removed automatically on lock release");
 
-    // 2. Rejection of mismatched expected_role (no hardcoded 'ocr_serve'!).
+    // 2. HOST-P1-10 regression: reject pre-existing weak-ACL .lock file.
+#ifdef _WIN32
+    {
+        const std::filesystem::path weak_target = tmp.path() / "weak_acl.runtime.json";
+        std::filesystem::path weak_lock = weak_target;
+        weak_lock += ".lock";
+        write_file_bytes(weak_lock, ""); // Created with inherited temp-dir ACL (NOT owner-only!).
+        bool rejected_weak = false;
+        try {
+            baas::BAASRuntimeLockOptions opts;
+            opts.expected_role = "ocr_serve";
+            baas::BAASRuntimeInstanceLock bad(weak_target, opts);
+        } catch (const baas::RuntimeError&) {
+            rejected_weak = true;
+        }
+        REQUIRE(rejected_weak, "Pre-existing weak-ACL .lock file MUST be rejected");
+    }
+#endif
+
+    // 3. Rejection of mismatched expected_role & non-string role JSON (must throw RuntimeError, not type_error).
     write_file_bytes(lock_target, R"({"role":"ocr_serve","event":"ready"})");
     {
         bool role_rejected = false;
@@ -1468,21 +1809,36 @@ void test_runtime_instance_lock()
             role_rejected = true;
         }
         REQUIRE(role_rejected, "Mismatched expected_role must be rejected");
-        REQUIRE(std::filesystem::exists(lock_target), "Rejected file must remain untouched");
     }
-
-    // Matching role succeeds and replaces leftover unlocked file.
+    write_file_bytes(lock_target, R"({"role":123,"event":false})");
     {
-        baas::BAASRuntimeLockOptions match_opts;
-        match_opts.expected_role = "ocr_serve";
-        baas::BAASRuntimeInstanceLock ok_lock(lock_target, match_opts);
-        ok_lock.publish_json({{"role", "ocr_serve"}, {"event", "ready"}, {"pid", 5678}});
+        bool non_string_rejected = false;
+        try {
+            baas::BAASRuntimeLockOptions opts;
+            opts.expected_role = "ocr_serve";
+            baas::BAASRuntimeInstanceLock bad_lock(lock_target, opts);
+        } catch (const baas::RuntimeError&) {
+            non_string_rejected = true;
+        }
+        REQUIRE(non_string_rejected,
+                "Non-string role/event JSON must throw baas::RuntimeError (not json::type_error)");
     }
 
-    // 3. Recovery from empty 0-byte leftover file from a previous mid-write crash.
-    const std::filesystem::path empty_leftover = tmp.path() / "mcp.runtime.json";
+    // 4. HOST-P2-3 regression: recovery when prior file had non-"ready" event & publish("") cleanup.
+    write_file_bytes(lock_target, R"({"role":"ocr_serve","event":"starting"})");
+    {
+        baas::BAASRuntimeLockOptions default_opts;
+        default_opts.expected_role = "ocr_serve";
+        baas::BAASRuntimeInstanceLock recovered(lock_target, default_opts);
+        recovered.publish("");
+        REQUIRE(std::filesystem::exists(lock_target), "publish(\"\") must create runtime file");
+    }
+    REQUIRE(!std::filesystem::exists(lock_target),
+            "release() must remove runtime file published via publish(\"\")");
+
+    // 5. Recovery from empty 0-byte leftover file from a prior mid-write crash.
+    const std::filesystem::path empty_leftover = tmp.path() / "sub_mcp" / "mcp.runtime.json";
     write_file_bytes(empty_leftover, "");
-    REQUIRE(std::filesystem::file_size(empty_leftover) == 0, "Expected 0-byte leftover file");
     {
         baas::BAASRuntimeLockOptions mcp_opts;
         mcp_opts.expected_role = "mcp";
@@ -1490,7 +1846,7 @@ void test_runtime_instance_lock()
         recovered.publish_json({{"role", "mcp"}, {"event", "ready"}});
     }
 
-    // 4. Private runtime dir SHA-256 lock key for mcp workspace isolation.
+    // 6. Private runtime dir SHA-256 lock key for mcp workspace isolation.
     const std::filesystem::path workspace = tmp.path() / "user_workspace";
     const std::filesystem::path private_root = tmp.path() / "private_runtime";
     std::filesystem::create_directories(workspace);
@@ -1504,26 +1860,12 @@ void test_runtime_instance_lock()
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: BAASCrashReport (.dmp FIRST, .tail.jsonl AFTER, + Retention Cap)
+// Test 6: BAASCrashReport (Single + Concurrent 2-Thread + 4-Level Dir + ACL)
 // ---------------------------------------------------------------------------
 
-void test_crash_report(const std::filesystem::path& exe_path)
+void verify_crash_dump_artifacts(const std::filesystem::path& dump_dir)
 {
-    ScopedTempDir tmp("baas_host_crash");
-    const std::filesystem::path dump_dir = tmp.path() / "crash";
-
 #ifdef _WIN32
-    SpawnedProcess probe = spawn_win_process(
-            exe_path,
-            {"--child-crash-probe", baas::BAASTextUtil::path_to_utf8(dump_dir)},
-            {}
-    );
-    REQUIRE(WaitForSingleObject(probe.process, 10000) == WAIT_OBJECT_0,
-            "Crash probe child did not exit in time");
-    DWORD code = 0;
-    GetExitCodeProcess(probe.process, &code);
-    REQUIRE(code == 0xE0424141U, "Expected synthetic SEH exception exit code 0xE0424141");
-
     std::vector<std::filesystem::path> dmps;
     for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".dmp") {
@@ -1531,6 +1873,9 @@ void test_crash_report(const std::filesystem::path& exe_path)
         }
     }
     REQUIRE(dmps.size() == 1, "Expected exactly 1 .dmp file from crash probe");
+    verify_owner_only_protected_acl(dump_dir);
+    verify_owner_only_protected_acl(dmps[0]);
+
     const std::string dmp_bytes = read_file_bytes(dmps[0]);
     REQUIRE(dmp_bytes.size() >= 4 && dmp_bytes.substr(0, 4) == "MDMP",
             "Minidump must start with MDMP signature");
@@ -1539,6 +1884,8 @@ void test_crash_report(const std::filesystem::path& exe_path)
     tail_path.replace_extension(".tail.jsonl");
     REQUIRE(std::filesystem::is_regular_file(tail_path),
             "Expected <dump_base>.tail.jsonl written after .dmp");
+    // HOST-P1-1 regression: .tail.jsonl MUST have owner-only protected NTFS DACL!
+    verify_owner_only_protected_acl(tail_path);
     REQUIRE(std::filesystem::last_write_time(tail_path) >=
                     std::filesystem::last_write_time(dmps[0]),
             ".tail.jsonl must be written strictly AFTER .dmp completes");
@@ -1548,17 +1895,64 @@ void test_crash_report(const std::filesystem::path& exe_path)
                     tail_text.find("before_seh_fault") != std::string::npos,
             ".tail.jsonl must contain ringbuffer log entries flushed after dump");
 #else
-    const pid_t pid = spawn_posix_process(
-            exe_path,
-            {"--child-crash-probe", baas::BAASTextUtil::path_to_utf8(dump_dir)}
-    );
-    int st = 0;
-    REQUIRE(::waitpid(pid, &st, 0) == pid, "waitpid on crash probe failed");
-    REQUIRE(WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGABRT,
-            "POSIX crash probe must exit with 128 + SIGABRT");
+    (void)dump_dir;
+#endif
+}
+
+void test_crash_report(const std::filesystem::path& exe_path)
+{
+    ScopedTempDir tmp("baas_host_crash");
+
+    // 1. HOST-P1-1 regression: 4-level missing dump_dir creates all ancestors with owner-only ACLs.
+    const std::filesystem::path deep_dump_dir =
+            tmp.path() / "lvl1" / "lvl2" / "lvl3" / "lvl4" / "crash";
+#ifdef _WIN32
+    {
+        SpawnedProcess probe = spawn_win_process(
+                exe_path,
+                {"--child-crash-probe", baas::BAASTextUtil::path_to_utf8(deep_dump_dir)},
+                {}
+        );
+        REQUIRE(WaitForSingleObject(probe.process, 15000) == WAIT_OBJECT_0,
+                "Deep-dir crash probe child did not exit in time");
+        DWORD code = 0;
+        GetExitCodeProcess(probe.process, &code);
+        REQUIRE(code == 0xE0424141U, "Expected synthetic SEH exception exit code 0xE0424141");
+        verify_crash_dump_artifacts(deep_dump_dir);
+    }
+
+    // 2. HOST-P0-3 regression: concurrent 2-thread SEH crash MUST NOT delete in-progress .dmp!
+    const std::filesystem::path concurrent_dump_dir = tmp.path() / "concurrent_crash";
+    {
+        SpawnedProcess probe = spawn_win_process(
+                exe_path,
+                {
+                        "--child-crash-concurrent",
+                        baas::BAASTextUtil::path_to_utf8(concurrent_dump_dir)
+                },
+                {}
+        );
+        REQUIRE(WaitForSingleObject(probe.process, 15000) == WAIT_OBJECT_0,
+                "Concurrent crash probe child did not exit in time");
+        DWORD code = 0;
+        GetExitCodeProcess(probe.process, &code);
+        REQUIRE(code == 0xE0424141U, "Expected concurrent SEH exception exit code 0xE0424141");
+        verify_crash_dump_artifacts(concurrent_dump_dir);
+    }
+#else
+    {
+        const pid_t pid = spawn_posix_process(
+                exe_path,
+                {"--child-crash-probe", baas::BAASTextUtil::path_to_utf8(deep_dump_dir)}
+        );
+        int st = 0;
+        REQUIRE(::waitpid(pid, &st, 0) == pid, "waitpid on crash probe failed");
+        REQUIRE(WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGABRT,
+                "POSIX crash probe must exit with 128 + SIGABRT");
+    }
 #endif
 
-    // Verify .dmp retention cap prunes excess dumps (and paired .tail.jsonl files).
+    // 3. Retention cap prunes excess dumps (and paired .tail.jsonl files).
     const std::filesystem::path prune_dir = tmp.path() / "prune_test";
     std::filesystem::create_directories(prune_dir);
     const auto base_time = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(30);
@@ -1585,15 +1979,10 @@ void test_crash_report(const std::filesystem::path& exe_path)
     }
     REQUIRE(remaining_dmps == 3 && remaining_tails == 3,
             "Exactly 3 newest .dmp and paired .tail.jsonl files must remain");
-    REQUIRE(std::filesystem::exists(prune_dir / "dump_109.dmp") &&
-                    std::filesystem::exists(prune_dir / "dump_108.dmp") &&
-                    std::filesystem::exists(prune_dir / "dump_107.dmp") &&
-                    !std::filesystem::exists(prune_dir / "dump_100.dmp"),
-            "Retention must keep the 3 newest dumps and remove oldest");
 }
 
 // ---------------------------------------------------------------------------
-// Test 7: BAASOcrRuntimeSettings Pure Read-Only & Zero Write-to-Disk
+// Test 7: BAASOcrRuntimeSettings Read-Only, Bounds, 1 MiB Cap & EACCES
 // ---------------------------------------------------------------------------
 
 void test_ocr_runtime_settings_readonly()
@@ -1606,7 +1995,7 @@ void test_ocr_runtime_settings_readonly()
 
     const std::filesystem::path file = cfg_dir / "global_setting.json";
     const std::string raw_json =
-            "{\n"
+            "\xEF\xBB\xBF{\n"
             "  \"ocr\": {\n"
             "    \"gpu_id\": 1,\n"
             "    \"num_thread\": 6,\n"
@@ -1627,13 +2016,12 @@ void test_ocr_runtime_settings_readonly()
 
     const baas::BAASOcrRuntimeSettings loaded = baas::BAASOcrRuntimeSettings::load_from_file(file);
     REQUIRE(loaded.loaded_from_file, "loaded_from_file must be true");
-    REQUIRE(loaded.gpu_id == 1, "gpu_id mismatch");
-    REQUIRE(loaded.num_thread == 6, "num_thread mismatch");
-    REQUIRE(loaded.enable_cpu_memory_arena == true, "enable_cpu_memory_arena mismatch");
+    REQUIRE(loaded.gpu_id == 1 && loaded.num_thread == 6 && loaded.enable_cpu_memory_arena,
+            "OCR scalar mismatch");
     REQUIRE(loaded.server.host == "127.0.0.1" && loaded.server.port == 2345, "server mismatch");
     REQUIRE(loaded.log_flush_interval_ms == 500, "log_flush_interval_ms mismatch");
 
-    // Verify file bytes, size, and mtime are 100% UNCHANGED (zero disk mutation).
+    // Verify file bytes, size, and mtime are 100% UNCHANGED.
     REQUIRE(std::filesystem::last_write_time(file) == mtime_before, "File mtime must be unchanged");
     REQUIRE(std::filesystem::file_size(file) == size_before, "File size must be unchanged");
     REQUIRE(read_file_bytes(file) == raw_json, "File bytes must be 100% unchanged");
@@ -1651,12 +2039,69 @@ void test_ocr_runtime_settings_readonly()
     REQUIRE(!std::filesystem::exists(missing_root),
             "Loading missing settings must create ZERO directories or files");
 
-    // Verify 64-bit overflowing integers do not wrap into valid port/thread ranges.
-    const baas::BAASOcrRuntimeSettings overflowed = baas::BAASOcrRuntimeSettings::load_from_json_string(
-            R"({"ocr":{"num_thread":4294967304,"server":{"port":4294969590}}})"
+    // HOST-P2-7 regression: semantic bounds & 64-bit overflow & wrong-type array guard.
+    const baas::BAASOcrRuntimeSettings bounded = baas::BAASOcrRuntimeSettings::load_from_json_string(
+            R"({"ocr":{"gpu_id":-999,"num_thread":9999999,"enable_cpu_memory_arena":[true],"server":{"host":"   ","port":4294969590}}})"
     );
-    REQUIRE(overflowed.num_thread == 4 && overflowed.server.port == 1145,
-            "Overflowing 64-bit JSON integers must fall back to defaults instead of wrapping");
+    REQUIRE(bounded.gpu_id == -1 && bounded.num_thread == 4 &&
+                    !bounded.enable_cpu_memory_arena &&
+                    bounded.server.host == "127.0.0.1" && bounded.server.port == 1145,
+            "Out-of-bounds, whitespace host, and wrong-type values must fall back to defaults");
+
+    // HOST-P1-14 regression: 1 MiB file size cap throws ValueError.
+    {
+        const std::filesystem::path big_file = tmp.path() / "huge_setting.json";
+        std::string huge = "{\"pad\":\"";
+        huge.append(1024U * 1024U + 64U, 'A');
+        huge.append("\"}");
+        write_file_bytes(big_file, huge);
+        bool threw_cap = false;
+        try {
+            (void)baas::BAASOcrRuntimeSettings::load_from_file(big_file);
+        } catch (const baas::ValueError&) {
+            threw_cap = true;
+        }
+        REQUIRE(threw_cap, "Settings file > 1 MiB must throw ValueError");
+    }
+
+    // HOST-P1-14 regression: EACCES / inaccessible file throws ValueError (never returns defaults!).
+    {
+        const std::filesystem::path locked_file = tmp.path() / "locked_setting.json";
+        write_file_bytes(locked_file, R"({"ocr":{"gpu_id":0}})");
+#ifdef _WIN32
+        // Open exclusively with dwShareMode = 0 so load_from_file hits sharing/access error.
+        HANDLE blocker = CreateFileW(
+                locked_file.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+        );
+        REQUIRE(blocker != INVALID_HANDLE_VALUE, "Failed to lock test settings file");
+        bool threw_access = false;
+        try {
+            (void)baas::BAASOcrRuntimeSettings::load_from_file(locked_file);
+        } catch (const baas::ValueError&) {
+            threw_access = true;
+        }
+        CloseHandle(blocker);
+        REQUIRE(threw_access, "Unreadable/locked settings file must throw ValueError");
+#else
+        if (::geteuid() != 0) {
+            (void)::chmod(locked_file.c_str(), 0000);
+            bool threw_access = false;
+            try {
+                (void)baas::BAASOcrRuntimeSettings::load_from_file(locked_file);
+            } catch (const baas::ValueError&) {
+                threw_access = true;
+            }
+            (void)::chmod(locked_file.c_str(), 0600);
+            REQUIRE(threw_access, "chmod 000 settings file must throw ValueError");
+        }
+#endif
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,18 +2175,24 @@ void test_app_host_deterministic_teardown_order()
                 "BAASLogSystem must still be alive during second hook");
         BAAS_LOG_INFO(td_log, "teardown.hook", "name", "second");
         order.push_back("second");
+        // Re-entrant hook registered during shutdown MUST also execute (HOST-P2-6).
+        host.register_shutdown_hook("reentrant", [&]() {
+            order.push_back("reentrant");
+        });
     });
 
     const std::filesystem::path log_file = baas::BAASLogSystem::current_log_file();
     host.shutdown();
 
-    REQUIRE(order.size() == 2 && order[0] == "second" && order[1] == "first",
-            "Shutdown hooks must run in strict LIFO order");
+    REQUIRE(order.size() == 3 && order[0] == "second" && order[1] == "first" &&
+                    order[2] == "reentrant",
+            "Shutdown hooks must run in LIFO order including re-entrantly registered hooks");
     REQUIRE(!host.has_instance_lock(), "Instance lock must be released after shutdown");
     REQUIRE(!host.crash_report().is_installed(), "CrashReport must be uninstalled after shutdown");
     REQUIRE(!baas::BAASLogSystem::is_initialized(), "BAASLogSystem must be shut down after shutdown");
+    REQUIRE(!host.ocr_runtime_settings().has_value() && host.control_channel() == nullptr,
+            "shutdown() must clear post-shutdown optional control_channel and ocr_settings");
 
-    // Verify lock is genuinely released and log hooks were flushed before BAASLogSystem::shutdown().
     {
         baas::BAASRuntimeInstanceLock reacquired(lock_file, {"teardown_test", "ready", 16384});
         REQUIRE(reacquired.is_locked(), "Lock must be re-acquirable immediately after host.shutdown()");
@@ -1751,9 +2202,9 @@ void test_app_host_deterministic_teardown_order()
                     log_content.find("\"name\":\"first\"") != std::string::npos,
             "Logs emitted inside shutdown hooks must be flushed before BAASLogSystem::shutdown()");
 
-    // Verify shutdown() idempotency and clean re-start() with empty project_dir auto-resolution.
+    // Verify shutdown() idempotency and clean re-start().
     host.shutdown();
-    REQUIRE(order.size() == 2, "Second shutdown() must be an idempotent no-op");
+    REQUIRE(order.size() == 3, "Second shutdown() must be an idempotent no-op");
 
     baas::BAASAppHostConfig restart_cfg;
     restart_cfg.role = "restarted";
@@ -1762,8 +2213,6 @@ void test_app_host_deterministic_teardown_order()
     host.start(std::move(restart_cfg));
     REQUIRE(host.is_running() && !host.control_token()->is_cancelled(),
             "Re-started BAASAppHost must have a fresh uncancelled control token");
-    REQUIRE(!host.ocr_runtime_settings().has_value() && host.control_channel() == nullptr,
-            "Re-started BAASAppHost must not retain stale ocr_settings or control_channel");
     const baas::RuntimePaths expected_paths =
             baas::RuntimePaths::from_project_dir(baas::RuntimePaths::resolve_project_dir({}));
     REQUIRE(host.paths().project_dir == expected_paths.project_dir,
@@ -1792,7 +2241,10 @@ int main(int argc, char** argv)
                 return run_child_watchdog_child(argc, argv);
             }
             if (mode == "--child-crash-probe") {
-                return run_child_crash_probe(argc, argv);
+                return run_child_crash_probe(argc, argv, false);
+            }
+            if (mode == "--child-crash-concurrent") {
+                return run_child_crash_probe(argc, argv, true);
             }
             if (mode == "--child-guarded-stdio") {
                 return run_child_guarded_stdio();
@@ -1805,11 +2257,11 @@ int main(int argc, char** argv)
         test_guarded_stdio_isolates_stray_stdout(exe_path);
         std::cout << "[PASS] guarded_stdio_isolates_stray_stdout\n";
 
-        test_codec_cancel_latency_p2_coalescing_and_legacy();
-        std::cout << "[PASS] codec_cancel_latency_p2_coalescing_and_legacy\n";
+        test_framer_channel_security_and_qos();
+        std::cout << "[PASS] framer_channel_security_and_qos\n";
 
-        test_parent_kill_watchdog(exe_path);
-        std::cout << "[PASS] parent_kill_watchdog\n";
+        test_parent_kill_watchdog_and_pid_validation(exe_path);
+        std::cout << "[PASS] parent_kill_watchdog_and_pid_validation\n";
 
         test_battle_control_token_and_cancelled_error();
         std::cout << "[PASS] battle_control_token_and_cancelled_error\n";

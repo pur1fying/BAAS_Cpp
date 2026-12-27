@@ -11,6 +11,7 @@
 #include "log/BAASModuleLogger.h"
 #include "utils.h"
 #include "utils/BAASChronoUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -58,8 +59,10 @@ UpdaterResult ObjectPositionUpdater::update(const UpdaterRoundRequest& req)
     yolo_res y_result;
     _yolo->run_session(req.frame.canonical_1280(), y_result, nms_op);
     _yolo_last_update_t = now_ms;
-    const auto t2 = BAASChronoUtil::getCurrentTimeMS();
-    BAAS_LOG_TRACE(kLog, "yolo_inference", "duration_ms", t2 - now_ms);
+    if (kLog.should_log(BAASLogLevel::TRACE)) {
+        const auto t2 = BAASChronoUtil::getCurrentTimeMS();
+        BAAS_LOG_TRACE(kLog, "yolo_inference", "duration_ms", t2 - now_ms);
+    }
     ++_total_yolo_frames;
     ++_last_log_frames;
 
@@ -141,8 +144,8 @@ void ObjectPositionUpdater::_init_yolo_d(const BAASUserConfig* user_config, cons
             break;
     }
     _yolo_update_itv = config.update_interval;
-    yolo_params_.model_path = BAAS_YOLO_MODEL_DIR / config.model;
-    yolo_params_.yaml_path = BAAS_YOLO_MODEL_DIR / model.yaml_path;
+    yolo_params_.model_path = BAAS_YOLO_MODEL_DIR / BAASTextUtil::utf8_to_path(config.model);
+    yolo_params_.yaml_path = BAAS_YOLO_MODEL_DIR / BAASTextUtil::utf8_to_path(model.yaml_path);
     if (user_config != nullptr) {
         auto* cfg = const_cast<BAASUserConfig*>(user_config);
         yolo_params_.iou_threshold = cfg->getFloat("/auto_fight/yolo/iou_threshold", 0.5f);

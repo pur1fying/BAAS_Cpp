@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <format>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +33,7 @@
 #include "module/auto_fight/workflow/WorkflowResources.h"
 #include "utils.h"
 #include "utils/BAASChronoUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -185,6 +185,11 @@ AutoFight::~AutoFight()
 
 void AutoFight::_ensure_running()
 {
+    if (cancel_reason_provider_) {
+        if (const auto reason = cancel_reason_provider_(); reason.has_value()) {
+            throw BAASRunCancelledError(reason->empty() ? std::string("Run cancelled") : *reason);
+        }
+    }
     if (baas != nullptr) {
         if (!baas->is_running()) {
             throw HumanTakeOverError("Stop signaled");
@@ -343,8 +348,16 @@ void AutoFight::set_event_sink(std::shared_ptr<RuntimeEventSink> sink) noexcept
 {
     event_sink_ = std::move(sink);
     if (event_sink_) {
-        event_sink_->set_workflow_identity(workflow_name, workflow_resources().identity);
+        event_sink_->set_workflow_identity(
+                workflow_name,
+                std::string(workflow_resource_identity())
+        );
     }
+}
+
+void AutoFight::set_cancel_reason_provider(CancelReasonProvider provider) noexcept
+{
+    cancel_reason_provider_ = std::move(provider);
 }
 
 void AutoFight::init_workflow(const std::filesystem::path& name)
@@ -531,11 +544,12 @@ void AutoFight::_resolve_workflow_path(const std::filesystem::path& name)
 {
     if (name.empty()) {
         workflow_name = config->getString("/auto_fight/workflow_name");
-        workflow_path = config->getPath("/auto_fight/workflow_name").string() + ".json";
+        workflow_path = config->getPath("/auto_fight/workflow_name");
     } else {
-        workflow_name = name.string();
-        workflow_path = name.string() + ".json";
+        workflow_name = BAASTextUtil::path_to_utf8(name);
+        workflow_path = name;
     }
+    workflow_path += ".json";
 
     workflow_path = BAAS_AUTO_FIGHT_WORKFLOW_DIR / workflow_path;
     BAAS_LOG_INFO(kLog, "autofight.workflow_load", "name", workflow_name, "path", workflow_path);
@@ -689,6 +703,31 @@ void AutoFight::start_state_transition(bool skip_enter_fight)
             const ScreenshotFrame frame = baas->latest_frame();
             cost_updater_->detect_max_cost(frame.canonical_1280(), baas->make_feature_context(false));
         }
+    } catch (const BAASRunCancelledError& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            event_sink_->emit_run_cancelled(curr, e.what());
+        }
+        throw;
+    } catch (const HumanTakeOverError& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            if (cancel_reason_provider_) {
+                if (const auto reason = cancel_reason_provider_(); reason.has_value()) {
+                    event_sink_->emit_run_cancelled(
+                            curr,
+                            reason->empty() ? std::string(e.what()) : *reason
+                    );
+                    throw;
+                }
+            }
+            event_sink_->emit_run_failed(curr, e.what());
+        }
+        throw;
     } catch (const std::exception& e) {
         if (event_sink_) {
             const std::string curr = (_curr_state_idx < all_states.size())
@@ -946,6 +985,31 @@ void AutoFight::_start_state_transition_loop()
                 event_sink_->emit_state_entered(next_name);
             }
         }
+    } catch (const BAASRunCancelledError& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            event_sink_->emit_run_cancelled(curr, e.what());
+        }
+        throw;
+    } catch (const HumanTakeOverError& e) {
+        if (event_sink_) {
+            const std::string curr = (_curr_state_idx < all_states.size())
+                    ? all_states[_curr_state_idx].name
+                    : start_state_name;
+            if (cancel_reason_provider_) {
+                if (const auto reason = cancel_reason_provider_(); reason.has_value()) {
+                    event_sink_->emit_run_cancelled(
+                            curr,
+                            reason->empty() ? std::string(e.what()) : *reason
+                    );
+                    throw;
+                }
+            }
+            event_sink_->emit_run_failed(curr, e.what());
+        }
+        throw;
     } catch (const std::exception& e) {
         if (event_sink_) {
             const std::string curr = (_curr_state_idx < all_states.size())
@@ -1121,11 +1185,14 @@ void AutoFight::_init_actions(const std::map<std::string, std::optional<ActionCo
 
 void AutoFight::update_screenshot()
 {
-    const auto t_start = BAASChronoUtil::getCurrentTimeMS();
+    const bool trace = kLog.should_log(BAASLogLevel::TRACE);
+    const auto t_start = trace ? BAASChronoUtil::getCurrentTimeMS() : 0LL;
     baas->i_update_screenshot_array();
     baas->reset_all_feature();
-    const auto t_end = BAASChronoUtil::getCurrentTimeMS();
-    BAAS_LOG_TRACE(kLog, "autofight.screenshot_updated", "elapsed_ms", t_end - t_start);
+    if (trace) {
+        const auto t_end = BAASChronoUtil::getCurrentTimeMS();
+        BAAS_LOG_TRACE(kLog, "autofight.screenshot_updated", "elapsed_ms", t_end - t_start);
+    }
 }
 
 BAAS_NAMESPACE_END

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 #include <utility>
+#include <vector>
 
 #include "BAASExceptions.h"
 #include "utils/BAASTextUtil.h"
@@ -25,25 +26,27 @@ std::string sanitize_text(const std::string& value)
     return BAASTextUtil::sanitize_utf8(value);
 }
 
-void sanitize_json_strings(nlohmann::json& value)
+void sanitize_json_strings(nlohmann::json& root)
 {
-    if (value.is_string()) {
-        std::string& text = value.get_ref<std::string&>();
-        if (!BAASTextUtil::validate_utf8(text).ok) {
-            text = BAASTextUtil::sanitize_utf8(text);
-        }
-        return;
-    }
-    if (value.is_array()) {
-        for (auto& item : value) {
-            sanitize_json_strings(item);
-        }
-        return;
-    }
-    if (value.is_object()) {
-        for (auto& [key, item] : value.items()) {
-            (void)key;
-            sanitize_json_strings(item);
+    std::vector<nlohmann::json*> stack;
+    stack.push_back(&root);
+    while (!stack.empty()) {
+        nlohmann::json* current = stack.back();
+        stack.pop_back();
+        if (current->is_string()) {
+            std::string& text = current->get_ref<std::string&>();
+            if (!BAASTextUtil::validate_utf8(text).ok) {
+                text = BAASTextUtil::sanitize_utf8(text);
+            }
+        } else if (current->is_array()) {
+            for (auto& item : *current) {
+                stack.push_back(&item);
+            }
+        } else if (current->is_object()) {
+            for (auto& [key, item] : current->items()) {
+                (void)key;
+                stack.push_back(&item);
+            }
         }
     }
 }
@@ -193,6 +196,14 @@ void RuntimeEventSink::emit_transition_selected(
 void RuntimeEventSink::emit_run_completed(const std::string& state_id)
 {
     emit("run-completed", {{"state_id", state_id}});
+}
+
+void RuntimeEventSink::emit_run_cancelled(
+        const std::string& state_id,
+        const std::string& reason
+)
+{
+    emit("run-cancelled", {{"state_id", state_id}, {"reason", reason}});
 }
 
 void RuntimeEventSink::emit_missing_yolo(const std::string& message)

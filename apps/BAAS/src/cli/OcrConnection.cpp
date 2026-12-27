@@ -32,16 +32,27 @@ std::unique_ptr<IOcrBackend> connect_ocr(
             std::filesystem::file_size(path) > 16384) {
             throw std::runtime_error("Invalid runtime file");
         }
-        std::ifstream input(path);
-        record = nlohmann::json::parse(input);
-        if (record.at("role") != "ocr_serve" || record.at("commit") != GIT_HASH ||
-            record.at("protocol_version") != 1 || !record.at("auth_required").get<bool>() ||
-            (!endpoint.empty() && endpoint != record.at("url").get<std::string>())) {
-            throw std::runtime_error("Runtime identity mismatch");
-        }
-        endpoint = record.at("url");
-        if (token.empty()) {
-            token = record.value("auth_token", "");
+        try {
+            std::ifstream input(path);
+            record = nlohmann::json::parse(input);
+            if (!record.is_object() ||
+                !record.contains("role") || !record.contains("commit") ||
+                !record.contains("protocol_version") || !record.contains("auth_required") ||
+                !record.contains("url") ||
+                !record.at("auth_required").is_boolean() || !record.at("url").is_string()) {
+                throw std::runtime_error("Invalid runtime file");
+            }
+            if (record.at("role") != "ocr_serve" || record.at("commit") != GIT_HASH ||
+                record.at("protocol_version") != 1 || !record.at("auth_required").get<bool>() ||
+                (!endpoint.empty() && endpoint != record.at("url").get<std::string>())) {
+                throw std::runtime_error("Runtime identity mismatch");
+            }
+            endpoint = record.at("url").get<std::string>();
+            if (token.empty() && record.contains("auth_token") && record.at("auth_token").is_string()) {
+                token = record.at("auth_token").get<std::string>();
+            }
+        } catch (const nlohmann::json::exception&) {
+            throw std::runtime_error("Invalid runtime file");
         }
     }
     if (token.empty()) {

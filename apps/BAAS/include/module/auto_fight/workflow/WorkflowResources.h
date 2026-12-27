@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "module/auto_fight/workflow/WorkflowModel.h"
@@ -38,6 +39,8 @@ struct WorkflowResources {
 };
 
 // Defined by the build-generated WorkflowResources.cpp.
+[[nodiscard]] std::string_view workflow_resource_identity() noexcept;
+
 const WorkflowResources& workflow_resources();
 
 BAAS_NAMESPACE_END

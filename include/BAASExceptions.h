@@ -114,6 +114,15 @@ public:
     }
 };
 
+// Host-initiated run cancellation inheriting HumanTakeOverError so legacy action handlers never swallow stops.
+class BAASRunCancelledError : public HumanTakeOverError {
+public:
+    explicit BAASRunCancelledError(const std::string& msg = "Run cancelled")
+        : HumanTakeOverError(msg)
+    {
+    }
+};
+
 class GameStuckError : public BAASException {
 public:
     explicit GameStuckError(const std::string& msg)

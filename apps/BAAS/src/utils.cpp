@@ -75,6 +75,14 @@ void reset_globals() noexcept
     config_template = nullptr;
     owned_config_template.reset();
     owned_config_name_change.reset();
+    BAASProcedure::clear();
+    BAASFeature::clear();
+    if (resource != nullptr) {
+        try {
+            resource->clear();
+        } catch (...) {
+        }
+    }
     BAASStaticConfig::reset();
 }
 

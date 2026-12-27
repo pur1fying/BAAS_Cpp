@@ -2,7 +2,6 @@
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_COSTUPDATER_H_
 
 #include <filesystem>
-#include <format>
 #include <map>
 #include <string>
 #include <utility>

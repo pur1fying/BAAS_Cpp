@@ -38,7 +38,6 @@ BAASConfig::BAASConfig(
             );
         }
     } else {
-        BAAS_LOG_WARN(kLog, "config.not_exist", "path", path, "create", create);
         if (create) {
             BAAS_LOG_INFO(kLog, "config.creating", "path", path);
             if (path.has_parent_path()) {
@@ -49,6 +48,7 @@ BAASConfig::BAASConfig(
             ofs << "{}";
             return;
         }
+        BAAS_LOG_WARN(kLog, "config.not_exist", "path", path, "create", create);
         throw PathError("Config file not exist : [ " + BAASTextUtil::path_to_utf8(path) + " ]");
     }
 }

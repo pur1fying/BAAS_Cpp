@@ -96,7 +96,7 @@ target_link_libraries(
         BAAS::Protobuf
 )
 
-set(_baas_tool_packages baas-opencv baas-spdlog baas-simdutf)
+set(_baas_tool_packages baas-opencv baas-simdutf)
 if(TARGET BAAS::FFmpeg)
     list(APPEND _baas_tool_packages baas-ffmpeg)
 endif()

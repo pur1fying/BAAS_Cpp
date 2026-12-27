@@ -341,7 +341,13 @@ void test_ping_pong_limit_and_timeouts_and_cancellation()
         FakeProcedureContext stopped_ctx(100);
         stopped_ctx.running_ = false;
         ProcedureResult res;
-        proc.implement(stopped_ctx, res, nullptr, false);
+        bool caught_stopped = false;
+        try {
+            proc.implement(stopped_ctx, res, nullptr, false);
+        } catch (const HumanTakeOverError&) {
+            caught_stopped = true;
+        }
+        require(caught_stopped, "Stopped context must throw HumanTakeOverError");
         require(stopped_ctx.screenshot_updates_ == 0, "Stopped context must exit immediately without screenshot refresh");
 
         FakeProcedureContext cancel_throw_ctx(100);

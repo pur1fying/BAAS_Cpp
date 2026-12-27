@@ -724,6 +724,50 @@ void test_runtime_event_sink_contract_a()
                 "NDJSON file recorded run-started and run-failed");
         in.close();
         std::filesystem::remove(temp_ndjson);
+
+        // Verify host-initiated BAASRunCancelledError emits terminal run-cancelled instead of run-failed.
+        {
+            std::vector<Json> cancel_events;
+            auto cancel_sink = RuntimeEventSink::to_callback(
+                    [&](const Json& ev) { cancel_events.push_back(ev); },
+                    "wf-cancel",
+                    std::string(workflow_resource_identity()),
+                    "run-cancel"
+            );
+            auto cancel_ctx = std::make_unique<HeadlessTestActionContext>([]() { return 0.0; });
+            auto* raw_cancel_ctx = cancel_ctx.get();
+            AutoFight cancel_fight(
+                    std::move(cancel_ctx),
+                    AutoFight::HeadlessHooks{
+                        .ensure_running = []() { throw BAASRunCancelledError("host_shutdown"); },
+                        .next_fight_frame = [](cv::Mat&) { return false; }
+                    },
+                    1
+            );
+            raw_cancel_ctx->bind(&cancel_fight);
+            cancel_fight.set_event_sink(cancel_sink);
+            cancel_fight.init_workflow_from_model(parse_checked_workflow({
+                {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array()}}},
+                {"start_state", "entry"},
+                {"actions", Json::object()},
+                {"conditions", Json::object()},
+                {"states", {{"entry", Json::object()}}}
+            }), {});
+
+            bool caught_cancelled = false;
+            try {
+                cancel_fight.run_state_transition_loop();
+            } catch (const BAASRunCancelledError&) {
+                caught_cancelled = true;
+            }
+            require(caught_cancelled, "BAASRunCancelledError propagated");
+            require(cancel_events.size() == 2 &&
+                    cancel_events[0].at("kind") == "run-started" &&
+                    cancel_events[1].at("kind") == "run-cancelled" &&
+                    cancel_events[1].at("state_id") == "entry" &&
+                    cancel_events[1].at("reason") == "host_shutdown",
+                    "BAASRunCancelledError recorded run-cancelled terminal event");
+        }
     }
 }
 

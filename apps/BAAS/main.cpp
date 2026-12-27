@@ -4,8 +4,11 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -32,6 +35,7 @@
 #include "cli/BAASMcpCommand.h"
 #include "cli/BAASOcrCommand.h"
 #include "cli/BAASVersionCommand.h"
+#include "cli/HostConfigBuilders.h"
 #include "cli/OcrCommand.h"
 #include "cli/OcrConnection.h"
 #include "cli/OcrServeCommand.h"
@@ -57,23 +61,6 @@ namespace {
 
 const auto kLog = baas::baas_get_logger("cli.main");
 
-std::string read_env_ipc_token()
-{
-#ifdef _WIN32
-    char* raw = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&raw, &len, "BAAS_IPC_TOKEN") != 0 || raw == nullptr) {
-        return {};
-    }
-    std::string out(raw);
-    std::free(raw);
-    return out;
-#else
-    const char* raw = std::getenv("BAAS_IPC_TOKEN");
-    return raw != nullptr ? std::string(raw) : std::string{};
-#endif
-}
-
 std::string default_run_id()
 {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -92,75 +79,6 @@ bool looks_like_json_file_path(const std::string& spec)
     return candidate.extension() == ".json" || candidate.has_parent_path();
 }
 
-baas::BAASLogConfig build_fight_log_config(
-        const baas::BAASFightOptions& opts,
-        const std::filesystem::path& resolved_project_dir,
-        const std::string& captured_ipc_token
-)
-{
-    baas::BAASLogConfig log_cfg;
-    log_cfg.role = "fight";
-    log_cfg.run_id = opts.run_id;
-    log_cfg.stderr_format = (opts.logging.log_format == "json")
-            ? baas::BAASLogFormat::JSONL
-            : baas::BAASLogFormat::TEXT;
-    log_cfg.file_format = log_cfg.stderr_format;
-
-    baas::BAASLogLevel level = baas::BAASLogLevel::INFO;
-    if (!opts.logging.log_level.empty() && baas::baas_try_parse_log_level(opts.logging.log_level, level)) {
-        log_cfg.default_level = level;
-        log_cfg.stderr_level = level;
-        log_cfg.file_level = level;
-    }
-
-    const std::filesystem::path default_log_dir =
-            baas::RuntimePaths::from_project_dir(resolved_project_dir).output_dir;
-    if (opts.logging.log_mode == "null") {
-        log_cfg.mode = baas::BAASLogMode::NULL_SINK;
-    } else if (opts.logging.log_mode == "file") {
-        log_cfg.mode = baas::BAASLogMode::FILE_ONLY;
-        log_cfg.log_dir = opts.logging.log_dir.empty()
-                ? default_log_dir
-                : baas::BAASTextUtil::utf8_to_path(opts.logging.log_dir);
-    } else if (opts.logging.log_mode == "stderr_and_file") {
-        log_cfg.mode = baas::BAASLogMode::STDERR_AND_FILE;
-        log_cfg.log_dir = opts.logging.log_dir.empty()
-                ? default_log_dir
-                : baas::BAASTextUtil::utf8_to_path(opts.logging.log_dir);
-    } else {
-        log_cfg.mode = baas::BAASLogMode::STDERR_ONLY;
-    }
-
-    if (!captured_ipc_token.empty()) {
-        log_cfg.redact_secrets.push_back(captured_ipc_token);
-    }
-    return log_cfg;
-}
-
-baas::BAASControlChannelConfig build_fight_control_config(
-        const baas::BAASControlHandleOptions& opts
-)
-{
-    baas::BAASControlChannelConfig ch_cfg;
-    ch_cfg.role = "fight";
-    ch_cfg.cancel_on_pipe_eof = true;
-    if (opts.control_mode == "inherited_handles") {
-        ch_cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
-#ifdef _WIN32
-        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_handle);
-        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_handle);
-#else
-        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_fd);
-        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_fd);
-#endif
-    } else if (opts.control_mode == "guarded_stdio") {
-        ch_cfg.mode = baas::BAASControlTransportMode::GUARDED_STDIO;
-    } else {
-        ch_cfg.mode = baas::BAASControlTransportMode::LEGACY_V1_STDIO;
-    }
-    return ch_cfg;
-}
-
 int run_fight_command(
         const baas::BAASFightOptions& opts,
         const std::string& captured_ipc_token
@@ -169,19 +87,28 @@ int run_fight_command(
     const std::filesystem::path resolved_project_dir = baas::RuntimePaths::resolve_project_dir(
             baas::BAASTextUtil::utf8_to_path(opts.project.project_dir)
     );
+    const std::string run_id = opts.run_id.empty() ? default_run_id() : opts.run_id;
 
     baas::BAASAppHostConfig host_cfg;
     host_cfg.role = "fight";
     host_cfg.project_dir = resolved_project_dir;
     host_cfg.init_winsock = true;
     host_cfg.enable_logging = true;
-    host_cfg.log_config = build_fight_log_config(opts, resolved_project_dir, captured_ipc_token);
+    host_cfg.log_config = baas::baas_make_log_config(
+            opts.logging,
+            resolved_project_dir,
+            "fight",
+            run_id,
+            captured_ipc_token.empty()
+                    ? std::vector<std::string>{}
+                    : std::vector<std::string>{captured_ipc_token}
+    );
     host_cfg.enable_crash_report = true;
     host_cfg.load_ocr_runtime_settings = true;
     host_cfg.enable_process_control = true;
     host_cfg.process_control_config.parent_pid = opts.supervision.parent_pid;
     host_cfg.enable_control_channel = true;
-    host_cfg.control_channel_config = build_fight_control_config(opts.control);
+    host_cfg.control_channel_config = baas::baas_make_control_channel_config(opts.control, "fight");
 
     baas::BAASAppHost host(std::move(host_cfg));
     // LIFO teardown: BAASOCR::shutdown() runs first, then reset_globals(), before CrashReport & LogSystem.
@@ -192,13 +119,26 @@ int run_fight_command(
         baas::BAASOCR::shared().shutdown();
     });
 
+    struct SessionCancelSlot {
+        std::mutex mutex;
+        std::weak_ptr<baas::BAAS> weak_session;
+    };
+    auto cancel_slot = std::make_shared<SessionCancelSlot>();
+    host.control_token()->on_cancel([cancel_slot]() {
+        std::lock_guard<std::mutex> lock(cancel_slot->mutex);
+        if (auto locked = cancel_slot->weak_session.lock()) {
+            locked->stop();
+        }
+    });
+
     try {
+        host.control_token()->throw_if_cancelled();
         auto remote = baas::connect_ocr(opts.ocr_client.ocr_server, opts.ocr_client.runtime_file);
         const baas::BAASOcrRuntimeSettings* ocr_settings =
                 host.ocr_runtime_settings().has_value() ? &(*host.ocr_runtime_settings()) : nullptr;
         baas::init_globals(host.paths().project_dir, !remote, ocr_settings);
 
-        const std::string run_id = opts.run_id.empty() ? default_run_id() : opts.run_id;
+        const std::string resource_identity(baas::workflow_resource_identity());
         std::shared_ptr<baas::RuntimeEventSink> event_sink;
         const auto& channel = host.control_channel();
         if (channel && channel->transport_mode() != baas::BAASControlTransportMode::LEGACY_V1_STDIO) {
@@ -236,26 +176,27 @@ int run_fight_command(
                         }
                     },
                     opts.workflow_id,
-                    baas::workflow_resources().identity,
+                    resource_identity,
                     run_id
             );
         } else if (!opts.event_stream.empty()) {
             if (opts.event_stream == "stdout") {
                 event_sink = baas::RuntimeEventSink::to_stdout(
                         opts.workflow_id,
-                        baas::workflow_resources().identity,
+                        resource_identity,
                         run_id
                 );
             } else {
                 event_sink = baas::RuntimeEventSink::to_file(
                         baas::BAASTextUtil::utf8_to_path(opts.event_stream),
                         opts.workflow_id,
-                        baas::workflow_resources().identity,
+                        resource_identity,
                         run_id
                 );
             }
         }
 
+        host.control_token()->throw_if_cancelled();
         std::shared_ptr<baas::BAAS> session;
         if (looks_like_json_file_path(opts.run_config)) {
             session = std::make_shared<baas::BAAS>(
@@ -268,18 +209,28 @@ int run_fight_command(
         }
 
         session->set_ocr_backend(std::move(remote));
-        std::weak_ptr<baas::BAAS> weak_session = session;
-        host.control_token()->on_cancel([weak_session]() {
-            if (auto locked = weak_session.lock()) {
-                locked->stop();
-            }
-        });
+        {
+            std::lock_guard<std::mutex> lock(cancel_slot->mutex);
+            cancel_slot->weak_session = session;
+        }
+        if (host.control_token()->is_cancelled()) {
+            session->stop();
+            host.control_token()->throw_if_cancelled();
+        }
 
         {
             baas::AutoFight fight(session.get());
             if (event_sink) {
                 fight.set_event_sink(event_sink);
             }
+            fight.set_cancel_reason_provider(
+                    [token = host.control_token()]() -> std::optional<std::string> {
+                        if (!token->is_cancelled()) {
+                            return std::nullopt;
+                        }
+                        return token->cancel_reason();
+                    }
+            );
             if (!opts.workflow_file.empty()) {
                 fight.init_workflow_file(baas::BAASTextUtil::utf8_to_path(opts.workflow_file));
             } else if (!opts.workflow_name.empty()) {
@@ -333,8 +284,7 @@ int main(int argc, char** argv)
 
     std::string captured_ipc_token;
     try {
-        captured_ipc_token = read_env_ipc_token();
-        baas::consume_ipc_environment();
+        captured_ipc_token = baas::consume_ipc_environment();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
@@ -370,7 +320,7 @@ int main(int argc, char** argv)
             }
             baas::BAASInfoRuntimeContext ctx = baas::baas_default_info_context();
             ctx.ort_version = OrtGetApiBase()->GetVersionString();
-            ctx.resource_identity = baas::workflow_resources().identity;
+            ctx.resource_identity = std::string(baas::workflow_resource_identity());
             return baas::baas_run_info_command(opts, std::cout, ctx);
         }
 

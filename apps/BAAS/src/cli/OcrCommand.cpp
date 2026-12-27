@@ -48,6 +48,20 @@ double elapsed_ms(Clock::time_point start)
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+void init_local_ocr(const std::string& project_dir, LocalOcrScopeGuard& ocr_guard)
+{
+    const auto resolved = RuntimePaths::resolve_project_dir(
+            BAASTextUtil::utf8_to_path(project_dir)
+    );
+    init_path(resolved);
+    ocr_guard.active = true;
+    static_config = BAASStaticConfig::getStaticConfig();
+    BAASOCR::shared().set_runtime_settings(
+            BAASOcrRuntimeSettings::load_or_default(runtime_paths())
+    );
+    BAASOCR::shared().update_valid_languages();
+}
+
 void prepare_language(const std::string& lang, int gpu_id)
 {
     if (BAASOCR::shared().init({lang}, gpu_id).at(0) == 0) {
@@ -87,24 +101,19 @@ int run_ocr_test_command(const BAASOcrTestOptions& options)
     LocalOcrScopeGuard ocr_guard;
     const auto start = Clock::now();
     try {
-        const auto resolved = RuntimePaths::resolve_project_dir(
-                BAASTextUtil::utf8_to_path(options.project.project_dir)
-        );
-        init_path(resolved);
-        ocr_guard.active = true;
-        static_config = BAASStaticConfig::getStaticConfig();
-        BAASOCR::shared().set_runtime_settings(
-                BAASOcrRuntimeSettings::load_or_default(runtime_paths())
-        );
-        BAASOCR::shared().update_valid_languages();
+        init_local_ocr(options.project.project_dir, ocr_guard);
     } catch (const std::exception&) {
-        const nlohmann::json failure = {
-            {"schema_version", 1}, {"protocol_version", 1}, {"version", BAAS_VERSION},
-            {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", nullptr},
-            {"suite_id", "ocr-models-v2.0.0-five-v1"}, {"ok", false},
-            {"results", nlohmann::json::array()}, {"total_ms", elapsed_ms(start)}, {"error_code", "OCR_SETUP"}
-        };
-        std::cout << failure.dump() << '\n';
+        if (options.output.json) {
+            const nlohmann::json failure = {
+                {"schema_version", 1}, {"protocol_version", 1}, {"version", BAAS_VERSION},
+                {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", nullptr},
+                {"suite_id", "ocr-models-v2.0.0-five-v1"}, {"ok", false},
+                {"results", nlohmann::json::array()}, {"total_ms", elapsed_ms(start)}, {"error_code", "OCR_SETUP"}
+            };
+            std::cout << failure.dump() << '\n';
+        } else {
+            std::cout << "OCR test setup failed (OCR_SETUP)\n";
+        }
         return 1;
     }
 
@@ -154,13 +163,31 @@ int run_ocr_test_command(const BAASOcrTestOptions& options)
         results.push_back(std::move(row));
     }
 
-    const nlohmann::json report = {
-        {"schema_version", 1}, {"protocol_version", 1}, {"version", BAAS_VERSION},
-        {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", options.gpu_id < 0 ? "cpu" : "cuda"},
-        {"suite_id", "ocr-models-v2.0.0-five-v1"}, {"ok", success},
-        {"results", std::move(results)}, {"total_ms", elapsed_ms(start)}
-    };
-    std::cout << report.dump() << '\n';
+    const double total_ms = elapsed_ms(start);
+    const std::string provider = options.gpu_id < 0 ? "cpu" : "cuda";
+    if (options.output.json) {
+        const nlohmann::json report = {
+            {"schema_version", 1}, {"protocol_version", 1}, {"version", BAAS_VERSION},
+            {"commit", GIT_HASH}, {"platform", BAAS_PLATFORM_ID}, {"provider", provider},
+            {"suite_id", "ocr-models-v2.0.0-five-v1"}, {"ok", success},
+            {"results", std::move(results)}, {"total_ms", total_ms}
+        };
+        std::cout << report.dump() << '\n';
+    } else {
+        for (const auto& row : results) {
+            const bool row_ok = row.at("ok").get<bool>();
+            std::cout << (row_ok ? "[PASS] " : "[FAIL] ")
+                      << row.at("lang").get<std::string>()
+                      << " (" << static_cast<int>(row.at("elapsed_ms").get<double>()) << " ms)";
+            if (!row_ok && row.at("error_code").is_string()) {
+                std::cout << " error=" << row.at("error_code").get<std::string>();
+            }
+            std::cout << '\n';
+        }
+        std::cout << "OCR test " << (success ? "PASSED" : "FAILED")
+                  << " (provider=" << provider
+                  << ", total_ms=" << static_cast<int>(total_ms) << ")\n";
+    }
     return success ? 0 : 1;
 }
 
@@ -179,16 +206,7 @@ int run_ocr_run_command(const BAASOcrRunOptions& options)
         }
         backend->init_languages({options.lang});
     } else {
-        const auto resolved = RuntimePaths::resolve_project_dir(
-                BAASTextUtil::utf8_to_path(options.project.project_dir)
-        );
-        init_path(resolved);
-        ocr_guard.active = true;
-        static_config = BAASStaticConfig::getStaticConfig();
-        BAASOCR::shared().set_runtime_settings(
-                BAASOcrRuntimeSettings::load_or_default(runtime_paths())
-        );
-        BAASOCR::shared().update_valid_languages();
+        init_local_ocr(options.project.project_dir, ocr_guard);
         prepare_language(options.lang, options.gpu_id);
         backend = std::make_unique<LocalOcrBackend>();
     }

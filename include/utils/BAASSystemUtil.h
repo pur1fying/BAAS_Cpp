@@ -17,7 +17,6 @@ struct BAASProcessOptions {
     std::uint32_t timeout_ms = 0; // 0 means wait indefinitely.
     bool capture_stdout = true;
     bool capture_stderr = true;
-    bool inherit_handles = false;
     std::size_t max_output_bytes = 4U * 1024U * 1024U;
 };
 
@@ -69,11 +68,6 @@ public:
 
     // Quote one Windows argument according to CommandLineToArgvW rules.
     [[nodiscard]] static std::wstring quote_windows_arg(std::wstring_view arg);
-
-    // Legacy string-command wrappers retained for Stage 1A compatibility (routed via run_process).
-    static void executeCommandWithoutOutPut(const std::string& command);
-
-    static std::string executeCommandAndGetOutput(const std::string& command);
 };
 
 BAAS_NAMESPACE_END

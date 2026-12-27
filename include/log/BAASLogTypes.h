@@ -51,12 +51,14 @@ enum class BAASLogFieldKind : std::uint8_t {
 
 struct BAASLogFieldView {
     std::string_view key;
+    union {
+        std::string_view str_val{};
+        std::int64_t i64_val;
+        std::uint64_t u64_val;
+        double dbl_val;
+        bool bool_val;
+    };
     BAASLogFieldKind kind = BAASLogFieldKind::STRING;
-    std::string_view str_val;
-    std::int64_t i64_val = 0;
-    std::uint64_t u64_val = 0;
-    double dbl_val = 0.0;
-    bool bool_val = false;
 };
 
 struct BAASLogRetentionConfig {

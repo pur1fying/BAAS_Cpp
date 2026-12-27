@@ -79,6 +79,11 @@ public:
 
     void emit_run_completed(const std::string& state_id);
 
+    void emit_run_cancelled(
+            const std::string& state_id,
+            const std::string& reason
+    );
+
     void emit_missing_yolo(const std::string& message);
 
     void emit_run_failed(

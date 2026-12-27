@@ -21,20 +21,26 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "BAASLocalHttp.h"
+#include "RuntimePaths.h"
+#include "cli/HostConfigBuilders.h"
 #include "host/BAASAppHost.h"
 #include "host/BAASControlChannel.h"
 #include "host/BAASProcessControl.h"
 #include "host/BAASRuntimeInstanceLock.h"
+#include "log/BAASLogSystem.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASTextUtil.h"
 
 #include "module/auto_fight/authoring/AtomicFile.h"
@@ -51,12 +57,15 @@ BAAS_NAMESPACE_BEGIN
 
 namespace {
 
+const auto kLog = baas_get_logger("mcp.server");
+
 // A stalled diagnostics consumer must not prevent RPC replies or supervised shutdown.
 class McpDiagnostics {
 public:
 #ifdef _WIN32
     McpDiagnostics()
     {
+        add_redact_secret(raw_ipc_token_from_environment());
         if (GetFileType(output_) != FILE_TYPE_PIPE) {
             return;
         }
@@ -80,21 +89,86 @@ public:
 #else
     McpDiagnostics()
     {
+        add_redact_secret(raw_ipc_token_from_environment());
         // Both CLI entry points own this process. A closed pipe is a failed write.
         std::signal(SIGPIPE, SIG_IGN);
     }
 #endif
 
+    void add_redact_secret(const std::string& secret)
+    {
+        if (secret.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(writer_);
+        if (std::find(secrets_.begin(), secrets_.end(), secret) == secrets_.end()) {
+            secrets_.push_back(secret);
+        }
+    }
+
     bool try_write(const std::string& message)
     {
-        if (message.empty() || message.size() >= 4096) {
+        if (message.empty()) {
             return false;
         }
         std::unique_lock lock(writer_, std::try_to_lock);
         if (!lock || disabled_) {
             return false;
         }
-        const auto line = message + '\n';
+        const std::string scrubbed = redact_locked(message);
+        return write_raw_locked(scrubbed);
+    }
+
+    // Redact secrets strictly inside JSON string values BEFORE serialization so tokens such as ":"
+    // or "\"" can never corrupt JSON structure.
+    bool try_write_json(const std::string& json_message)
+    {
+        if (json_message.empty()) {
+            return false;
+        }
+        std::unique_lock lock(writer_, std::try_to_lock);
+        if (!lock || disabled_) {
+            return false;
+        }
+        if (secrets_.empty()) {
+            return write_raw_locked(json_message);
+        }
+        try {
+            nlohmann::ordered_json doc = nlohmann::ordered_json::parse(json_message);
+            std::vector<nlohmann::ordered_json*> stack;
+            stack.push_back(&doc);
+            while (!stack.empty()) {
+                nlohmann::ordered_json* cur = stack.back();
+                stack.pop_back();
+                if (cur->is_string()) {
+                    std::string& val = cur->get_ref<std::string&>();
+                    val = redact_locked(val);
+                } else if (cur->is_array()) {
+                    for (auto& item : *cur) {
+                        stack.push_back(&item);
+                    }
+                } else if (cur->is_object()) {
+                    for (auto& [k, item] : cur->items()) {
+                        (void)k;
+                        stack.push_back(&item);
+                    }
+                }
+            }
+            return write_raw_locked(
+                    doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+            );
+        } catch (...) {
+            return write_raw_locked(redact_locked(json_message));
+        }
+    }
+
+private:
+    bool write_raw_locked(const std::string& payload)
+    {
+        if (payload.empty() || payload.size() >= 4096) {
+            return false;
+        }
+        const auto line = payload + '\n';
 #ifdef _WIN32
         DWORD written = 0;
         const bool ok = WriteFile(output_, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
@@ -124,10 +198,48 @@ public:
         }
         return complete;
     }
+    std::string redact_locked(const std::string& input) const
+    {
+        if (secrets_.empty()) {
+            return input;
+        }
+        std::size_t pos = 0;
+        std::string out;
+        bool matched_any = false;
+        while (pos < input.size()) {
+            std::size_t best_pos = std::string::npos;
+            std::size_t best_len = 0;
+            for (const std::string& secret : secrets_) {
+                const std::size_t found = input.find(secret, pos);
+                if (found != std::string::npos &&
+                    (found < best_pos || (found == best_pos && secret.size() > best_len))) {
+                    best_pos = found;
+                    best_len = secret.size();
+                }
+            }
+            if (best_pos == std::string::npos) {
+                if (!matched_any) {
+                    return input;
+                }
+                out.append(input.data() + pos, input.size() - pos);
+                break;
+            }
+            if (!matched_any) {
+                out.reserve(input.size());
+                matched_any = true;
+            }
+            if (best_pos > pos) {
+                out.append(input.data() + pos, best_pos - pos);
+            }
+            out.append("[REDACTED]");
+            pos = best_pos + best_len;
+        }
+        return out;
+    }
 
-private:
     std::mutex writer_;
     bool disabled_ = false;
+    std::vector<std::string> secrets_;
 #ifdef _WIN32
     HANDLE output_ = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode_ = 0;
@@ -168,19 +280,45 @@ public:
         if (token) {
             auto st = state_;
             token->on_cancel([st]() {
+                st->cancelled.store(true, std::memory_order_seq_cst);
+#ifdef _WIN32
+                int fast_yields = 0;
+                for (;;) {
+                    if (!st->in_blocking_read.load(std::memory_order_seq_cst)) {
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(st->mutex);
+                        if (!st->active || !st->in_blocking_read.load(std::memory_order_seq_cst)) {
+                            return;
+                        }
+                        if (st->in_handle != nullptr && st->in_handle != INVALID_HANDLE_VALUE) {
+                            (void)CancelIoEx(st->in_handle, nullptr);
+                        }
+                        if (st->reader_thread != nullptr && st->reader_thread != INVALID_HANDLE_VALUE) {
+                            (void)CancelSynchronousIo(st->reader_thread);
+                        }
+                    }
+                    if (fast_yields < 32) {
+                        ++fast_yields;
+                        SwitchToThread();
+                        continue;
+                    }
+                    std::unique_lock<std::mutex> lock(st->mutex);
+                    st->cv.wait_for(
+                            lock,
+                            std::chrono::milliseconds(1),
+                            [&]() {
+                                return !st->active ||
+                                       !st->in_blocking_read.load(std::memory_order_seq_cst);
+                            }
+                    );
+                }
+#else
                 std::lock_guard<std::mutex> lock(st->mutex);
-                st->cancelled.store(true, std::memory_order_release);
                 if (!st->active) {
                     return;
                 }
-#ifdef _WIN32
-                if (st->in_handle != nullptr && st->in_handle != INVALID_HANDLE_VALUE) {
-                    (void)CancelIoEx(st->in_handle, nullptr);
-                }
-                if (st->reader_thread != nullptr && st->reader_thread != INVALID_HANDLE_VALUE) {
-                    (void)CancelSynchronousIo(st->reader_thread);
-                }
-#else
                 if (st->wake_write_fd >= 0) {
                     const char b = 1;
                     const ssize_t ignored = ::write(st->wake_write_fd, &b, 1);
@@ -193,23 +331,26 @@ public:
 
     ~McpStdioLineReader() noexcept
     {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        state_->active = false;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->active = false;
 #ifdef _WIN32
-        if (state_->reader_thread != nullptr && state_->reader_thread != INVALID_HANDLE_VALUE) {
-            CloseHandle(state_->reader_thread);
-            state_->reader_thread = nullptr;
-        }
+            if (state_->reader_thread != nullptr && state_->reader_thread != INVALID_HANDLE_VALUE) {
+                CloseHandle(state_->reader_thread);
+                state_->reader_thread = nullptr;
+            }
 #else
-        if (state_->wake_read_fd >= 0) {
-            ::close(state_->wake_read_fd);
-            state_->wake_read_fd = -1;
-        }
-        if (state_->wake_write_fd >= 0) {
-            ::close(state_->wake_write_fd);
-            state_->wake_write_fd = -1;
-        }
+            if (state_->wake_read_fd >= 0) {
+                ::close(state_->wake_read_fd);
+                state_->wake_read_fd = -1;
+            }
+            if (state_->wake_write_fd >= 0) {
+                ::close(state_->wake_write_fd);
+                state_->wake_write_fd = -1;
+            }
 #endif
+        }
+        state_->cv.notify_all();
     }
 
     bool next_line(std::string& line)
@@ -230,14 +371,37 @@ public:
             if (state_->in_handle == nullptr || state_->in_handle == INVALID_HANDLE_VALUE) {
                 return false;
             }
+            struct ScopedReadGuard {
+                State& state;
+                explicit ScopedReadGuard(State& s) noexcept : state(s)
+                {
+                    state.in_blocking_read.store(true, std::memory_order_seq_cst);
+                }
+                ~ScopedReadGuard() noexcept
+                {
+                    state.in_blocking_read.store(false, std::memory_order_seq_cst);
+                    {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                    }
+                    state.cv.notify_all();
+                }
+            };
             DWORD got = 0;
-            if (!ReadFile(
+            bool read_ok = false;
+            {
+                ScopedReadGuard read_guard(*state_);
+                if (state_->cancelled.load(std::memory_order_seq_cst)) {
+                    return false;
+                }
+                read_ok = ReadFile(
                         state_->in_handle,
                         chunk.data(),
                         static_cast<DWORD>(chunk.size()),
                         &got,
                         nullptr
-                )) {
+                ) != FALSE;
+            }
+            if (!read_ok) {
                 if (state_->cancelled.load(std::memory_order_acquire)) {
                     return false;
                 }
@@ -294,7 +458,9 @@ public:
 private:
     struct State {
         std::mutex mutex;
+        std::condition_variable cv;
         std::atomic<bool> cancelled{false};
+        std::atomic<bool> in_blocking_read{false};
         bool active = true;
 #ifdef _WIN32
         HANDLE in_handle = INVALID_HANDLE_VALUE;
@@ -309,28 +475,6 @@ private:
     std::string buffered_;
     bool eof_ = false;
 };
-
-BAASControlChannelConfig build_mcp_control_config(const BAASControlHandleOptions& opts)
-{
-    BAASControlChannelConfig ch_cfg;
-    ch_cfg.role = "mcp";
-    ch_cfg.cancel_on_pipe_eof = true;
-    if (opts.control_mode == "inherited_handles") {
-        ch_cfg.mode = BAASControlTransportMode::INHERITED_HANDLES;
-#ifdef _WIN32
-        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_handle);
-        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_handle);
-#else
-        ch_cfg.in_handle = static_cast<std::intptr_t>(opts.control_in_fd);
-        ch_cfg.out_handle = static_cast<std::intptr_t>(opts.control_out_fd);
-#endif
-    } else if (opts.control_mode == "guarded_stdio") {
-        ch_cfg.mode = BAASControlTransportMode::GUARDED_STDIO;
-    } else {
-        ch_cfg.mode = BAASControlTransportMode::LEGACY_V1_STDIO;
-    }
-    return ch_cfg;
-}
 
 OrderedJson jsonrpc_result(const nlohmann::json& id, OrderedJson result)
 {
@@ -1236,6 +1380,7 @@ int run_auto_fight_mcp_server(
         std::string token;
         if (opts.transport == "http") {
             token = ipc_token_from_environment();
+            diagnostics.add_redact_secret(token);
             if (opts.no_auth &&
                 (opts.supervision.parent_pid > 0 || opts.require_auth || !token.empty())) {
                 diagnostics.try_write("Conflicting MCP authentication options");
@@ -1264,11 +1409,33 @@ int run_auto_fight_mcp_server(
             return 1;
         }
 
+        // McpDiagnostics is the sole stderr writer in MCP mode so MCP_HTTP_LISTENING and
+        // JSON diagnostics are never interleaved by BAASNonBlockingStderrSink. Only enable
+        // BAASLogSystem in strict FILE_ONLY mode when file logging is requested.
+        const bool enable_mcp_file_logging =
+                opts.logging.log_mode == "file" ||
+                opts.logging.log_mode == "stderr_and_file" ||
+                (!opts.logging.log_dir.empty() && opts.logging.log_mode != "null");
+        const bool suppress_diagnostics =
+                opts.logging.log_mode == "file" || opts.logging.log_mode == "null";
+
         BAASAppHostConfig host_cfg;
         host_cfg.role = "mcp";
         host_cfg.project_dir = session->path_policy().canonical_root();
         host_cfg.init_winsock = (opts.transport == "http");
-        host_cfg.enable_logging = false;
+        host_cfg.enable_logging = enable_mcp_file_logging;
+        if (enable_mcp_file_logging) {
+            const std::filesystem::path fallback_log_root = RuntimePaths::resolve_project_dir({});
+            BAASLoggingOptions file_log_opts = opts.logging;
+            file_log_opts.log_mode = "file";
+            host_cfg.log_config = baas_make_log_config(
+                    file_log_opts,
+                    fallback_log_root,
+                    "mcp",
+                    {},
+                    token.empty() ? std::vector<std::string>{} : std::vector<std::string>{token}
+            );
+        }
         host_cfg.enable_crash_report = true;
         host_cfg.enable_instance_lock = true;
         host_cfg.instance_lock_file = baas_runtime_lock_path(
@@ -1285,11 +1452,13 @@ int run_auto_fight_mcp_server(
                 (opts.transport == "http") ||
                 (opts.control.control_mode == "inherited_handles");
         if (host_cfg.enable_control_channel) {
-            host_cfg.control_channel_config = build_mcp_control_config(opts.control);
+            host_cfg.control_channel_config = baas_make_control_channel_config(opts.control, "mcp");
         }
 
         BAASAppHost host(std::move(host_cfg));
 
+        const std::string workspace_utf8 =
+                BAASTextUtil::path_to_utf8(session->path_policy().canonical_root());
         if (!legacy) {
             session->enable_workspace_events();
         }
@@ -1298,8 +1467,9 @@ int run_auto_fight_mcp_server(
             (void)_setmode(_fileno(stdin), _O_BINARY);
             (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
-            if (!legacy) {
-                diagnostics.try_write(session->status_json("stdio", ""));
+            BAAS_LOG_INFO(kLog, "mcp.started", "transport", "stdio", "workspace", workspace_utf8);
+            if (!legacy && !suppress_diagnostics) {
+                diagnostics.try_write_json(session->status_json("stdio", ""));
             }
             McpStdioLineReader reader(host.control_token());
             std::string line;
@@ -1311,7 +1481,13 @@ int run_auto_fight_mcp_server(
                     continue;
                 }
                 const auto resp = session->handle_jsonrpc_line(line);
-                diagnostics.try_write(session->take_workspace_event());
+                const std::string event = session->take_workspace_event();
+                if (!event.empty()) {
+                    BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
+                    if (!suppress_diagnostics) {
+                        diagnostics.try_write_json(event);
+                    }
+                }
                 if (resp.has_value()) {
                     std::cout << *resp << '\n';
                     if (!std::cout.flush()) {
@@ -1320,6 +1496,7 @@ int run_auto_fight_mcp_server(
                     }
                 }
             }
+            BAAS_LOG_INFO(kLog, "mcp.stopped", "transport", "stdio");
             return 0;
         }
 
@@ -1328,7 +1505,11 @@ int run_auto_fight_mcp_server(
         std::mutex session_mutex;
         std::string endpoint;
 
-        svr.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
+        svr.Get("/healthz", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!local_http_request(req, bound_port)) {
+                res.status = 403;
+                return;
+            }
             res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
         });
 
@@ -1369,7 +1550,12 @@ int run_auto_fight_mcp_server(
                 reply = session->handle_jsonrpc_line(req.body);
                 event = session->take_workspace_event();
             }
-            diagnostics.try_write(event);
+            if (!event.empty()) {
+                BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
+                if (!suppress_diagnostics) {
+                    diagnostics.try_write_json(event);
+                }
+            }
             if (!reply.has_value()) {
                 res.status = 202;
                 return;
@@ -1401,18 +1587,6 @@ int run_auto_fight_mcp_server(
         // Serialize the workspace before announcing a usable HTTP endpoint.
         const std::string startup = legacy ? std::string{} : session->status_json("http", endpoint);
 
-        struct CancelWaiter {
-            std::mutex mutex;
-            std::condition_variable cv;
-            bool done = false;
-        };
-        auto waiter = std::make_shared<CancelWaiter>();
-        host.control_token()->on_cancel([waiter]() {
-            std::lock_guard<std::mutex> lock(waiter->mutex);
-            waiter->done = true;
-            waiter->cv.notify_all();
-        });
-
         bool supervised = false;
         std::jthread watcher([&](std::stop_token cancelled) {
             try {
@@ -1420,21 +1594,33 @@ int run_auto_fight_mcp_server(
                 if (!svr.is_running()) {
                     return;
                 }
-                if (!diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) && opts.port == 0) {
+                // Ephemeral ports (--port 0) must announce MCP_HTTP_LISTENING so the host can
+                // discover the bound port; fixed ports honor --log-mode file/null suppression.
+                const bool emit_listening = (!suppress_diagnostics) || (opts.port == 0);
+                if (emit_listening && !diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) &&
+                    opts.port == 0) {
                     svr.stop();
                     return;
                 }
-                diagnostics.try_write(startup);
-
-                const std::stop_callback stop_cb(cancelled, [waiter]() {
-                    std::lock_guard<std::mutex> lock(waiter->mutex);
-                    waiter->done = true;
-                    waiter->cv.notify_all();
-                });
-                {
-                    std::unique_lock<std::mutex> lock(waiter->mutex);
-                    waiter->cv.wait(lock, [&]() { return waiter->done; });
+                BAAS_LOG_INFO(
+                        kLog,
+                        "mcp.started",
+                        "transport",
+                        "http",
+                        "endpoint",
+                        endpoint,
+                        "workspace",
+                        workspace_utf8
+                );
+                if (!suppress_diagnostics) {
+                    diagnostics.try_write_json(startup);
                 }
+
+                const auto control_token = host.control_token();
+                const std::stop_callback stop_cb(cancelled, [control_token]() {
+                    control_token->request_cancel("server_exit");
+                });
+                control_token->wait_until_cancelled();
                 if (!cancelled.stop_requested()) {
                     supervised = true;
                 }
@@ -1449,6 +1635,7 @@ int run_auto_fight_mcp_server(
         svr.decommission();
         watcher.request_stop();
         watcher.join();
+        BAAS_LOG_INFO(kLog, "mcp.stopped", "transport", "http");
         return ok && supervised ? 0 : 1;
     } catch (const std::exception& error) {
         diagnostics.try_write(error.what());

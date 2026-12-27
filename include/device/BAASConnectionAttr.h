@@ -83,17 +83,32 @@ public:
 
     [[nodiscard]] inline bool is_network_device() const
     {
-        return BAASStringUtil::re_match(serial, R"(\d+\.\d+\.\d+\.\d+:\d+)");
+        std::size_t i = 0;
+        for (int part = 0; part < 5; ++part) {
+            const std::size_t start = i;
+            while (i < serial.size() && serial[i] >= '0' && serial[i] <= '9') {
+                ++i;
+            }
+            if (i == start) {
+                return false;
+            }
+            if (part < 4 && (i >= serial.size() || serial[i++] != (part < 3 ? '.' : ':'))) {
+                return false;
+            }
+        }
+        return i == serial.size();
     }
 
     [[nodiscard]] inline bool is_over_http() const
     {
-        return BAASStringUtil::re_match(serial, R"(^https?://)");
+        return serial.starts_with("http://") || serial.starts_with("https://");
     }
 
     [[nodiscard]] inline bool is_chinac_phone_cloud() const
     {
-        return BAASStringUtil::re_match(serial, R"(:30[0-9]$)");
+        return serial.size() >= 4 &&
+               serial.compare(serial.size() - 4, 3, ":30") == 0 &&
+               serial.back() >= '0' && serial.back() <= '9';
     }
 
     [[nodiscard]] inline bool is_bluestacks4_hyperv() const

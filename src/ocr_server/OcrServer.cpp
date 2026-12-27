@@ -136,6 +136,8 @@ OcrServer::OcrServer(OcrServerConfig config)
 {
     if (config_.host == "localhost") {
         config_.host = "127.0.0.1";
+    } else if (config_.host == "[::1]") {
+        config_.host = "::1";
     }
     if (config_.host != "127.0.0.1" && config_.host != "::1") {
         throw std::invalid_argument("OCR requires a loopback host");

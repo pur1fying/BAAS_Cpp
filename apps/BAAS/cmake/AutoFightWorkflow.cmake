@@ -58,20 +58,28 @@ if(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS)
 endif()
 
 if(NOT EMSCRIPTEN)
-    include("${BAAS_PROJECT_PATH}/apps/BAAS/cmake/BAASCliCore.cmake")
+    # Layer 1/3 pure native workflow file adapter (zero Layer 4 CLI dependency).
     add_library(BAAS_auto_fight_workflow_native STATIC
-            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowCheckCli.cpp"
             "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowFileParser.cpp")
     add_library(BAAS::AutoFightWorkflowNative ALIAS BAAS_auto_fight_workflow_native)
     target_link_libraries(BAAS_auto_fight_workflow_native
-            PUBLIC BAAS::AutoFightWorkflowCore
+            PUBLIC BAAS::AutoFightWorkflowCore)
+
+    # Layer 4 workflow check CLI adapter (linked only by BAAS_APP and baas_workflow_check).
+    include("${BAAS_PROJECT_PATH}/apps/BAAS/cmake/BAASCliCore.cmake")
+    add_library(BAAS_workflow_check_cli STATIC
+            "${BAAS_PROJECT_PATH}/apps/BAAS/src/module/auto_fight/workflow/WorkflowCheckCli.cpp")
+    add_library(BAAS::WorkflowCheckCli ALIAS BAAS_workflow_check_cli)
+    _baas_cli_apply_strict_options(BAAS_workflow_check_cli)
+    target_link_libraries(BAAS_workflow_check_cli
+            PUBLIC BAAS::AutoFightWorkflowNative
             PRIVATE BAAS::CliCore)
 endif()
 
 if(NOT EMSCRIPTEN AND NOT TARGET_OS_NAME STREQUAL "Android")
     add_executable(baas_workflow_check
             "${BAAS_PROJECT_PATH}/apps/BAAS/src/workflow_check_main.cpp")
-    target_link_libraries(baas_workflow_check PRIVATE BAAS::AutoFightWorkflowNative BAAS::CliCore)
+    target_link_libraries(baas_workflow_check PRIVATE BAAS::WorkflowCheckCli BAAS::CliCore)
     if(DEFINED GIT_COMMIT_HASH AND NOT "${GIT_COMMIT_HASH}" STREQUAL "")
         target_compile_definitions(baas_workflow_check PRIVATE BAAS_GIT_COMMIT="${GIT_COMMIT_HASH}")
     else()
@@ -88,9 +96,6 @@ if(NOT EMSCRIPTEN AND NOT TARGET_OS_NAME STREQUAL "Android")
             RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${_baas_workflow_check_out}"
             RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${_baas_workflow_check_out}"
     )
-    if(WIN32)
-        target_link_libraries(baas_workflow_check PRIVATE shell32)
-    endif()
 endif()
 
 option(BAAS_BUILD_WORKFLOW_FUZZER "Build libFuzzer harness for Workflow Core" OFF)
@@ -157,6 +162,49 @@ if(BUILD_TESTING AND NOT TARGET_OS_NAME STREQUAL "Android")
                     "${CMAKE_MAKE_PROGRAM}"
                     "${_baas_workflow_core_sources_joined}"
     )
+    if(WIN32)
+        set(_baas_boundary_env_mods "")
+        if(DEFINED CMAKE_RC_COMPILER AND NOT "${CMAKE_RC_COMPILER}" STREQUAL "" AND NOT "${CMAKE_RC_COMPILER}" MATCHES "NOTFOUND")
+            file(TO_CMAKE_PATH "${CMAKE_RC_COMPILER}" _baas_rc_path)
+            get_filename_component(_baas_rc_dir "${_baas_rc_path}" DIRECTORY)
+            list(APPEND _baas_boundary_env_mods "RC=set:${_baas_rc_path}")
+            list(APPEND _baas_boundary_env_mods "PATH=path_list_prepend:${_baas_rc_dir}")
+        endif()
+        if(DEFINED CMAKE_MT AND NOT "${CMAKE_MT}" STREQUAL "" AND NOT "${CMAKE_MT}" MATCHES "NOTFOUND")
+            file(TO_CMAKE_PATH "${CMAKE_MT}" _baas_mt_path)
+            get_filename_component(_baas_mt_dir "${_baas_mt_path}" DIRECTORY)
+            list(APPEND _baas_boundary_env_mods "PATH=path_list_prepend:${_baas_mt_dir}")
+        endif()
+        if(DEFINED CMAKE_CXX_COMPILER AND NOT "${CMAKE_CXX_COMPILER}" STREQUAL "")
+            file(TO_CMAKE_PATH "${CMAKE_CXX_COMPILER}" _baas_cxx_path)
+            get_filename_component(_baas_cxx_dir "${_baas_cxx_path}" DIRECTORY)
+            list(APPEND _baas_boundary_env_mods "PATH=path_list_prepend:${_baas_cxx_dir}")
+        endif()
+        if(DEFINED ENV{INCLUDE} AND NOT "$ENV{INCLUDE}" STREQUAL "")
+            set(_baas_inc_dirs "$ENV{INCLUDE}")
+            foreach(_baas_dir IN LISTS _baas_inc_dirs)
+                if(NOT "${_baas_dir}" STREQUAL "")
+                    file(TO_CMAKE_PATH "${_baas_dir}" _baas_dir_norm)
+                    list(APPEND _baas_boundary_env_mods "INCLUDE=path_list_append:${_baas_dir_norm}")
+                endif()
+            endforeach()
+        endif()
+        if(DEFINED ENV{LIB} AND NOT "$ENV{LIB}" STREQUAL "")
+            set(_baas_lib_dirs "$ENV{LIB}")
+            foreach(_baas_dir IN LISTS _baas_lib_dirs)
+                if(NOT "${_baas_dir}" STREQUAL "")
+                    file(TO_CMAKE_PATH "${_baas_dir}" _baas_dir_norm)
+                    list(APPEND _baas_boundary_env_mods "LIB=path_list_append:${_baas_dir_norm}")
+                endif()
+            endforeach()
+        endif()
+        if(_baas_boundary_env_mods)
+            set_tests_properties(
+                    BAASWorkflowDependencyBoundaryTest
+                    PROPERTIES ENVIRONMENT_MODIFICATION "${_baas_boundary_env_mods}"
+            )
+        endif()
+    endif()
 
     add_test(
             NAME BAASWorkflowResourceGeneratorTest
