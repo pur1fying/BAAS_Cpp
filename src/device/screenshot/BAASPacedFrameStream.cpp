@@ -59,26 +59,31 @@ void BAASPacedFrameStream::start()
         latest_ = PacedFrame{};
         has_latest_ = false;
         last_error_.clear();
+        emitted_frames_.store(0, std::memory_order_relaxed);
+        dropped_slots_.store(0, std::memory_order_relaxed);
+        queue_overflow_drops_.store(0, std::memory_order_relaxed);
+        duplicate_frames_.store(0, std::memory_order_relaxed);
+        stop_requested_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
     }
-
-    emitted_frames_.store(0, std::memory_order_relaxed);
-    dropped_slots_.store(0, std::memory_order_relaxed);
-    queue_overflow_drops_.store(0, std::memory_order_relaxed);
-    duplicate_frames_.store(0, std::memory_order_relaxed);
-    stop_requested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
 
     worker_ = std::thread(&BAASPacedFrameStream::capture_loop, this);
 }
 
 void BAASPacedFrameStream::stop()
 {
-    stop_requested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_requested_.store(true, std::memory_order_release);
+    }
     cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
-    running_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_.store(false, std::memory_order_release);
+    }
     cv_.notify_all();
 }
 
@@ -97,7 +102,9 @@ bool BAASPacedFrameStream::pop_frame(
             lock,
             timeout,
             [this]() {
-                return !queue_.empty() || !running_.load(std::memory_order_acquire);
+                return !queue_.empty() ||
+                       !running_.load(std::memory_order_acquire) ||
+                       stop_requested_.load(std::memory_order_acquire);
             }
     );
     if (!ready || queue_.empty()) {
@@ -179,7 +186,7 @@ void BAASPacedFrameStream::sleep_interruptible(
 void BAASPacedFrameStream::capture_loop()
 {
     BAASWaitTimer timer;
-    const bool paced = config_.target_fps > 0.0;
+    const bool paced = std::isfinite(config_.target_fps) && config_.target_fps > 0.0;
     const auto period_ns = paced
             ? std::chrono::nanoseconds(
                       (std::max)(1LL, static_cast<long long>(std::llround(1e9 / config_.target_fps)))
@@ -301,7 +308,10 @@ void BAASPacedFrameStream::capture_loop()
         last_error_ = "Unknown exception in BAASPacedFrameStream capture loop.";
     }
 
-    running_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_.store(false, std::memory_order_release);
+    }
     cv_.notify_all();
 }
 

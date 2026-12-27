@@ -2,9 +2,18 @@
 #include "device/BAASAdbUtils.h"
 #include "device/BAASConnection.h"
 #include "device/BAASConnectionAttr.h"
+#ifdef _WIN32
+#include "device/BAASLdopengl.h"
+#include "device/BAASNemu.h"
+#endif
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+#include "device/BAASScrcpyClient.h"
+#endif
 #include "device/NemuPixelConvert.h"
 #include "device/control/BAASControl.h"
 #include "device/control/BaseControl.h"
+#include "device/screenshot/AdbScreenshot.h"
+#include "device/screenshot/BAASPacedFrameStream.h"
 #include "device/screenshot/BAASScreenshot.h"
 #include "device/screenshot/BaseScreenshot.h"
 #include "device/utils.h"
@@ -20,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -28,10 +38,16 @@
 #include <vector>
 
 #include <opencv2/core/utility.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
+#include "BAASSocket.h"
+#include "RuntimePaths.h"
+#include "utils/BAASStringUtil.h"
+#include "utils/BAASSystemUtil.h"
+#include "utils/BAASTextUtil.h"
 
 using baas::BAASConnection;
 using baas::BAASConnectionAttr;
@@ -542,6 +558,625 @@ void test_nemu_pixel_convert_simd_equivalence()
     }
 }
 
+struct LoopbackListener {
+    baas::BAASSocket_t fd = INVALID_SOCKET;
+    std::uint16_t port = 0;
+
+    LoopbackListener()
+    {
+        require_true(baas::BAASSystemUtil::initWinsock(), "initWinsock failed");
+        fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        require_true(fd != INVALID_SOCKET, "failed to create loopback listener socket");
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        require_true(
+                bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR,
+                "failed to bind loopback listener socket"
+        );
+        require_true(listen(fd, 8) != SOCKET_ERROR, "failed to listen on loopback socket");
+
+        sockaddr_in bound{};
+#ifdef _WIN32
+        int bound_len = sizeof(bound);
+#else
+        socklen_t bound_len = sizeof(bound);
+#endif
+        require_true(
+                getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) != SOCKET_ERROR,
+                "getsockname failed"
+        );
+        port = ntohs(bound.sin_port);
+        require_true(port != 0, "ephemeral loopback port must be non-zero");
+    }
+
+    ~LoopbackListener()
+    {
+        if (fd != INVALID_SOCKET) {
+            baas::close_socket(fd);
+        }
+    }
+
+    LoopbackListener(const LoopbackListener&) = delete;
+    LoopbackListener& operator=(const LoopbackListener&) = delete;
+
+    [[nodiscard]] baas::BAASSocket_t accept_one() const
+    {
+        return accept(fd, nullptr, nullptr);
+    }
+};
+
+class ThrowingScreenshot final : public BaseScreenshot {
+public:
+    ThrowingScreenshot()
+        : BaseScreenshot(nullptr)
+    {
+    }
+
+    void init() override {}
+
+    ScreenshotFrame capture(
+            FramePool&,
+            const std::shared_ptr<FramePool>&,
+            std::uint64_t
+    ) override
+    {
+        throw std::runtime_error("simulated capture backend failure");
+    }
+
+    void screenshot(cv::Mat&) override
+    {
+        throw std::runtime_error("simulated capture backend failure");
+    }
+
+    void exit() override {}
+
+    bool is_lossy() override
+    {
+        return false;
+    }
+};
+
+void test_paced_frame_stream_rapid_start_stop_no_lost_wakeup()
+{
+    BackendCounters counters;
+    BAASScreenshot ss(std::make_unique<FakeScreenshot>(counters, 32, 32), 0.0);
+
+    baas::PacedFrameStreamConfig cfg;
+    cfg.target_fps = 120.0;
+    cfg.queue_capacity = 4;
+    cfg.spin_tail_us = 0;
+
+    baas::BAASPacedFrameStream stream(ss, cfg);
+
+    // Rapid start/stop cycles while a consumer waits with a long timeout (5s) must never stall.
+    for (int round = 0; round < 25; ++round) {
+        stream.start();
+
+        std::atomic<bool> consumer_entered{false};
+        std::thread consumer([&]() {
+            consumer_entered.store(true, std::memory_order_release);
+            baas::PacedFrame pf;
+            while (stream.pop_frame(pf, std::chrono::milliseconds(5000))) {
+                // Drain until stream stops.
+            }
+        });
+
+        while (!consumer_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        if (round % 3 == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        const auto stop_begin = std::chrono::steady_clock::now();
+        stream.stop();
+        consumer.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - stop_begin
+        ).count();
+        require_true(
+                elapsed_ms < 1500,
+                "BAASPacedFrameStream rapid start/stop suffered lost wakeup (elapsed_ms=" +
+                        std::to_string(elapsed_ms) + ")"
+        );
+        require_true(!stream.is_running(), "stream must report !is_running() after stop()");
+    }
+
+    // Worker exiting via backend exception must also wake blocked pop_frame() immediately.
+    BAASScreenshot failing_ss(std::make_unique<ThrowingScreenshot>(), 0.0);
+    baas::BAASPacedFrameStream failing_stream(failing_ss, cfg);
+    failing_stream.start();
+    const auto fail_begin = std::chrono::steady_clock::now();
+    baas::PacedFrame out_frame;
+    const bool got = failing_stream.pop_frame(out_frame, std::chrono::milliseconds(5000));
+    const auto fail_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - fail_begin
+    ).count();
+    failing_stream.stop();
+    require_true(!got, "failing stream must not emit a frame");
+    require_true(fail_elapsed_ms < 1500, "pop_frame must wake immediately on worker exception");
+    require_true(
+            !failing_stream.stats().last_error.empty(),
+            "failing stream stats must record worker error message"
+    );
+}
+
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+void test_scrcpy_client_abrupt_eof_no_deadlock()
+{
+    LoopbackListener listener;
+
+    baas::BAASSocket_t client_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    require_true(client_sock != INVALID_SOCKET, "failed to create scrcpy test client socket");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(listener.port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    require_true(
+            connect(client_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR,
+            "failed to connect scrcpy test client socket"
+    );
+    baas::BAASSocket_t server_sock = listener.accept_one();
+    require_true(server_sock != INVALID_SOCKET, "failed to accept scrcpy test server socket");
+
+    auto client = baas::BAASScrcpyClient::create_for_socket(client_sock, INVALID_SOCKET, "test_eof");
+    require_true(client->start_from_connected_socket(), "start_from_connected_socket must succeed");
+
+    std::promise<bool> woke_with_error;
+    auto woke_future = woke_with_error.get_future();
+    std::thread waiter([&]() {
+        try {
+            (void)client->capture_frame(nullptr, 1);
+            woke_with_error.set_value(false);
+        } catch (const baas::RuntimeError&) {
+            woke_with_error.set_value(true);
+        } catch (...) {
+            woke_with_error.set_value(false);
+        }
+    });
+
+    // Give waiter time to park in frame_cv_.wait, then abruptly close server side (EOF).
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    baas::close_socket(server_sock);
+
+    const auto status = woke_future.wait_for(std::chrono::milliseconds(2000));
+    require_true(
+            status == std::future_status::ready,
+            "BAASScrcpyClient::capture_frame deadlocked after abrupt video socket EOF"
+    );
+    require_true(woke_future.get(), "capture_frame must throw RuntimeError on video socket EOF");
+    waiter.join();
+    require_true(!client->get_alive(), "BAASScrcpyClient must mark alive=false on EOF");
+    client->stop();
+}
+#endif
+
+void test_adb_screenshot_png_preservation_and_configurable_port()
+{
+    // Build a deterministic 16x12 BGR test image and encode it to PNG.
+    cv::Mat expected(12, 16, CV_8UC3);
+    for (int y = 0; y < expected.rows; ++y) {
+        for (int x = 0; x < expected.cols; ++x) {
+            expected.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                    static_cast<unsigned char>((x * 13 + y * 5) & 0xFF),
+                    static_cast<unsigned char>((x * 7 + y * 17) & 0xFF),
+                    static_cast<unsigned char>((x * 3 + y * 29) & 0xFF)
+            );
+        }
+    }
+    std::vector<unsigned char> encoded_png;
+    require_true(cv::imencode(".png", expected, encoded_png), "imencode png failed");
+    const std::string base_png(reinterpret_cast<const char*>(encoded_png.data()), encoded_png.size());
+
+    // 1. Direct decode_png_bytes checks: trailing 0x0A, 0x0D, 0x0D 0x0A, and legacy PTY CRLF header.
+    const std::vector<std::string> variants = {
+            base_png,
+            base_png + "\n",
+            base_png + "\r",
+            base_png + "\r\n"
+    };
+    for (const auto& payload : variants) {
+        cv::Mat decoded;
+        require_true(
+                baas::AdbScreenshot::decode_png_bytes(payload, decoded),
+                "AdbScreenshot::decode_png_bytes must decode valid PNG preserving trailing 0x0A/0x0D"
+        );
+        require_true(
+                decoded.rows == expected.rows && decoded.cols == expected.cols &&
+                decoded.type() == expected.type() &&
+                std::memcmp(decoded.data, expected.data, expected.total() * expected.elemSize()) == 0,
+                "Decoded PNG pixels must match original losslessly"
+        );
+    }
+
+    std::string crlf_mangled;
+    crlf_mangled.reserve(base_png.size() + 32);
+    for (char ch : base_png) {
+        if (ch == '\n') {
+            crlf_mangled.push_back('\r');
+        }
+        crlf_mangled.push_back(ch);
+    }
+    {
+        cv::Mat decoded_crlf;
+        require_true(
+                baas::AdbScreenshot::decode_png_bytes(crlf_mangled, decoded_crlf),
+                "AdbScreenshot::decode_png_bytes must normalize legacy PTY CRLF-mangled PNG"
+        );
+        require_true(
+                std::memcmp(decoded_crlf.data, expected.data, expected.total() * expected.elemSize()) == 0,
+                "Legacy PTY CRLF-normalized PNG must match original losslessly"
+        );
+    }
+
+    // 2. Spin up a loopback mock ADB server on an ephemeral (non-5037) port to verify:
+    //    (a) configurable ADB host/port in list_device, iter_device, shellBytes, prepareSync/stat;
+    //    (b) binary shell stream preserves trailing 0x0D / 0x0A bytes verbatim.
+    LoopbackListener adb_server;
+    const std::string png_with_crlf_tail = base_png + "\r\n";
+    const std::string raw_binary_tail = std::string("BIN\x00\x01\r\n\n\r", 9);
+
+    auto read_adb_packet = [](baas::BAASSocket_t s, std::string& out) -> bool {
+        char len_buf[4];
+        int got = 0;
+        while (got < 4) {
+            const int n = recv(s, len_buf + got, 4 - got, 0);
+            if (n <= 0) {
+                return false;
+            }
+            got += n;
+        }
+        const int payload_len = baas::BAASStringUtil::hex2int(std::string(len_buf, 4), 4);
+        out.assign(static_cast<std::size_t>(payload_len), '\0');
+        int r = 0;
+        while (r < payload_len) {
+            const int n = recv(s, out.data() + r, payload_len - r, 0);
+            if (n <= 0) {
+                return false;
+            }
+            r += n;
+        }
+        return true;
+    };
+
+    std::atomic<bool> stop_server{false};
+    std::thread mock_server([&]() {
+        // Expect 4 connections: list_device, iter_device, shell screencap, shell binary tail, stat (5 total).
+        for (int req = 0; req < 5 && !stop_server.load(); ++req) {
+            baas::BAASSocket_t client = adb_server.accept_one();
+            if (client == INVALID_SOCKET) {
+                break;
+            }
+            std::string cmd;
+            if (!read_adb_packet(client, cmd)) {
+                baas::close_socket(client);
+                continue;
+            }
+            if (cmd == "host:devices") {
+                const std::string body = "emulator-5554\tdevice\n";
+                const std::string reply =
+                        "OKAY" + baas::BAASStringUtil::int2hex(static_cast<int>(body.size())) + body;
+                send(client, reply.data(), static_cast<int>(reply.size()), 0);
+            } else if (cmd == "host:transport:emulator-5554") {
+                send(client, "OKAY", 4, 0);
+                std::string subcmd;
+                if (read_adb_packet(client, subcmd)) {
+                    if (subcmd == "shell:screencap -p") {
+                        send(client, "OKAY", 4, 0);
+                        send(client, png_with_crlf_tail.data(), static_cast<int>(png_with_crlf_tail.size()), 0);
+                    } else if (subcmd == "shell:raw_tail") {
+                        send(client, "OKAY", 4, 0);
+                        send(client, raw_binary_tail.data(), static_cast<int>(raw_binary_tail.size()), 0);
+                    } else if (subcmd == "sync:") {
+                        send(client, "OKAY", 4, 0);
+                        // Read STAT + 4B path len + path.
+                        char hdr[8];
+                        int got = 0;
+                        while (got < 8) {
+                            const int n = recv(client, hdr + got, 8 - got, 0);
+                            if (n <= 0) {
+                                break;
+                            }
+                            got += n;
+                        }
+                        if (got == 8) {
+                            const int path_len =
+                                    static_cast<unsigned char>(hdr[4]) |
+                                    (static_cast<unsigned char>(hdr[5]) << 8) |
+                                    (static_cast<unsigned char>(hdr[6]) << 16) |
+                                    (static_cast<unsigned char>(hdr[7]) << 24);
+                            std::string path(static_cast<std::size_t>(path_len), '\0');
+                            int pr = 0;
+                            while (pr < path_len) {
+                                const int n = recv(client, path.data() + pr, path_len - pr, 0);
+                                if (n <= 0) {
+                                    break;
+                                }
+                                pr += n;
+                            }
+                            // Respond STAT + mode(4B) + size=12345(4B LE) + mtime(4B).
+                            std::string stat_resp = "STAT";
+                            stat_resp += baas::BAASStringUtil::changeEndian(0100644);
+                            stat_resp += baas::BAASStringUtil::changeEndian(12345);
+                            stat_resp += baas::BAASStringUtil::changeEndian(1700000000);
+                            send(client, stat_resp.data(), static_cast<int>(stat_resp.size()), 0);
+                        }
+                    }
+                }
+            }
+            baas::close_socket(client);
+        }
+    });
+
+    const std::string port_str = std::to_string(adb_server.port);
+    baas::BAASAdbClient custom_client("127.0.0.1", port_str, 2000.0);
+
+    std::vector<std::pair<std::string, int>> listed;
+    baas::BAASAdbClient::list_device(listed, "127.0.0.1", port_str, 2000.0);
+    require_true(
+            listed.size() == 1 && listed[0].first == "emulator-5554" && listed[0].second == 1,
+            "BAASAdbClient::list_device must support configurable non-5037 port"
+    );
+
+    auto iterated = custom_client.iter_device();
+    require_true(
+            iterated.size() == 1 && iterated[0]->getSerial() == "emulator-5554",
+            "BAASAdbClient::iter_device must query configured non-5037 port"
+    );
+
+    std::string captured_png;
+    require_true(iterated[0]->shellBytes("screencap -p", captured_png, 2000.0), "shellBytes screencap failed");
+    require_true(
+            captured_png == png_with_crlf_tail,
+            "ADB raw shellBytes must preserve trailing 0x0D/0x0A bytes verbatim"
+    );
+    cv::Mat decoded_wire;
+    require_true(
+            baas::AdbScreenshot::decode_png_bytes(captured_png, decoded_wire),
+            "decode_png_bytes must decode wire PNG with trailing 0x0D/0x0A"
+    );
+    require_true(
+            std::memcmp(decoded_wire.data, expected.data, expected.total() * expected.elemSize()) == 0,
+            "Wire PNG pixels must match expected"
+    );
+
+    std::string captured_tail;
+    require_true(iterated[0]->shellBytes("raw_tail", captured_tail, 2000.0), "shellBytes raw_tail failed");
+    require_true(
+            captured_tail == raw_binary_tail,
+            "Binary shell payload ending in 0x0D/0x0A must not be truncated"
+    );
+
+    const int remote_sz = iterated[0]->stat("/data/local/tmp/probe");
+    require_true(
+            remote_sz == 12345,
+            "BAASAdbBaseDevice::prepareSync/stat must use client configured non-5037 port"
+    );
+
+    stop_server.store(true);
+    mock_server.join();
+}
+
+void test_connection_attr_unicode_path_roundtrip()
+{
+    ScopedTempDir base("unicode_attr");
+    const std::filesystem::path unicode_dir =
+            base.dir / baas::BAASTextUtil::utf8_to_path("测试_テスト_café");
+    std::filesystem::create_directories(unicode_dir);
+
+    const std::string expected_emu_path = "D:/模拟器/MuMu_テスト/Player-12.0";
+    const std::filesystem::path cfg_file = unicode_dir / "config.json";
+    {
+        std::ofstream ofs(cfg_file, std::ios::binary);
+        ofs << "{\n"
+            << "    \"emulator\": {\n"
+            << "        \"serial\": \"16384\",\n"
+            << "        \"package_name\": \"auto\",\n"
+            << "        \"server\": \"auto\",\n"
+            << "        \"language\": \"auto\",\n"
+            << "        \"emulator_folder_path\": \"" << expected_emu_path << "\"\n"
+            << "    }\n"
+            << "}\n";
+    }
+
+    const BAASUserConfig user_cfg(cfg_file);
+    const DeviceConnectConfig connect_cfg = DeviceConnectConfig::from_user_config(user_cfg);
+    require_true(
+            connect_cfg.emulator_folder_path == expected_emu_path,
+            "DeviceConnectConfig::from_user_config must preserve UTF-8 Unicode emulator_folder_path"
+    );
+
+    const std::string cfg_utf8 = baas::BAASTextUtil::path_to_utf8(cfg_file);
+    BAASConnectionAttr attr_from_utf8_path(cfg_utf8);
+    require_true(
+            attr_from_utf8_path.get_serial() == "127.0.0.1:16384",
+            "BAASConnectionAttr(utf8_cfg_path) must load Unicode config path and revise serial"
+    );
+    require_true(
+            attr_from_utf8_path.connect_config().emulator_folder_path == expected_emu_path,
+            "BAASConnectionAttr(utf8_cfg_path) must round-trip UTF-8 emulator_folder_path without ACP corruption"
+    );
+
+    // Verify adb_binary() also round-trips a Unicode path cleanly in UTF-8.
+    const std::filesystem::path unicode_adb = unicode_dir / "adb.exe";
+    {
+        std::ofstream ofs(unicode_adb, std::ios::binary);
+        ofs << "stub";
+    }
+    const auto prev_paths = baas::runtime_paths();
+    auto custom_paths = prev_paths;
+    custom_paths.adb_path = unicode_adb;
+    baas::apply_runtime_paths(custom_paths);
+    const std::string resolved_adb = BAASConnectionAttr::adb_binary();
+    baas::apply_runtime_paths(prev_paths);
+    require_true(
+            resolved_adb == baas::BAASTextUtil::path_to_utf8(unicode_adb),
+            "BAASConnectionAttr::adb_binary must return exact UTF-8 for Unicode runtime adb_path"
+    );
+}
+
+class OverlapDetectControl final : public BaseControl {
+public:
+    OverlapDetectControl()
+        : BaseControl(nullptr)
+    {
+    }
+
+    void init() override {}
+
+    void click(
+            int,
+            int
+    ) override
+    {
+        enter_and_sleep();
+    }
+
+    void long_click(
+            int,
+            int,
+            double
+    ) override
+    {
+        enter_and_sleep();
+    }
+
+    void swipe(
+            int,
+            int,
+            int,
+            int,
+            double
+    ) override
+    {
+        enter_and_sleep();
+    }
+
+    void exit() override {}
+
+    std::atomic<int> in_flight{0};
+    std::atomic<int> max_in_flight{0};
+    std::atomic<int> completed{0};
+
+private:
+    void enter_and_sleep()
+    {
+        const int cur = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+        int prev_max = max_in_flight.load(std::memory_order_acquire);
+        while (cur > prev_max && !max_in_flight.compare_exchange_weak(prev_max, cur)) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        completed.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+void test_control_concurrency_and_nemu_bounds()
+{
+    // 1. Null connection must throw ValueError (runtime check, not Release-stripped assert).
+    bool ctrl_null_threw = false;
+    try {
+        BAASControl bad_ctrl("adb", 1.0, nullptr);
+        (void)bad_ctrl;
+    } catch (const baas::ValueError&) {
+        ctrl_null_threw = true;
+    }
+    require_true(ctrl_null_threw, "BAASControl(null connection) must throw ValueError");
+
+    bool shot_null_threw = false;
+    try {
+        BAASScreenshot bad_shot("adb", nullptr, 0.0);
+        (void)bad_shot;
+    } catch (const baas::ValueError&) {
+        shot_null_threw = true;
+    }
+    require_true(shot_null_threw, "BAASScreenshot(null connection) must throw ValueError");
+
+    // 2. Concurrent click/long_click/swipe through BAASControl must never interleave.
+    auto backend = std::make_unique<OverlapDetectControl>();
+    OverlapDetectControl* raw = backend.get();
+    BAASControl ctrl(std::move(backend), 1.0);
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 8; ++i) {
+                if ((t + i) % 3 == 0) {
+                    ctrl.click(100, 100, static_cast<std::uint8_t>(OFFSET_TYPE_NOCHANGE), 0, "mt_click");
+                } else if ((t + i) % 3 == 1) {
+                    ctrl.long_click(100, 100, 0.01, static_cast<std::uint8_t>(OFFSET_TYPE_NOCHANGE), 0);
+                } else {
+                    ctrl.swipe(10, 10, 200, 200, 0.01);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    require_true(raw->completed.load() == 48, "All 48 concurrent control actions must complete");
+    require_true(
+            raw->max_in_flight.load() == 1,
+            "BAASControl mutex must serialize concurrent click/long_click/swipe without interleaving"
+    );
+
+#ifdef _WIN32
+    // 3. BAASNemu touch target & finger/contact id bounds validation.
+    require_true(
+            baas::BAASNemu::validate_touch_target(1, 0, 0, 0, {1280, 720}, 0),
+            "Valid Nemu touch target at origin must pass"
+    );
+    require_true(
+            baas::BAASNemu::validate_touch_target(1, 0, 1279, 719, {1280, 720}, baas::BAASNemu::kMaxTouchContacts - 1),
+            "Valid Nemu touch target at max in-bounds coordinate and finger id must pass"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(0, 0, 100, 100, {1280, 720}, 0),
+            "Invalid Nemu connection_id <= 0 must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, -1, 100, 100, {1280, 720}, 0),
+            "Invalid Nemu display_id < 0 must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, 0, 100, 100, {1280, 720}, -1),
+            "Negative Nemu finger/contact id must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, 0, 100, 100, {1280, 720}, baas::BAASNemu::kMaxTouchContacts),
+            "Out-of-bounds Nemu finger/contact id must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, 0, -1, 100, {1280, 720}, 0),
+            "Negative x coordinate must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, 0, 1280, 100, {1280, 720}, 0),
+            "x >= width must be rejected"
+    );
+    require_true(
+            !baas::BAASNemu::validate_touch_target(1, 0, 100, 720, {1280, 720}, 0),
+            "y >= height must be rejected"
+    );
+
+    // 4. BAASLdopengl Unicode path missing DLL must throw LDOpenGLError cleanly (no ACP crash).
+    ScopedTempDir ld_temp("ld_unicode");
+    const std::filesystem::path ld_dir = ld_temp.dir / baas::BAASTextUtil::utf8_to_path("雷电模拟器_テスト");
+    std::filesystem::create_directories(ld_dir);
+    bool ld_threw = false;
+    try {
+        baas::BAASLdopengl ld(baas::BAASTextUtil::path_to_utf8(ld_dir));
+        (void)ld;
+    } catch (const baas::LDOpenGLError&) {
+        ld_threw = true;
+    }
+    require_true(ld_threw, "BAASLdopengl with Unicode path missing DLL must throw LDOpenGLError");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -553,6 +1188,13 @@ int main()
     test_polymorphic_raii_screenshot_and_control();
     test_frame_pool_and_screenshot_frame_plan_b();
     test_nemu_pixel_convert_simd_equivalence();
+    test_paced_frame_stream_rapid_start_stop_no_lost_wakeup();
+#ifdef BAAS_DEVICE_ENABLE_SCRCPY
+    test_scrcpy_client_abrupt_eof_no_deadlock();
+#endif
+    test_adb_screenshot_png_preservation_and_configurable_port();
+    test_connection_attr_unicode_path_roundtrip();
+    test_control_concurrency_and_nemu_bounds();
 
     std::cout << "DeviceLayerTest PASSED all checks." << std::endl;
     return 0;

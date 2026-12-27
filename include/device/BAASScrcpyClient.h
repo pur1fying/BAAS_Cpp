@@ -348,14 +348,43 @@ public:
 };
 
 class BAASScrcpyClient {
+private:
+    struct PassKey {
+        explicit PassKey() = default;
+    };
+
 public:
+    BAASScrcpyClient(
+            PassKey,
+            BAASConnection* connection
+    );
+
+    BAASScrcpyClient(
+            PassKey,
+            BAASSocket_t video_socket,
+            BAASSocket_t control_socket,
+            std::string serial
+    );
+
     static std::shared_ptr<BAASScrcpyClient> get_client(BAASConnection* connection);
+
+    // Attach to an already-connected video socket (for externally managed tunnels and unit tests).
+    static std::shared_ptr<BAASScrcpyClient> create_for_socket(
+            BAASSocket_t video_socket,
+            BAASSocket_t control_socket = INVALID_SOCKET,
+            const std::string& serial = "loopback"
+    );
 
     static void try_release_client(std::shared_ptr<BAASScrcpyClient>& client);
 
     ~BAASScrcpyClient();
 
+    BAASScrcpyClient(const BAASScrcpyClient&) = delete;
+    BAASScrcpyClient& operator=(const BAASScrcpyClient&) = delete;
+
     bool start();
+
+    bool start_from_connected_socket();
 
     bool stop();
 
@@ -429,8 +458,6 @@ public:
     [[nodiscard]] bool get_alive();
 
 private:
-    explicit BAASScrcpyClient(BAASConnection* connection);
-
     bool ffmpeg_init();
 
     bool ffmpeg_release_resource() noexcept;
@@ -449,6 +476,8 @@ private:
     bool screenshot_loop();
 
     void control_socket_send(const std::string& msg);
+
+    void control_socket_send_locked(const std::string& msg);
 
     static std::mutex clients_mutex;
     static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;

@@ -42,6 +42,9 @@ public:
 
     std::string adb_shell_bytes(const std::vector<std::string>& commandList);
 
+    // Execute an ADB shell command and return the raw binary response without stripping trailing CR/LF.
+    std::string adb_shell_raw_bytes(const std::string& command);
+
     [[nodiscard]] std::unique_ptr<BAASAdbConnection> adb_shell_stream(const std::string& command);
 
     [[nodiscard]] std::unique_ptr<BAASAdbConnection> adb_shell_stream(const std::vector<std::string>& commandList);

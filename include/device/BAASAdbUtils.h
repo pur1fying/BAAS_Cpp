@@ -143,10 +143,16 @@ public:
 
     [[nodiscard]] const std::string& getSerial() const noexcept;
 
+    [[nodiscard]] double getSocketTimeout() const noexcept;
+
+    [[nodiscard]] static std::string default_host();
+
+    [[nodiscard]] static std::string default_port();
+
 protected:
-    std::string host = "127.0.0.1";
-    std::string port = "5037";
-    std::string serial = "127.0.0.1:5037";
+    std::string host;
+    std::string port;
+    std::string serial;
     double socketTimeout = 3000.0;
 };
 
@@ -254,6 +260,13 @@ public:
     );
 
     static void list_device(std::vector<std::pair<std::string, int>>& devices);
+
+    static void list_device(
+            std::vector<std::pair<std::string, int>>& devices,
+            const std::string& host,
+            const std::string& port,
+            double socketTimeout = 3000.0
+    );
 
     [[nodiscard]] std::vector<std::unique_ptr<BAASAdbDevice>> iter_device();
 

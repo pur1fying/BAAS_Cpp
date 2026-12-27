@@ -1,7 +1,6 @@
 #include "device/BAASConnection.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <regex>
@@ -346,6 +345,14 @@ std::string BAASConnection::adb_shell_bytes(const std::vector<std::string>& comm
     return res;
 }
 
+std::string BAASConnection::adb_shell_raw_bytes(const std::string& command)
+{
+    BAASAdbDevice d(&adb, serial);
+    std::string res;
+    d.shellBytes(command, res);
+    return res;
+}
+
 std::string BAASConnection::adb_getprop(const std::string& name)
 {
     return adb_shell_bytes("getprop " + name);
@@ -410,7 +417,9 @@ void BAASConnection::list_all_known_packages(std::vector<std::string>& packages)
 {
     packages.clear();
     const std::vector<std::string> valid_packages = static_config->valid_packages();
-    assert(!valid_packages.empty());
+    if (valid_packages.empty()) {
+        throw ValueError("Static config contains no valid_packages.");
+    }
     std::vector<std::string> packages_in_device;
     list_package(packages_in_device);
     for (const auto& pkg : packages_in_device) {
@@ -593,7 +602,9 @@ void BAASConnection::auto_detect_language()
     const auto languages = static_config->get<std::vector<std::string>>(
             "/server_language_choice/" + resolved_.server
     );
-    assert(!languages.empty());
+    if (languages.empty()) {
+        throw ValueError("Static config contains no server_language_choice for server: " + resolved_.server);
+    }
     if (languages.size() == 1) {
         resolved_.language = languages[0];
         return;

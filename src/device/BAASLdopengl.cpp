@@ -18,6 +18,15 @@ namespace {
 
 const auto kLog = baas_get_logger("device.ldopengl");
 
+[[nodiscard]] std::filesystem::path resolve_utf8_dir(const std::string& utf8_path)
+{
+    std::filesystem::path parsed;
+    if (BAASTextUtil::try_utf8_to_path(utf8_path, parsed)) {
+        return parsed;
+    }
+    return BAASTextUtil::utf8_to_path(utf8_path);
+}
+
 } // namespace
 
 std::mutex BAASLdopengl::connections_mutex;
@@ -25,6 +34,9 @@ std::map<int, std::shared_ptr<BAASLdopengl>> BAASLdopengl::connections;
 
 std::shared_ptr<BAASLdopengl> BAASLdopengl::get_instance(BAASConnection* connection)
 {
+    if (connection == nullptr) {
+        throw LDOpenGLError("BAASLdopengl::get_instance received null connection");
+    }
     std::lock_guard<std::mutex> lock(connections_mutex);
     const int id = BAASConnectionAttr::LDPlayer_serial2instance_id(connection->get_serial());
     auto it = connections.find(id);
@@ -32,7 +44,7 @@ std::shared_ptr<BAASLdopengl> BAASLdopengl::get_instance(BAASConnection* connect
         return it->second;
     }
     auto created = std::make_shared<BAASLdopengl>(connection);
-    connections[created->instance_id] = created;
+    connections[created->get_instance_id()] = created;
     return created;
 }
 
@@ -40,36 +52,57 @@ BAASLdopengl::BAASLdopengl(const std::string& installPath)
     : ldplayer_install_path(installPath),
       serial("127.0.0.1:5555")
 {
-    init_dll();
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    init_dll_locked();
 }
 
 BAASLdopengl::BAASLdopengl(BAASConnection* connection)
-    : ldplayer_install_path(connection->emulator_folder_path()),
-      serial(connection->get_serial())
+    : ldplayer_install_path(connection != nullptr ? connection->emulator_folder_path() : std::string()),
+      serial(connection != nullptr ? connection->get_serial() : std::string())
 {
-    init_dll();
-    detect_ldplayer_instance();
-    shot_instance = static_cast<IScreenShotClass*>(
+    if (connection == nullptr) {
+        throw LDOpenGLError("BAASLdopengl received null connection");
+    }
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    init_dll_locked();
+    detect_ldplayer_instance_locked();
+    auto* raw_shot = static_cast<IScreenShotClass*>(
             createShotInstance(static_cast<unsigned int>(instance_id), emu_info.playerPid)
     );
-    if (shot_instance == nullptr) {
+    if (raw_shot == nullptr) {
         throw LDOpenGLError("CreateScreenShotInstance returned nullptr");
     }
+    shot_instance_.reset(raw_shot);
 }
 
 BAASLdopengl::~BAASLdopengl()
 {
-    if (shot_instance != nullptr) {
-        shot_instance->release();
-        shot_instance = nullptr;
-    }
-    if (hDllInst != nullptr) {
-        FreeLibrary(hDllInst);
-        hDllInst = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    // Release COM/vtable object before unloading ldopengl64.dll.
+    shot_instance_.reset();
+    createShotInstance = nullptr;
+    dll_handle_.reset();
+}
+
+int BAASLdopengl::get_instance_id() const
+{
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    return instance_id;
+}
+
+std::pair<int, int> BAASLdopengl::get_screen_resolution() const
+{
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    return resolution;
 }
 
 void BAASLdopengl::detect_ldplayer_instance()
+{
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    detect_ldplayer_instance_locked();
+}
+
+void BAASLdopengl::detect_ldplayer_instance_locked()
 {
     instance_id = BAASConnectionAttr::LDPlayer_serial2instance_id(serial);
     BAAS_LOG_INFO(kLog, "ldopengl.detect_instance", "instance_id", instance_id);
@@ -79,13 +112,10 @@ void BAASLdopengl::detect_ldplayer_instance()
         throw LDOpenGLError("serial not valid");
     }
 
-    std::filesystem::path install_dir;
-    if (!BAASTextUtil::try_utf8_to_path(ldplayer_install_path, install_dir) ||
-        !std::filesystem::exists(install_dir / "ldconsole.exe")) {
-        install_dir = std::filesystem::path(ldplayer_install_path);
-    }
-    const std::filesystem::path console_exe = install_dir / "ldconsole.exe";
-    if (!std::filesystem::exists(console_exe)) {
+    const std::filesystem::path install_dir = resolve_utf8_dir(ldplayer_install_path);
+    const std::filesystem::path console_exe = install_dir / L"ldconsole.exe";
+    std::error_code ec;
+    if (!std::filesystem::exists(console_exe, ec)) {
         BAAS_LOG_ERROR(kLog, "ldopengl.ldconsole_missing", "install_path", ldplayer_install_path);
         throw LDOpenGLError("ldconsole.exe not found");
     }
@@ -97,6 +127,9 @@ void BAASLdopengl::detect_ldplayer_instance()
     const BAASProcessResult proc_res = BAASSystemUtil::run_process(console_exe, {"list2"}, options);
     if (!proc_res.launched) {
         throw RuntimeError("Failed to execute ldconsole.exe list2: " + proc_res.error_message);
+    }
+    if (proc_res.timed_out) {
+        throw LDOpenGLError("ldconsole.exe list2 timed out");
     }
     const std::string& ret = proc_res.stdout_text;
 
@@ -150,41 +183,73 @@ void BAASLdopengl::detect_ldplayer_instance()
     throw LDOpenGLError("LDPlayer instance not found");
 }
 
-void BAASLdopengl::init_dll()
+void BAASLdopengl::init_dll_locked()
 {
-    const std::filesystem::path dll_path = std::filesystem::path(ldplayer_install_path) / "ldopengl64.dll";
-    if (!std::filesystem::exists(dll_path)) {
+    const std::filesystem::path install_dir = resolve_utf8_dir(ldplayer_install_path);
+    const std::filesystem::path dll_path = install_dir / L"ldopengl64.dll";
+    std::error_code ec;
+    if (!std::filesystem::exists(dll_path, ec)) {
         BAAS_LOG_ERROR(kLog, "ldopengl.dll_missing", "install_path", ldplayer_install_path);
         throw LDOpenGLError("ldopengl64.dll not found");
     }
-    hDllInst = LoadLibraryW(dll_path.c_str());
-    if (hDllInst == nullptr) {
-        BAAS_LOG_ERROR(kLog, "ldopengl.load_library_failed", "path", dll_path);
+
+    const std::wstring wide_dll = dll_path.wstring();
+    HMODULE loaded = LoadLibraryExW(
+            wide_dll.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    );
+    if (loaded == nullptr) {
+        loaded = LoadLibraryW(wide_dll.c_str());
+    }
+    if (loaded == nullptr) {
+        const DWORD err = GetLastError();
+        BAAS_LOG_ERROR(
+                kLog,
+                "ldopengl.load_library_failed",
+                "path",
+                dll_path,
+                "win32_error",
+                static_cast<std::uint64_t>(err)
+        );
         throw LDOpenGLError("Load ldopengl64.dll failed");
     }
-    createShotInstance = reinterpret_cast<CreateShotInstance>(
-            GetProcAddress(hDllInst, "CreateScreenShotInstance")
+
+    ScopedModule guard(loaded);
+    auto proc = reinterpret_cast<CreateShotInstance>(
+            GetProcAddress(guard.get(), "CreateScreenShotInstance")
     );
-    if (createShotInstance == nullptr) {
-        FreeLibrary(hDllInst);
-        hDllInst = nullptr;
+    if (proc == nullptr) {
         BAAS_LOG_ERROR(kLog, "ldopengl.get_proc_address_failed", "symbol", "CreateScreenShotInstance");
         throw LDOpenGLError("GetProcAddress failed");
     }
+
+    dll_handle_ = std::move(guard);
+    createShotInstance = proc;
 }
 
 void BAASLdopengl::release(int id)
 {
-    std::lock_guard<std::mutex> lock(connections_mutex);
-    auto it = connections.find(id);
-    if (it != connections.end() && it->second.use_count() <= 1) {
-        connections.erase(it);
+    std::shared_ptr<BAASLdopengl> to_destroy;
+    {
+        std::lock_guard<std::mutex> lock(connections_mutex);
+        auto it = connections.find(id);
+        if (it != connections.end() && it->second.use_count() <= 1) {
+            to_destroy = std::move(it->second);
+            connections.erase(it);
+        }
     }
+    to_destroy.reset();
 }
 
 void BAASLdopengl::screenshot(cv::Mat& image)
 {
-    void* ptr = shot_instance != nullptr ? shot_instance->cap() : nullptr;
+    std::lock_guard<std::mutex> lock(op_mutex_);
+    if (!shot_instance_ || resolution.first <= 0 || resolution.second <= 0) {
+        BAAS_LOG_ERROR(kLog, "ldopengl.screenshot_uninitialized");
+        throw LDOpenGLError("screenshot failed: instance not initialized");
+    }
+    void* ptr = shot_instance_->cap();
     if (ptr == nullptr) {
         BAAS_LOG_ERROR(kLog, "ldopengl.screenshot_failed");
         throw LDOpenGLError("screenshot failed");

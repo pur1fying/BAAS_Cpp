@@ -1,7 +1,3 @@
-//
-// Created by pc on 2025/6/8.
-//
-
 #include "utils/BAASChronoUtil.h"
 
 #include <chrono>
@@ -10,14 +6,28 @@ BAAS_NAMESPACE_BEGIN
 
 long long BAASChronoUtil::getCurrentTimeMS()
 {
-    std::chrono::time_point<std::chrono::system_clock> now = std::chrono::system_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
-    return duration.count();
+    const auto now = std::chrono::system_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+    return static_cast<long long>(duration.count());
 }
 
-int BAASChronoUtil::getCurrentTimeStamp()
+std::int64_t BAASChronoUtil::monotonic_ms() noexcept
 {
-   return static_cast<int>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    const auto now = std::chrono::steady_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+    return static_cast<std::int64_t>(duration.count());
+}
+
+std::int64_t BAASChronoUtil::epoch_sec() noexcept
+{
+    const auto now = std::chrono::system_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch());
+    return static_cast<std::int64_t>(duration.count());
+}
+
+std::int64_t BAASChronoUtil::getCurrentTimeStamp() noexcept
+{
+    return epoch_sec();
 }
 
 BAAS_NAMESPACE_END
