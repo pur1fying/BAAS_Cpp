@@ -3,13 +3,14 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN
 
 std::string path_to_utf8(const std::filesystem::path& path);
-std::filesystem::path utf8_to_path(const std::string& value);
+std::filesystem::path utf8_to_path(std::string_view value);
 
 struct RuntimePaths {
     static std::filesystem::path resolve_project_dir(const std::filesystem::path& explicit_dir);

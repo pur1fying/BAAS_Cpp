@@ -11,12 +11,17 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <cerrno>
+#include <csignal>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -24,8 +29,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#include "BAASExceptions.h"
 
 namespace {
 
@@ -73,6 +76,35 @@ public:
 private:
     std::filesystem::path path_;
 };
+
+#ifdef _WIN32
+class ScopedWinPathPrefix {
+public:
+    explicit ScopedWinPathPrefix(const std::filesystem::path& dir)
+    {
+        const DWORD len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (len > 0) {
+            old_path_.resize(len - 1);
+            GetEnvironmentVariableW(L"PATH", old_path_.data(), len);
+            had_old_ = true;
+        }
+        const std::wstring next = dir.native() + L";" + old_path_;
+        SetEnvironmentVariableW(L"PATH", next.c_str());
+    }
+
+    ~ScopedWinPathPrefix()
+    {
+        SetEnvironmentVariableW(L"PATH", had_old_ ? old_path_.c_str() : nullptr);
+    }
+
+    ScopedWinPathPrefix(const ScopedWinPathPrefix&) = delete;
+    ScopedWinPathPrefix& operator=(const ScopedWinPathPrefix&) = delete;
+
+private:
+    std::wstring old_path_;
+    bool had_old_ = false;
+};
+#endif
 
 std::filesystem::path current_executable_path(const char* argv0)
 {
@@ -123,6 +155,35 @@ std::vector<std::string> collect_utf8_argv(
     return out;
 }
 
+bool wait_for_pid_dead(
+        std::uint64_t pid,
+        int max_wait_ms
+)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
+    for (;;) {
+#ifdef _WIN32
+        HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (h == nullptr) {
+            return true;
+        }
+        const DWORD rc = WaitForSingleObject(h, 25);
+        CloseHandle(h);
+        if (rc == WAIT_OBJECT_0) {
+            return true;
+        }
+#else
+        if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+#endif
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+    }
+}
+
 int run_child_mode(const std::vector<std::string>& args)
 {
     const std::string& mode = args[1];
@@ -143,18 +204,38 @@ int run_child_mode(const std::vector<std::string>& args)
         return 0;
     }
     if (mode == "--child-large") {
-        const std::size_t n = args.size() >= 3 ? static_cast<std::size_t>(std::stoull(args[2])) : 65536;
-        const std::string chunk_out(4096, 'O');
-        const std::string chunk_err(4096, 'E');
+        const std::size_t n =
+                args.size() >= 3 ? static_cast<std::size_t>(std::stoull(args[2])) : 65536;
+        const std::string chunk_out(16384, 'O');
+        const std::string chunk_err(16384, 'E');
         std::size_t written = 0;
         while (written < n) {
-            const std::size_t step = std::min<std::size_t>(4096, n - written);
+            const std::size_t step = (std::min)(chunk_out.size(), n - written);
             std::cout.write(chunk_out.data(), static_cast<std::streamsize>(step));
             std::cerr.write(chunk_err.data(), static_cast<std::streamsize>(step));
             written += step;
         }
         std::cout.flush();
         std::cerr.flush();
+        return 0;
+    }
+    if (mode == "--child-stdout-only") {
+        const std::size_t n =
+                args.size() >= 3 ? static_cast<std::size_t>(std::stoull(args[2])) : 65536;
+        const std::string chunk(16384, 'S');
+        std::size_t written = 0;
+        while (written < n) {
+            const std::size_t step = (std::min)(chunk.size(), n - written);
+            std::cout.write(chunk.data(), static_cast<std::streamsize>(step));
+            written += step;
+        }
+        std::cout.flush();
+        return 0;
+    }
+    if (mode == "--child-binary-nul") {
+        const char payload[] = {'A', '\0', 'B', '\0', 'C'};
+        std::cout.write(payload, sizeof(payload));
+        std::cout.flush();
         return 0;
     }
     if (mode == "--child-cwd") {
@@ -172,7 +253,7 @@ int run_child_mode(const std::vector<std::string>& args)
         return res.ok() ? 0 : 11;
     }
     if (mode == "--child-spawn-sleeper") {
-        // Spawn a grandchild inheriting our stdout/stderr pipes, then exit immediately.
+        // Spawn a grandchild inheriting our stdout/stderr pipes, print its PID, then exit immediately.
         const std::filesystem::path self_exe = current_executable_path(args[0].c_str());
 #ifdef _WIN32
         std::wstring cmd = baas::BAASSystemUtil::quote_windows_arg(self_exe.wstring()) +
@@ -188,6 +269,8 @@ int run_child_mode(const std::vector<std::string>& args)
             )) {
             return 12;
         }
+        std::cout << "GRANDCHILD_PID=" << static_cast<std::uint64_t>(pi.dwProcessId) << '\n';
+        std::cout.flush();
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return 0;
@@ -201,9 +284,24 @@ int run_child_mode(const std::vector<std::string>& args)
             ::execv(exe.c_str(), argv_child);
             ::_exit(127);
         }
-        return gp > 0 ? 0 : 12;
+        if (gp > 0) {
+            std::cout << "GRANDCHILD_PID=" << static_cast<std::uint64_t>(gp) << '\n';
+            std::cout.flush();
+            return 0;
+        }
+        return 12;
 #endif
     }
+#ifdef _WIN32
+    if (mode == "--child-check-handle" && args.size() >= 3) {
+        const auto raw_val = static_cast<std::uintptr_t>(std::stoull(args[2]));
+        HANDLE h = reinterpret_cast<HANDLE>(raw_val);
+        DWORD flags = 0;
+        const BOOL valid = GetHandleInformation(h, &flags);
+        std::cout << "INHERITED=" << (valid ? 1 : 0) << '\n';
+        return 0;
+    }
+#endif
     return 99;
 }
 
@@ -259,7 +357,97 @@ void test_shell_injection_immunity_and_unicode_args(const std::filesystem::path&
     }
 }
 
-void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& self_exe)
+void test_cve_2024_24576_batch_and_embedded_nul_rejection(const std::filesystem::path& self_exe)
+{
+    // 1. Embedded NUL rejection in executable, working_directory, and args (INFRA-BUG-02).
+    {
+        const std::string nul_arg("prefix\0tail", 11);
+        const auto res = baas::BAASSystemUtil::run_process(
+                self_exe, {"--child-echo", nul_arg, "subsequent_arg"}
+        );
+        REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                "run_process must reject embedded NUL in args");
+    }
+    {
+        auto bad_exe_native = self_exe.native();
+        bad_exe_native.push_back(std::filesystem::path::value_type{0});
+        bad_exe_native.push_back(std::filesystem::path::value_type{'x'});
+        const auto res = baas::BAASSystemUtil::run_process(std::filesystem::path(bad_exe_native));
+        REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                "run_process must reject embedded NUL in executable path");
+    }
+    {
+        ScopedTempDir tmp("baas_sys_nul_cwd");
+        auto bad_cwd_native = tmp.path().native();
+        bad_cwd_native.push_back(std::filesystem::path::value_type{0});
+        bad_cwd_native.push_back(std::filesystem::path::value_type{'y'});
+        baas::BAASProcessOptions opts;
+        opts.working_directory = std::filesystem::path(bad_cwd_native);
+        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-cwd"}, opts);
+        REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                "run_process must reject embedded NUL in working_directory");
+    }
+
+#ifdef _WIN32
+    // 2. CVE-2024-24576 ("BatBadBut"): .bat/.cmd targets must be rejected via both full path & PATH.
+    ScopedTempDir tmp("baas_sys_batbadbut");
+    const std::filesystem::path canary = tmp.path() / "pwned_canary.txt";
+    const std::string payload = "a\"&echo PWNED>\"" + baas::BAASTextUtil::path_to_utf8(canary) + "\"";
+
+    const std::filesystem::path bat_file = tmp.path() / "baas_inert_probe_bat.bat";
+    const std::filesystem::path cmd_file = tmp.path() / "baas_inert_probe_cmd.CMD";
+    {
+        std::ofstream ofs(bat_file);
+        ofs << "@rem inert batch file\r\n";
+    }
+    {
+        std::ofstream ofs(cmd_file);
+        ofs << "@rem inert cmd file\r\n";
+    }
+
+    const std::vector<std::filesystem::path> direct_targets = {
+            bat_file,
+            cmd_file,
+            std::filesystem::path(bat_file.native() + L"."),
+            std::filesystem::path(bat_file.native() + L" "),
+            std::filesystem::path(bat_file.native() + L"::$DATA")
+    };
+    for (const auto& target : direct_targets) {
+        const auto res = baas::BAASSystemUtil::run_process(target, {payload});
+        REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                "Direct .bat/.cmd target must be rejected (CVE-2024-24576)");
+        REQUIRE(!std::filesystem::exists(canary),
+                "Rejected batch target must never execute shell payload");
+    }
+
+    {
+        ScopedWinPathPrefix path_guard(tmp.path());
+        for (const char* bare : {"baas_inert_probe_bat.bat", "baas_inert_probe_bat",
+                                 "baas_inert_probe_cmd.CMD", "baas_inert_probe_cmd"}) {
+            const auto res = baas::BAASSystemUtil::run_process(std::filesystem::path(bare), {payload});
+            REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                    std::string("PATH-resolved batch target must be rejected: ") + bare);
+            REQUIRE(!std::filesystem::exists(canary),
+                    "Rejected PATH batch target must never execute shell payload");
+        }
+    }
+
+    // Verify SearchPathW bare-name resolution works for legitimate native .exe targets.
+    {
+        ScopedWinPathPrefix exe_path_guard(self_exe.parent_path());
+        const auto by_filename = baas::BAASSystemUtil::run_process(
+                self_exe.filename(), {"--child-exit", "0"}
+        );
+        REQUIRE(by_filename.ok(), "PATH-resolved .exe by filename must succeed: " + by_filename.error_message);
+        const auto by_stem = baas::BAASSystemUtil::run_process(
+                self_exe.stem(), {"--child-exit", "0"}
+        );
+        REQUIRE(by_stem.ok(), "PATH-resolved .exe by extensionless stem must succeed: " + by_stem.error_message);
+    }
+#endif
+}
+
+void test_exit_codes_timeout_pipes_and_isolation(const std::filesystem::path& self_exe)
 {
     // Non-zero exit code.
     {
@@ -268,7 +456,7 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
                 "Must capture exact non-zero exit code 42");
     }
 
-    // Timeout kills child cleanly without hanging.
+    // Timeout kills child cleanly and leaves exit_code == -1 (INFRA-BUG-14).
     {
         baas::BAASProcessOptions opts;
         opts.timeout_ms = 150;
@@ -277,26 +465,53 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start
         ).count();
-        REQUIRE(res.launched && res.timed_out && !res.ok(),
-                "Sleeping child must time out cleanly");
+        REQUIRE(res.launched && res.timed_out && !res.ok() && res.exit_code == -1,
+                "Sleeping child timeout must set timed_out=true and exit_code=-1");
         REQUIRE(elapsed_ms < 2500, "Timeout must terminate child promptly");
     }
 
-    // Simultaneous 64 KiB stdout + 64 KiB stderr must never deadlock.
+    // 6 MiB concurrent stdout + 6 MiB stderr flood capped cleanly at default 4 MiB with zero deadlock.
     {
-        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-large", "65536"});
-        REQUIRE(res.ok(), "Large concurrent stdout/stderr capture must succeed");
-        REQUIRE(res.stdout_text.size() == 65536 && res.stderr_text.size() == 65536,
-                "Both stdout and stderr must capture exact 65536 bytes");
+        constexpr std::size_t kFloodBytes = 6U * 1024U * 1024U;
+        constexpr std::size_t kDefaultCap = 4U * 1024U * 1024U;
+        const auto res = baas::BAASSystemUtil::run_process(
+                self_exe, {"--child-large", std::to_string(kFloodBytes)}
+        );
+        REQUIRE(res.ok(), "6 MiB x 2 concurrent pipe flood must succeed without deadlocking");
+        REQUIRE(res.stdout_text.size() == kDefaultCap && res.stderr_text.size() == kDefaultCap,
+                "6 MiB x 2 pipe flood must cap cleanly at default 4 MiB per stream");
+        REQUIRE(res.stdout_text.front() == 'O' && res.stdout_text.back() == 'O' &&
+                        res.stderr_text.front() == 'E' && res.stderr_text.back() == 'E',
+                "Captured pipe flood bytes must remain intact");
     }
 
-    // Bounded max_output_bytes still drains excess bytes without deadlocking.
+    // Bounded max_output_bytes == 0 and small cap still drain pipes without deadlocking.
     {
         baas::BAASProcessOptions opts;
-        opts.max_output_bytes = 1024;
-        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-large", "32768"}, opts);
-        REQUIRE(res.ok() && res.stdout_text.size() == 1024 && res.stderr_text.size() == 1024,
-                "max_output_bytes must cap captured output while draining pipe");
+        opts.max_output_bytes = 0;
+        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-large", "65536"}, opts);
+        REQUIRE(res.ok() && res.stdout_text.empty() && res.stderr_text.empty(),
+                "max_output_bytes=0 must drain pipe cleanly and capture 0 bytes");
+    }
+
+    // Single-stream unbounded capture (exercises 0-thread Win32 fast path).
+    {
+        baas::BAASProcessOptions opts;
+        opts.capture_stdout = true;
+        opts.capture_stderr = false;
+        opts.timeout_ms = 0;
+        const auto res = baas::BAASSystemUtil::run_process(
+                self_exe, {"--child-stdout-only", "262144"}, opts
+        );
+        REQUIRE(res.ok() && res.stdout_text.size() == 262144 && res.stderr_text.empty(),
+                "Single-stream unbounded capture must read exact 256 KiB cleanly");
+    }
+
+    // Binary stdout containing embedded NUL bytes must be preserved losslessly.
+    {
+        const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-binary-nul"});
+        REQUIRE(res.ok() && res.stdout_text == std::string("A\0B\0C", 5),
+                "Binary stdout with embedded NUL bytes must be captured verbatim");
     }
 
     // Working directory propagation.
@@ -325,7 +540,7 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
                 "Non-existent executable must return launched=false with error message");
     }
 
-    // Uncaptured child (capture_stdout=false, capture_stderr=false) must leak 0 bytes to parent streams.
+    // Uncaptured child (capture_stdout=false, capture_stderr=false) leaks 0 bytes to parent streams.
     {
         const auto res = baas::BAASSystemUtil::run_process(self_exe, {"--child-run-uncaptured"});
         REQUIRE(res.ok(), "Uncaptured wrapper child must exit 0");
@@ -333,7 +548,7 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
                 "Uncaptured child must redirect stdout/stderr to NUL and leak 0 bytes to parent");
     }
 
-    // Grandchild holding pipe write ends open after direct child exits must respect timeout_ms.
+    // Grandchild holding pipe write ends open after direct child exits must be killed & verified dead.
     {
         baas::BAASProcessOptions opts;
         opts.timeout_ms = 250;
@@ -342,13 +557,39 @@ void test_exit_codes_timeout_large_output_and_cwd(const std::filesystem::path& s
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start
         ).count();
-        REQUIRE(res.launched && res.timed_out && !res.ok(),
-                "Grandchild holding pipe open past timeout_ms must trigger clean timeout");
+        REQUIRE(res.launched && res.timed_out && !res.ok() && res.exit_code == -1,
+                "Grandchild holding pipe open past timeout_ms must time out with exit_code == -1");
         REQUIRE(elapsed_ms < 2500, "Grandchild pipe timeout must not hang");
+
+        const std::string marker = "GRANDCHILD_PID=";
+        const std::size_t pos = res.stdout_text.find(marker);
+        REQUIRE(pos != std::string::npos, "Child must report grandchild PID before exiting");
+        const std::uint64_t gp_pid = std::stoull(res.stdout_text.substr(pos + marker.size()));
+        REQUIRE(gp_pid > 0 && wait_for_pid_dead(gp_pid, 2000),
+                "Grandchild process must be terminated by OS Job Object / process group kill");
     }
+
+#ifdef _WIN32
+    // Verify PROC_THREAD_ATTRIBUTE_HANDLE_LIST blocks unrelated inheritable parent handles.
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE canary_event = CreateEventW(&sa, TRUE, FALSE, nullptr);
+        REQUIRE(canary_event != nullptr, "CreateEventW canary handle failed");
+        const std::string handle_arg =
+                std::to_string(reinterpret_cast<std::uintptr_t>(canary_event));
+        const auto res = baas::BAASSystemUtil::run_process(
+                self_exe, {"--child-check-handle", handle_arg}
+        );
+        CloseHandle(canary_event);
+        REQUIRE(res.ok() && res.stdout_text.find("INHERITED=0") != std::string::npos,
+                "Child must not inherit unrelated inheritable parent handles");
+    }
+#endif
 }
 
-void test_winsock_guard_and_legacy_wrappers(const std::filesystem::path& self_exe)
+void test_winsock_guard_and_concurrent_handle_leak_stress(const std::filesystem::path& self_exe)
 {
     // Nested, moved, and concurrent BAASWinsockGuard instances must be idempotent.
     {
@@ -382,25 +623,50 @@ void test_winsock_guard_and_legacy_wrappers(const std::filesystem::path& self_ex
     }
     REQUIRE(failures.load() == 0, "Concurrent BAASWinsockGuard construction must succeed");
 
-    // Legacy string-command wrappers routed via run_process.
-    const std::string cmd_ok = "\"" + baas::BAASTextUtil::path_to_utf8(self_exe) + "\" --child-echo hello";
-    const std::string out = baas::BAASSystemUtil::executeCommandAndGetOutput(cmd_ok);
-    REQUIRE(out.find("ARG[0]=hello") != std::string::npos,
-            "Legacy executeCommandAndGetOutput must capture stdout safely");
-
-    baas::BAASSystemUtil::executeCommandWithoutOutPut(
-            "\"" + baas::BAASTextUtil::path_to_utf8(self_exe) + "\" --child-exit 0"
-    );
-
-    bool threw_on_fail = false;
-    try {
-        baas::BAASSystemUtil::executeCommandWithoutOutPut(
-                "\"" + baas::BAASTextUtil::path_to_utf8(self_exe) + "\" --child-exit 7"
-        );
-    } catch (const baas::RuntimeError&) {
-        threw_on_fail = true;
+    // Warm up one run before snapshotting OS handle count, then run 8-thread x 15-iter stress.
+    {
+        const auto warm = baas::BAASSystemUtil::run_process(self_exe, {"--child-echo", "warmup"});
+        REQUIRE(warm.ok(), "Warmup run_process must succeed");
     }
-    REQUIRE(threw_on_fail, "Legacy executeCommandWithoutOutPut must throw RuntimeError on non-zero exit");
+
+#ifdef _WIN32
+    DWORD handles_before = 0;
+    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0,
+            "GetProcessHandleCount(before) failed");
+#endif
+
+    std::atomic<int> stress_failures{0};
+    std::vector<std::thread> stress_threads;
+    for (int t = 0; t < 8; ++t) {
+        stress_threads.emplace_back([&, t]() {
+            for (int iter = 0; iter < 15; ++iter) {
+                baas::BAASProcessOptions opts;
+                opts.timeout_ms = (iter % 3 == 0) ? 5000 : 0;
+                opts.capture_stderr = (iter % 2 == 0);
+                const std::string tag = "t" + std::to_string(t) + "_i" + std::to_string(iter);
+                const auto res = baas::BAASSystemUtil::run_process(
+                        self_exe, {"--child-echo", tag}, opts
+                );
+                if (!res.ok() || res.stdout_text.find("ARG[0]=" + tag) == std::string::npos) {
+                    stress_failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& th : stress_threads) {
+        th.join();
+    }
+    REQUIRE(stress_failures.load() == 0,
+            "8-thread x 15-iter concurrent run_process stress must have 0 failures");
+
+#ifdef _WIN32
+    DWORD handles_after = 0;
+    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0,
+            "GetProcessHandleCount(after) failed");
+    REQUIRE(handles_after <= handles_before + 4,
+            "Concurrent run_process stress leaked OS handles: before=" +
+                    std::to_string(handles_before) + " after=" + std::to_string(handles_after));
+#endif
 }
 
 } // namespace
@@ -419,8 +685,9 @@ int main(
         const std::filesystem::path self_exe = current_executable_path(argc > 0 ? argv[0] : "");
         test_quote_windows_arg_rules();
         test_shell_injection_immunity_and_unicode_args(self_exe);
-        test_exit_codes_timeout_large_output_and_cwd(self_exe);
-        test_winsock_guard_and_legacy_wrappers(self_exe);
+        test_cve_2024_24576_batch_and_embedded_nul_rejection(self_exe);
+        test_exit_codes_timeout_pipes_and_isolation(self_exe);
+        test_winsock_guard_and_concurrent_handle_leak_stress(self_exe);
         std::cout << "BAASSystemUtilTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& ex) {

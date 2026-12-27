@@ -55,7 +55,7 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/BAASTypes.cpp"
 )
 add_library(BAAS::CoreTypes ALIAS BAAS_core_types)
-_baas_apply_common_compile_options(BAAS_core_types)
+_baas_apply_strict_compile_options(BAAS_core_types)
 target_include_directories(
         BAAS_core_types
         PUBLIC
@@ -94,14 +94,13 @@ if(NOT TARGET_OS_NAME STREQUAL "Android")
     endif()
 endif()
 
-# Layer 1: UTF/path/hash/string/process utilities (zero OpenCV, zero logging, /W3).
+# Layer 1: UTF/path/hash/string utilities (zero OpenCV, zero logging, zero Winsock, /W3).
 add_library(
         BAAS_text_util
         STATIC
         "${BAAS_PROJECT_PATH}/src/utils/BAASTextUtil.cpp"
         "${BAAS_PROJECT_PATH}/src/RuntimePaths.cpp"
         "${BAAS_PROJECT_PATH}/src/utils/BAASStringUtil.cpp"
-        "${BAAS_PROJECT_PATH}/src/utils/BAASSystemUtil.cpp"
 )
 add_library(BAAS::TextUtil ALIAS BAAS_text_util)
 _baas_apply_strict_compile_options(BAAS_text_util)
@@ -112,8 +111,26 @@ target_link_libraries(
         PRIVATE
         BAAS::simdutf
 )
-if(TARGET_OS_NAME STREQUAL "Windows")
-    target_link_libraries(BAAS_text_util PRIVATE ws2_32)
+if(WIN32)
+    target_link_libraries(BAAS_text_util PRIVATE bcrypt)
+endif()
+
+# Layer 1: Shell-free subprocess execution & Winsock RAII guard (zero OpenCV, zero logging, /W3).
+add_library(
+        BAAS_process_util
+        STATIC
+        "${BAAS_PROJECT_PATH}/src/utils/BAASSystemUtil.cpp"
+)
+add_library(BAAS::ProcessUtil ALIAS BAAS_process_util)
+_baas_apply_strict_compile_options(BAAS_process_util)
+target_link_libraries(
+        BAAS_process_util
+        PUBLIC
+        BAAS::CoreTypes
+        BAAS::TextUtil
+)
+if(WIN32)
+    target_link_libraries(BAAS_process_util PRIVATE ws2_32)
 endif()
 
 # Layer 1: Structured async logging engine & sinks (zero OpenCV, /W3, private spdlog).
@@ -193,11 +210,9 @@ target_link_libraries(
         PUBLIC
         BAAS::CoreTypes
         BAAS::TextUtil
+        PRIVATE
         BAAS::Logging
 )
-if(TARGET_OS_NAME STREQUAL "Windows")
-    target_link_libraries(BAAS_legacy_util PUBLIC ws2_32)
-endif()
 
 # Layer 1: OpenCV image utilities, ScreenshotFrame, and NMS.
 add_library(
@@ -208,7 +223,7 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/utils/BAASImageUtil.cpp"
 )
 add_library(BAAS::ImageUtil ALIAS BAAS_image_util)
-_baas_apply_common_compile_options(BAAS_image_util)
+_baas_apply_strict_compile_options(BAAS_image_util)
 target_link_libraries(
         BAAS_image_util
         PUBLIC
@@ -216,8 +231,6 @@ target_link_libraries(
         BAAS::TextUtil
         BAAS::Logging
         BAAS::OpenCV
-        PRIVATE
-        BAAS_legacy_util
 )
 
 # Layer 1: Transitional aggregate utility interface for existing targets during Wave 1A.
@@ -227,6 +240,7 @@ target_link_libraries(
         BAAS_util
         INTERFACE
         BAAS::TextUtil
+        BAAS::ProcessUtil
         BAAS::Logging
         BAAS::ImageUtil
         BAAS_legacy_util

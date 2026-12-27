@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <format>
 #include <regex>
 #include <string>
 #include <type_traits>
@@ -15,25 +14,22 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASStringUtil {
 public:
-    // Convert integer to 4-char lowercase hex string (e.g. 5 -> "0005").
+    // Format the low 16 bits of an integer as a 4-char lowercase hex string (e.g. 27 -> "001b").
     static std::string int2hex(int a);
 
-    // Convert hex string to integer (e.g. "001B" -> 27).
+    // Parse up to `length` leading hex characters into an integer (stops at first non-hex byte).
     static int hex2int(
             const std::string& input,
             int length
     );
 
+    // Decode up to `length` big-endian bytes into a 32-bit integer value.
     static int unsignedBinary2int(
             const std::string& input,
             int length
     );
 
-    static int binary2int(
-            const std::string& input,
-            int length
-    );
-
+    // Encode a 32-bit integer as 4 little-endian bytes.
     static std::string changeEndian(int a);
 
     static void stringReplace(
@@ -42,12 +38,14 @@ public:
             std::string& target
     );
 
+    // Split `src` by string `separator`, preserving empty segments (e.g. "a,,b," -> 4 items).
     static void stringSplit(
             const std::string& src,
             const std::string& separator,
             std::vector<std::string>& dst
     );
 
+    // Split `src` by char `separator`, skipping empty segments (e.g. "/a/b/" -> 2 items).
     static void stringSplit(
             const std::string& src,
             char separator,
@@ -91,9 +89,11 @@ public:
     {
         using UnsignedT = std::make_unsigned_t<T>;
         const auto bits = static_cast<UnsignedT>(src);
-        for (std::size_t i = sizeof(T); i > 0; --i) {
-            dst.push_back(static_cast<char>((bits >> ((i - 1) * 8u)) & 0xFFu));
+        char buf[sizeof(T)];
+        for (std::size_t i = 0; i < sizeof(T); ++i) {
+            buf[i] = static_cast<char>((bits >> ((sizeof(T) - 1 - i) * 8u)) & 0xFFu);
         }
+        dst.append(buf, sizeof(T));
     }
 
     static bool str2wstr(
@@ -106,16 +106,7 @@ public:
             std::string& out
     );
 
-    static inline std::string format_battle_time_ms(int milliseconds)
-    {
-        if (milliseconds < 0) {
-            milliseconds = 0;
-        }
-        const int minutes = milliseconds / (60 * 1000);
-        const int seconds = (milliseconds % (60 * 1000)) / 1000;
-        const int ms = milliseconds % 1000;
-        return std::format("{:02}:{:02}.{:03}", minutes, seconds, ms);
-    }
+    [[nodiscard]] static std::string format_battle_time_ms(int milliseconds);
 };
 
 BAAS_NAMESPACE_END

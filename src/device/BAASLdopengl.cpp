@@ -10,6 +10,7 @@
 #include "log/BAASModuleLogger.h"
 #include "utils/BAASStringUtil.h"
 #include "utils/BAASSystemUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -78,14 +79,26 @@ void BAASLdopengl::detect_ldplayer_instance()
         throw LDOpenGLError("serial not valid");
     }
 
-    const std::filesystem::path console_exe = std::filesystem::path(ldplayer_install_path) / "ldconsole.exe";
+    std::filesystem::path install_dir;
+    if (!BAASTextUtil::try_utf8_to_path(ldplayer_install_path, install_dir) ||
+        !std::filesystem::exists(install_dir / "ldconsole.exe")) {
+        install_dir = std::filesystem::path(ldplayer_install_path);
+    }
+    const std::filesystem::path console_exe = install_dir / "ldconsole.exe";
     if (!std::filesystem::exists(console_exe)) {
         BAAS_LOG_ERROR(kLog, "ldopengl.ldconsole_missing", "install_path", ldplayer_install_path);
         throw LDOpenGLError("ldconsole.exe not found");
     }
 
-    const std::string cmd = "\"" + console_exe.string() + "\" list2";
-    const std::string ret = BAASSystemUtil::executeCommandAndGetOutput(cmd);
+    BAASProcessOptions options;
+    options.capture_stdout = true;
+    options.capture_stderr = false;
+    options.timeout_ms = 10000;
+    const BAASProcessResult proc_res = BAASSystemUtil::run_process(console_exe, {"list2"}, options);
+    if (!proc_res.launched) {
+        throw RuntimeError("Failed to execute ldconsole.exe list2: " + proc_res.error_message);
+    }
+    const std::string& ret = proc_res.stdout_text;
 
     std::istringstream iss(ret);
     std::string line;
