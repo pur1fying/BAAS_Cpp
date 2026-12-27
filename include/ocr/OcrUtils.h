@@ -1,9 +1,8 @@
 #ifndef BAAS_CPP_OCR_OCRUTILS_H_
 #define BAAS_CPP_OCR_OCRUTILS_H_
 
-#include <sys/stat.h>
-
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <numeric>
@@ -56,32 +55,16 @@ inline T clamp(
 
 double getCurrentTime();
 
-inline bool isFileExists(const std::string& name)
-{
-    struct stat buffer{};
-    return stat(name.c_str(), &buffer) == 0;
-}
-
 ScaleParam getScaleParam(
-        cv::Mat& src,
+        const cv::Mat& src,
         int targetSize
 );
 
 std::vector<cv::Point2f> getBox(const cv::RotatedRect& rect);
 
-cv::Mat matRotateClockWise180(cv::Mat src);
-
-cv::Mat matRotateClockWise90(cv::Mat src);
-
 cv::Mat getRotateCropImage(
         const cv::Mat& src,
         std::vector<cv::Point> box
-);
-
-cv::Mat adjustTargetImg(
-        cv::Mat& src,
-        int dstWidth,
-        int dstHeight
 );
 
 std::vector<cv::Point2f> getMinBoxes(
@@ -99,13 +82,12 @@ cv::RotatedRect unClip(
         float unClipRatio
 );
 
-std::vector<float> substractMeanNormalize(
+void normalize_ocr_input(
         const cv::Mat& src,
-        const float* meanVals,
-        const float* normVals
+        const std::array<float, 3>& mean,
+        const std::array<float, 3>& scale,
+        std::vector<float>& output
 );
-
-std::vector<int> getAngleIndexes(const std::vector<Angle>& angles);
 
 BAAS_NAMESPACE_END
 

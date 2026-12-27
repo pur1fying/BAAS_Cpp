@@ -35,52 +35,6 @@ cv::Mat makePadding(
     return paddingSrc;
 }
 
-std::vector<TextBox> run_db_net(
-        const DbNet* db_net,
-        cv::Mat src,
-        ScaleParam scale,
-        float box_score_thresh,
-        float box_thresh,
-        float un_clip_ratio
-)
-{
-    return db_net->getTextBoxes(src, scale, box_score_thresh, box_thresh, un_clip_ratio);
-}
-
-std::vector<TextLine> run_crnn_lines_with_candidates(
-        const CrnnNet* crnn_net,
-        std::vector<cv::Mat> part_images,
-        std::vector<std::string> candidates
-)
-{
-    return crnn_net->getTextLines(part_images, candidates);
-}
-
-std::vector<TextLine> run_crnn_lines(
-        const CrnnNet* crnn_net,
-        std::vector<cv::Mat> part_images
-)
-{
-    return crnn_net->getTextLines(part_images);
-}
-
-TextLine run_crnn_single_with_indexes(
-        const CrnnNet* crnn_net,
-        cv::Mat src,
-        std::vector<std::size_t> enabled_indexes
-)
-{
-    return crnn_net->getTextLine(src, enabled_indexes);
-}
-
-TextLine run_crnn_single(
-        const CrnnNet* crnn_net,
-        cv::Mat src
-)
-{
-    return crnn_net->getTextLine(src);
-}
-
 } // namespace
 
 void OcrLite::set_nets(
@@ -110,74 +64,29 @@ bool OcrLite::is_db_net_loaded() const noexcept
 
 std::string OcrLite::db_model_key() const
 {
-    return dbNet ? dbNet->getModelPath().string() : std::string();
+    return dbNet ? dbNet->cache_key() : std::string();
 }
 
 std::string OcrLite::crnn_model_key() const
 {
-    return crnnNet ? crnnNet->get_joined_path() : std::string();
+    return crnnNet ? crnnNet->cache_key() : std::string();
 }
 
-OcrResult OcrLite::detectImageBytes(
-        const std::uint8_t* data,
-        long dataLength,
-        int grey,
-        int padding_val,
-        int max_side_len,
-        float box_score_thresh,
-        float box_thresh,
-        float un_clip_ratio,
-        bool do_angle,
-        bool most_angle
-) const
+bool OcrLite::degraded_to_cpu() const noexcept
 {
-    std::vector<std::uint8_t> vecData(data, data + dataLength);
-    cv::Mat originSrc = cv::imdecode(vecData, grey == 1 ? cv::IMREAD_GRAYSCALE : cv::IMREAD_COLOR);
-    return detect(
-            originSrc,
-            padding_val,
-            max_side_len,
-            box_score_thresh,
-            box_thresh,
-            un_clip_ratio,
-            do_angle,
-            most_angle
-    );
+    return (crnnNet != nullptr && crnnNet->degraded_to_cpu()) ||
+           (dbNet != nullptr && dbNet->degraded_to_cpu());
 }
 
-OcrResult OcrLite::detectBitmap(
-        std::uint8_t* bitmapData,
-        int width,
-        int height,
-        int channels,
-        int padding_val,
-        int max_side_len,
-        float box_score_thresh,
-        float box_thresh,
-        float un_clip_ratio,
-        bool do_angle,
-        bool most_angle
-) const
+std::string OcrLite::degraded_reason() const
 {
-    cv::Mat rawBitmap(height, width, CV_8UC(channels), bitmapData);
-    cv::Mat originSrc;
-    if (channels > 3) {
-        cv::cvtColor(rawBitmap, originSrc, cv::COLOR_RGBA2BGR);
-    } else if (channels == 3) {
-        cv::cvtColor(rawBitmap, originSrc, cv::COLOR_RGB2BGR);
-    } else {
-        originSrc = rawBitmap.clone();
+    if (crnnNet != nullptr && crnnNet->degraded_to_cpu()) {
+        return crnnNet->degraded_reason();
     }
-    return detect(
-            originSrc,
-            padding_val,
-            max_side_len,
-            box_score_thresh,
-            box_thresh,
-            un_clip_ratio,
-            do_angle,
-            most_angle
-    );
+    if (dbNet != nullptr && dbNet->degraded_to_cpu()) {
+        return dbNet->degraded_reason();
+    }
+    return {};
 }
 
 void OcrLite::get_text_boxes(
@@ -188,17 +97,16 @@ void OcrLite::get_text_boxes(
     if (dbNet == nullptr) {
         throw RuntimeError("OCR profile has no DbNet configured (only_rec mode)");
     }
-    cv::Mat originSrc = img;
-    const int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
+    const int originMaxSide = (std::max)(img.cols, img.rows);
     int resize = (maxSideLen <= 0 || maxSideLen > originMaxSide) ? originMaxSide : maxSideLen;
     resize += 2 * padding;
-    cv::Mat paddingSrc = makePadding(originSrc, padding);
-    ScaleParam scale = getScaleParam(paddingSrc, resize);
+    const cv::Mat paddingSrc = makePadding(img, padding);
+    const ScaleParam scale = getScaleParam(paddingSrc, resize);
     result = dbNet->getTextBoxes(paddingSrc, scale, boxScoreThresh, boxThresh, unClipRatio);
     for (auto& textBox : result) {
         for (auto& point : textBox.boxPoint) {
-            point.x = (std::min)((std::max)(point.x - padding, 0), originSrc.cols - 1);
-            point.y = (std::min)((std::max)(point.y - padding, 0), originSrc.rows - 1);
+            point.x = (std::min)((std::max)(point.x - padding, 0), img.cols - 1);
+            point.y = (std::min)((std::max)(point.y - padding, 0), img.rows - 1);
         }
     }
 }
@@ -210,19 +118,15 @@ OcrResult OcrLite::detect(
         float box_score_thresh,
         float box_thresh,
         float un_clip_ratio,
-        [[maybe_unused]] bool do_angle,
-        [[maybe_unused]] bool most_angle,
-        const std::vector<std::string>& candidates,
-        ThreadPool* pool
+        const std::vector<std::string>& candidates
 ) const
 {
-    cv::Mat originSrc = mat;
-    const int originMaxSide = (std::max)(originSrc.cols, originSrc.rows);
+    const int originMaxSide = (std::max)(mat.cols, mat.rows);
     int resize = (max_side_len <= 0 || max_side_len > originMaxSide) ? originMaxSide : max_side_len;
     resize += 2 * padding_val;
-    cv::Rect paddingRect(padding_val, padding_val, originSrc.cols, originSrc.rows);
-    cv::Mat paddingSrc = makePadding(originSrc, padding_val);
-    ScaleParam scale = getScaleParam(paddingSrc, resize);
+    const cv::Rect paddingRect(padding_val, padding_val, mat.cols, mat.rows);
+    const cv::Mat paddingSrc = makePadding(mat, padding_val);
+    const ScaleParam scale = getScaleParam(paddingSrc, resize);
     return detect_padded(
             paddingSrc,
             paddingRect,
@@ -230,16 +134,14 @@ OcrResult OcrLite::detect(
             box_score_thresh,
             box_thresh,
             un_clip_ratio,
-            candidates,
-            pool
+            candidates
     );
 }
 
 void OcrLite::ocr_for_single_line(
         const cv::Mat& img,
         TextLine& text,
-        const std::vector<std::string>& candidates,
-        ThreadPool* pool
+        const std::vector<std::string>& candidates
 ) const
 {
     if (crnnNet == nullptr) {
@@ -247,19 +149,11 @@ void OcrLite::ocr_for_single_line(
     }
     const double startCrnnTime = getCurrentTime();
     if (candidates.empty()) {
-        if (pool != nullptr) {
-            text = pool->submit(run_crnn_single, crnnNet.get(), img).get();
-        } else {
-            text = crnnNet->getTextLine(img);
-        }
+        text = crnnNet->getTextLine(img);
     } else {
         std::vector<std::size_t> enabledIndexes;
         crnnNet->getTextIndexes(candidates, enabledIndexes);
-        if (pool != nullptr) {
-            text = pool->submit(run_crnn_single_with_indexes, crnnNet.get(), img, enabledIndexes).get();
-        } else {
-            text = crnnNet->getTextLine(img, enabledIndexes);
-        }
+        text = crnnNet->getTextLine(img, enabledIndexes);
     }
     text.time = getCurrentTime() - startCrnnTime;
 }
@@ -278,14 +172,13 @@ std::vector<cv::Mat> OcrLite::getPartImages(
 }
 
 OcrResult OcrLite::detect_padded(
-        cv::Mat& src,
+        const cv::Mat& src,
         const cv::Rect& originRect,
         const ScaleParam& scale,
         float box_score_thresh,
         float box_thresh,
         float un_clip_ratio,
-        const std::vector<std::string>& candidates,
-        ThreadPool* pool
+        const std::vector<std::string>& candidates
 ) const
 {
     if (dbNet == nullptr) {
@@ -295,47 +188,19 @@ OcrResult OcrLite::detect_padded(
         throw RuntimeError("OCR profile has no CrnnNet configured");
     }
     const double startTime = getCurrentTime();
-    std::vector<TextBox> textBoxes;
-    if (pool != nullptr) {
-        textBoxes = pool->submit(
-                run_db_net,
-                dbNet.get(),
-                src,
-                scale,
-                box_score_thresh,
-                box_thresh,
-                un_clip_ratio
-        ).get();
-    } else {
-        textBoxes = dbNet->getTextBoxes(src, scale, box_score_thresh, box_thresh, un_clip_ratio);
-    }
-
+    const std::vector<TextBox> textBoxes = dbNet->getTextBoxes(
+            src,
+            scale,
+            box_score_thresh,
+            box_thresh,
+            un_clip_ratio
+    );
     const double dbNetTime = getCurrentTime() - startTime;
-    std::vector<cv::Mat> partImages = getPartImages(src, textBoxes);
+    const std::vector<cv::Mat> partImages = getPartImages(src, textBoxes);
 
-    std::vector<TextLine> textLines;
-    if (!candidates.empty()) {
-        if (pool != nullptr) {
-            textLines = pool->submit(
-                    run_crnn_lines_with_candidates,
-                    crnnNet.get(),
-                    partImages,
-                    candidates
-            ).get();
-        } else {
-            textLines = crnnNet->getTextLines(partImages, candidates);
-        }
-    } else {
-        if (pool != nullptr) {
-            textLines = pool->submit(
-                    run_crnn_lines,
-                    crnnNet.get(),
-                    partImages
-            ).get();
-        } else {
-            textLines = crnnNet->getTextLines(partImages);
-        }
-    }
+    const std::vector<TextLine> textLines = !candidates.empty()
+            ? crnnNet->getTextLines(partImages, candidates)
+            : crnnNet->getTextLines(partImages);
 
     std::vector<TextBlock> textBlocks;
     textBlocks.reserve(textLines.size());

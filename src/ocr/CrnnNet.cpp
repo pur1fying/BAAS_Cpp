@@ -2,31 +2,21 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <cstdint>
 #include <fstream>
-#include <functional>
-#include <iterator>
-#include <numeric>
+#include <span>
+#include <utility>
 
 #include "BAASExceptions.h"
 #include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
 
 const auto kLog = baas_get_logger("ocr.crnn");
-
-template <class ForwardIterator>
-std::size_t argmax(
-        ForwardIterator first,
-        ForwardIterator last
-)
-{
-    return static_cast<std::size_t>(std::distance(first, std::max_element(first, last)));
-}
 
 } // namespace
 
@@ -82,7 +72,7 @@ void CrnnNet::initModel(
     std::ifstream in(keysPath);
     if (!in.is_open()) {
         BAAS_LOG_ERROR(kLog, "ocr.crnn.dict_not_found", "path", keysPath);
-        throw PathError("CrnnNet dictionary file not found: " + keysPath.string());
+        throw PathError("CrnnNet dictionary file not found: " + BAASTextUtil::path_to_utf8(keysPath));
     }
 
     std::string line;
@@ -105,115 +95,53 @@ void CrnnNet::initModel(
     character2Index[" "] = keys.size() - 1;
 }
 
-TextLine CrnnNet::scoreToTextLine(
-        const std::vector<float>& outputData,
-        std::size_t h,
-        std::size_t w
-) const
+TextLine decode_ctc_scores(
+        std::span<const float> scores,
+        std::size_t class_count,
+        const std::vector<std::string>& keys,
+        std::span<const std::size_t> candidates
+)
 {
-    const auto keySize = keys.size();
-    const auto dataSize = outputData.size();
-    std::string strRes;
-    std::vector<float> scores;
-    std::size_t lastIndex = 0;
-
-    for (std::size_t i = 0; i < h; ++i) {
-        const std::size_t start = i * w;
-        std::size_t stop = (i + 1) * w;
-        if (stop > dataSize - 1) {
-            stop = (i + 1) * w - 1;
-        }
-        const std::size_t maxIndex = argmax(&outputData[start], &outputData[stop]);
-        const float maxValue = *std::max_element(&outputData[start], &outputData[stop]);
-
-        if (maxIndex > 0 && maxIndex < keySize && !(i > 0 && maxIndex == lastIndex)) {
-            scores.emplace_back(maxValue);
-            strRes.append(keys[maxIndex]);
-        }
-        lastIndex = maxIndex;
+    if (class_count == 0 || scores.size() % class_count != 0) {
+        throw ValueError("Invalid CTC score matrix.");
     }
-    return TextLine{std::move(strRes), std::move(scores), 0.0};
-}
-
-TextLine CrnnNet::scoreToTextLine(
-        const std::vector<float>& outputData,
-        std::size_t h,
-        std::size_t w,
-        const std::vector<std::size_t>& enabledIndexes
-) const
-{
-    if (enabledIndexes.empty()) {
-        return TextLine{};
-    }
-    const auto keySize = keys.size();
-    std::string strRes;
-    std::vector<float> scores;
-    std::size_t lastIndex = 0;
-
-    std::vector<float> enabledScores;
-    enabledScores.reserve(h * enabledIndexes.size());
-    for (std::size_t i = 0; i < h; ++i) {
-        for (std::size_t j = 0; j < enabledIndexes.size(); ++j) {
-            enabledScores.push_back(outputData[i * w + enabledIndexes[j]]);
+    for (const auto index : candidates) {
+        if (index >= class_count) {
+            throw ValueError("CTC candidate index out of range.");
         }
     }
 
-    w = enabledIndexes.size();
-    const std::size_t dataSize = enabledScores.size();
-    for (std::size_t i = 0; i < h; ++i) {
-        const std::size_t start = i * w;
-        std::size_t stop = (i + 1) * w;
-        if (stop > dataSize - 1) {
-            stop = (i + 1) * w - 1;
+    TextLine line;
+    std::size_t previous = 0;
+    while (!scores.empty()) {
+        const auto row = scores.first(class_count);
+        scores = scores.subspan(class_count);
+        std::size_t best = 0;
+        if (candidates.empty()) {
+            const auto peak = std::max_element(row.begin(), row.end());
+            best = static_cast<std::size_t>(peak - row.begin());
+        } else {
+            // Scan the requested columns directly, keeping the first index on a tie.
+            best = *std::max_element(
+                    candidates.begin(),
+                    candidates.end(),
+                    [row](std::size_t a, std::size_t b) {
+                        return row[a] < row[b];
+                    }
+            );
         }
-        const std::size_t maxIndex = argmax(&enabledScores[start], &enabledScores[stop]);
-        const float maxValue = *std::max_element(&enabledScores[start], &enabledScores[stop]);
-
-        if (maxIndex > 0 && maxIndex < enabledIndexes.size() && enabledIndexes[maxIndex] < keySize &&
-            !(i > 0 && maxIndex == lastIndex)) {
-            scores.emplace_back(maxValue);
-            strRes.append(keys[enabledIndexes[maxIndex]]);
+        if (best != 0 && best < keys.size() && best != previous) {
+            line.text.append(keys[best]);
+            line.charScores.push_back(row[best]);
         }
-        lastIndex = maxIndex;
+        previous = best;
     }
-    return TextLine{std::move(strRes), std::move(scores), 0.0};
+    return line;
 }
 
 TextLine CrnnNet::getTextLine(const cv::Mat& src) const
 {
-    const float scale = static_cast<float>(dstHeight) / static_cast<float>(src.rows);
-    const int dstWidth = (std::max)(1, static_cast<int>(static_cast<float>(src.cols) * scale));
-    cv::Mat srcResize;
-    cv::resize(src, srcResize, cv::Size(dstWidth, dstHeight));
-    std::vector<float> inputTensorValues = substractMeanNormalize(srcResize, meanValues, normValues);
-    const std::array<std::int64_t, 4> inputShape{1, srcResize.channels(), srcResize.rows, srcResize.cols};
-    auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
-    Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
-            memoryInfo,
-            inputTensorValues.data(),
-            inputTensorValues.size(),
-            inputShape.data(),
-            inputShape.size()
-    );
-    assert(inputTensor.IsTensor());
-
-    auto outputTensor = runner_.run(&inputTensor, 1);
-    assert(outputTensor.size() == 1 && outputTensor.front().IsTensor());
-
-    const std::vector<std::int64_t> outputShape = outputTensor[0].GetTensorTypeAndShapeInfo().GetShape();
-    const std::int64_t outputCount = std::accumulate(
-            outputShape.begin(),
-            outputShape.end(),
-            std::int64_t{1},
-            std::multiplies<std::int64_t>()
-    );
-    const float* floatArray = outputTensor.front().GetTensorData<float>();
-    std::vector<float> outputData(floatArray, floatArray + outputCount);
-    return scoreToTextLine(
-            outputData,
-            static_cast<std::size_t>(outputShape[1]),
-            static_cast<std::size_t>(outputShape[2])
-    );
+    return recognize_line(src, {});
 }
 
 TextLine CrnnNet::getTextLine(
@@ -221,44 +149,54 @@ TextLine CrnnNet::getTextLine(
         const std::vector<std::size_t>& enabledIndexes
 ) const
 {
+    if (enabledIndexes.empty()) {
+        return {};
+    }
+    return recognize_line(src, enabledIndexes);
+}
+
+TextLine CrnnNet::recognize_line(
+        const cv::Mat& src,
+        std::span<const std::size_t> candidates
+) const
+{
+    if (src.empty() || src.type() != CV_8UC3) {
+        throw ValueError("Recognition expects a non-empty BGR image.");
+    }
     const float scale = static_cast<float>(dstHeight) / static_cast<float>(src.rows);
     const int dstWidth = (std::max)(1, static_cast<int>(static_cast<float>(src.cols) * scale));
     cv::Mat srcResize;
     cv::resize(src, srcResize, cv::Size(dstWidth, dstHeight));
-    std::vector<float> inputTensorValues = substractMeanNormalize(srcResize, meanValues, normValues);
-    const std::array<std::int64_t, 4> inputShape{1, srcResize.channels(), srcResize.rows, srcResize.cols};
-    auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
-    Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
-            memoryInfo,
-            inputTensorValues.data(),
-            inputTensorValues.size(),
-            inputShape.data(),
-            inputShape.size()
-    );
-    assert(inputTensor.IsTensor());
 
-    auto outputTensor = runner_.run(&inputTensor, 1);
-    assert(outputTensor.size() == 1 && outputTensor.front().IsTensor());
-
-    const std::vector<std::int64_t> outputShape = outputTensor[0].GetTensorTypeAndShapeInfo().GetShape();
-    const std::int64_t outputCount = std::accumulate(
-            outputShape.begin(),
-            outputShape.end(),
-            std::int64_t{1},
-            std::multiplies<std::int64_t>()
+    // Each synchronous Run borrows only its calling thread's scratch storage.
+    thread_local std::vector<float> input;
+    normalize_ocr_input(srcResize, meanValues, normValues, input);
+    const std::array<std::int64_t, 4> shape{1, 3, dstHeight, dstWidth};
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+    auto tensor = Ort::Value::CreateTensor<float>(
+            memory,
+            input.data(),
+            input.size(),
+            shape.data(),
+            shape.size()
     );
-    const float* floatArray = outputTensor.front().GetTensorData<float>();
-    std::vector<float> outputData(floatArray, floatArray + outputCount);
-    return scoreToTextLine(
-            outputData,
-            static_cast<std::size_t>(outputShape[1]),
-            static_cast<std::size_t>(outputShape[2]),
-            enabledIndexes
+    auto output = runner_.run(&tensor, 1);
+    const auto info = output.at(0).GetTensorTypeAndShapeInfo();
+    const auto dims = info.GetShape();
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+        dims.size() != 3 || dims[0] != 1 || dims[2] <= 0) {
+        throw RuntimeError("Unexpected recognition output tensor.");
+    }
+    return decode_ctc_scores(
+            {output.front().GetTensorData<float>(), info.GetElementCount()},
+            static_cast<std::size_t>(dims[2]),
+            keys,
+            candidates
     );
 }
 
 std::vector<TextLine> CrnnNet::getTextLines(
-        std::vector<cv::Mat>& partImg
+        const std::vector<cv::Mat>& partImg
 ) const
 {
     const auto size = partImg.size();
@@ -273,7 +211,7 @@ std::vector<TextLine> CrnnNet::getTextLines(
 }
 
 std::vector<TextLine> CrnnNet::getTextLines(
-        std::vector<cv::Mat>& partImg,
+        const std::vector<cv::Mat>& partImg,
         const std::vector<std::string>& candidates
 ) const
 {

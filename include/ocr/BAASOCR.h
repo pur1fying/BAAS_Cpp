@@ -12,8 +12,8 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 
-#include "ThreadPool.h"
 #include "config/BAASOcrRuntimeSettings.h"
+#include "inference/OrtSessionRunner.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"
 #include "ocr/OcrLite.h"
@@ -24,7 +24,7 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASOCR {
 public:
-    BAASOCR() = default;
+    BAASOCR();
     ~BAASOCR();
 
     BAASOCR(const BAASOCR&) = delete;
@@ -36,12 +36,6 @@ public:
 
     void set_runtime_settings(const BAASOcrRuntimeSettings& settings);
 
-    void enable_thread_pool(unsigned int thread_count = 4);
-
-    void disable_thread_pool();
-
-    [[nodiscard]] bool is_thread_pool_enabled() const;
-
     void update_valid_languages();
 
     [[nodiscard]] bool is_valid_language(const std::string& language) const;
@@ -49,6 +43,8 @@ public:
     [[nodiscard]] bool language_inited(const std::string& language) const;
 
     [[nodiscard]] bool det_model_loaded(const std::string& language) const;
+
+    [[nodiscard]] bool any_degraded_to_cpu(std::string& reason_out) const;
 
     std::vector<int> init(
             const std::vector<std::string>& languages,
@@ -114,16 +110,13 @@ private:
 
     void release_all_locked();
 
-    void disable_thread_pool_locked();
-
     mutable std::shared_mutex mutex_;
     std::vector<std::string> valid_languages_;
     std::map<std::string, std::unique_ptr<OcrLite>> ocr_map_;
     SharedModelCache<DbNet> db_cache_;
     SharedModelCache<CrnnNet> crnn_cache_;
-    std::unique_ptr<ThreadPool> pool_;
-    bool thread_pool_enabled_ = false;
     std::optional<BAASOcrRuntimeSettings> runtime_settings_;
+    OrtShutdownHookGuard ort_shutdown_guard_;
 };
 
 BAAS_NAMESPACE_END
