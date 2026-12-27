@@ -96,6 +96,35 @@ def main():
         uni_proc = run_cli(binary, [*prefix_args, "--server", "Global", "--language", "zh-tw", str(unicode_file)])
         assert uni_proc.returncode == 0
 
+    # S15-CLI-P2-2: FormationBackSax must discard partial students on JSON_PARSE_ERROR,
+    # decode RFC 8259 escaped keys ("\u0062ack"), and keep only the last duplicate key.
+    malformed_proc = run_cli(
+        binary,
+        [*prefix_args, "--server", "CN", "--language", "zh-cn", "--stdin"],
+        stdin_bytes=b'{"formation":{"back":["Ako","Himari"]}, broken',
+    )
+    assert malformed_proc.returncode == 2
+    malformed_report = json.loads(malformed_proc.stdout.decode("utf-8"))
+    assert malformed_report["has_errors"] is True
+    assert malformed_report["extracted_summary"]["students"] == [], malformed_report["extracted_summary"]
+
+    escaped_back_proc = run_cli(
+        binary,
+        [*prefix_args, "--server", "CN", "--language", "zh-cn", "--stdin"],
+        stdin_bytes=b'{"formation":{"\\u0062ack":["Ako"],"front":[],"all_appeared_skills":[]},"start_state":"s","actions":{},"conditions":{},"states":{"s":{}}}',
+    )
+    escaped_report = json.loads(escaped_back_proc.stdout.decode("utf-8"))
+    assert "Ako" in escaped_report["extracted_summary"]["students"], escaped_report["extracted_summary"]
+
+    dup_back_proc = run_cli(
+        binary,
+        [*prefix_args, "--server", "CN", "--language", "zh-cn", "--stdin"],
+        stdin_bytes=b'{"formation":{"back":["OldStudent"],"back":["NewStudent"],"front":[],"all_appeared_skills":[]},"start_state":"s","actions":{},"conditions":{},"states":{"s":{}}}',
+    )
+    dup_report = json.loads(dup_back_proc.stdout.decode("utf-8"))
+    assert "NewStudent" in dup_report["extracted_summary"]["students"], dup_report["extracted_summary"]
+    assert "OldStudent" not in dup_report["extracted_summary"]["students"], dup_report["extracted_summary"]
+
     # CLI/IO errors return exit code 1.
     missing_proc = run_cli(binary, [*prefix_args, "--server", "CN", "--language", "zh-cn", "nonexistent_workflow_file.json"])
     assert missing_proc.returncode == 1

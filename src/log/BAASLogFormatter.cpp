@@ -200,7 +200,8 @@ void append_json_escaped(
         std::string& dest,
         std::string_view input,
         const std::vector<std::string>& secrets,
-        std::string& scratch
+        std::string& scratch,
+        bool escape_del = false
 )
 {
     const std::string_view cleaned = clean_and_redact(input, secrets, scratch);
@@ -212,7 +213,7 @@ void append_json_escaped(
 
     for (std::size_t i = 0; i < len; ++i) {
         const auto byte = static_cast<unsigned char>(data[i]);
-        if (byte >= 0x20u && byte != '"' && byte != '\\') {
+        if (byte >= 0x20u && byte != '"' && byte != '\\' && (!escape_del || byte != 0x7Fu)) {
             continue;
         }
         if (i > run_start) {
@@ -295,7 +296,7 @@ void append_field_value(
 {
     switch (field.kind) {
         case BAASLogFieldKind::STRING:
-            append_json_escaped(dest, record.field_str(field), secrets, scratch);
+            append_json_escaped(dest, record.field_str(field), secrets, scratch, !json_mode);
             break;
         case BAASLogFieldKind::INT64:
             append_int(dest, field.i64_val);

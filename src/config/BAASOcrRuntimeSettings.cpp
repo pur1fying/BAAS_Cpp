@@ -1,5 +1,7 @@
 #include "config/BAASOcrRuntimeSettings.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -238,17 +240,24 @@ bool try_load_file_single_stat(const std::filesystem::path& file_path, BAASOcrRu
     if (!input.is_open()) {
         fail("Failed to open OCR runtime settings file");
     }
-    std::string raw(static_cast<std::size_t>(fbytes), '\0');
-    if (fbytes > 0) {
-        input.read(raw.data(), static_cast<std::streamsize>(fbytes));
+    std::string raw;
+    raw.reserve(static_cast<std::size_t>(fbytes));
+    std::array<char, 8192> chunk{};
+    while (input) {
+        const std::size_t remaining = (kMaxSettingsFileBytes + 1U) - raw.size();
+        const std::size_t to_read = (std::min)(chunk.size(), remaining);
+        input.read(chunk.data(), static_cast<std::streamsize>(to_read));
         if (input.bad()) {
             fail("Failed to read OCR runtime settings file");
         }
-        raw.resize(static_cast<std::size_t>(input.gcount()));
-    }
-    char extra = '\0';
-    if (fbytes == kMaxSettingsFileBytes && input.read(&extra, 1)) {
-        fail("OCR runtime settings file exceeds 1 MiB size limit");
+        const auto got = static_cast<std::size_t>(input.gcount());
+        if (got == 0) {
+            break;
+        }
+        raw.append(chunk.data(), got);
+        if (raw.size() > kMaxSettingsFileBytes) {
+            fail("OCR runtime settings file exceeds 1 MiB size limit");
+        }
     }
 
     out = BAASOcrRuntimeSettings::load_from_json_string(raw);

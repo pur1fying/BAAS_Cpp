@@ -455,6 +455,10 @@ void test_numeric_boundaries_enums_and_constraints()
     REQUIRE(!baas::baas_cli_parse({"BAAS_APP", "fight", "--control-mode", "pipe"}).ok(), "invalid control-mode");
     REQUIRE(baas::baas_cli_parse({"BAAS_APP", "ocr", "test", "--lang", "bad"}).exit_code == 2, "ocr test bad lang");
     REQUIRE(baas::baas_cli_parse({"BAAS_APP", "ocr", "test", "--lang", "check"}).exit_code == 2, "ocr test check lang");
+    REQUIRE(baas::baas_cli_parse({"BAAS_APP", "ocr", "test", "--gpu-id", "-00"}).exit_code == 2,
+            "ocr test must reject negative-zero -00");
+    REQUIRE(baas::baas_cli_parse({"BAAS_APP", "ocr", "serve", "--port", "-000"}).exit_code == 2,
+            "ocr serve must reject negative-zero -000");
     REQUIRE(baas::baas_cli_parse({
         "BAAS_APP", "check", "--server", "CN", "--language", "zh-cn", "--error-mode", "invalid", "--stdin"
     }).exit_code == 1, "check invalid error-mode must exit 1");

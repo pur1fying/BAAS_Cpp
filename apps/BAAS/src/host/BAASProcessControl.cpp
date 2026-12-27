@@ -372,13 +372,29 @@ struct BAASProcessControl::Impl {
             handles[count] = signal_event;
             tags[count++] = 2;
         }
-        const DWORD waited = WaitForMultipleObjects(count, handles.data(), FALSE, INFINITE);
-        if (waited >= WAIT_OBJECT_0 && waited < WAIT_OBJECT_0 + count) {
+        for (;;) {
+            if (stopping.load(std::memory_order_acquire)) {
+                return;
+            }
+            const DWORD waited = WaitForMultipleObjects(count, handles.data(), FALSE, INFINITE);
+            if (waited < WAIT_OBJECT_0 || waited >= WAIT_OBJECT_0 + count) {
+                return;
+            }
             const int tag = tags[static_cast<std::size_t>(waited - WAIT_OBJECT_0)];
+            if (tag == 0) {
+                return;
+            }
             if (tag == 1) {
                 trigger_stop("parent_exited");
-            } else if (tag == 2 && g_sig_epoch.load(std::memory_order_acquire) != start_signal_epoch) {
-                trigger_stop(signal_reason_from_kind(g_sig_kind.load(std::memory_order_acquire)));
+                return;
+            }
+            if (tag == 2) {
+                if (g_sig_epoch.load(std::memory_order_acquire) != start_signal_epoch) {
+                    trigger_stop(signal_reason_from_kind(g_sig_kind.load(std::memory_order_acquire)));
+                    return;
+                }
+                // Stale signal event from a prior lifecycle reusing this slot; reset and keep watching.
+                (void)ResetEvent(signal_event);
             }
         }
 #else

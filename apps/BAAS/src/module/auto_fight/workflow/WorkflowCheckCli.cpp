@@ -31,16 +31,13 @@ BAAS_NAMESPACE_BEGIN
 namespace {
 
 // Zero-DOM SAX extractor for top-level formation.back strings without a 2nd full JSON parse.
-template <typename Callback>
 struct FormationBackSax : nlohmann::json::json_sax_t {
-    Callback on_student;
+    std::vector<std::string> back_students;
     std::size_t depth = 0;
     bool next_formation = false;
     bool in_formation = false;
     bool next_back = false;
     bool in_back = false;
-
-    explicit FormationBackSax(Callback cb) : on_student(std::move(cb)) {}
 
     bool clear() noexcept { next_formation = false; next_back = false; return true; }
     bool null() override { return clear(); }
@@ -54,7 +51,7 @@ struct FormationBackSax : nlohmann::json::json_sax_t {
     bool string(string_t& val) override
     {
         if (depth == 3 && in_back) {
-            on_student(val);
+            back_students.push_back(val);
         }
         return clear();
     }
@@ -103,8 +100,14 @@ struct FormationBackSax : nlohmann::json::json_sax_t {
     {
         if (depth == 1) {
             next_formation = (val == "formation");
+            if (next_formation) {
+                back_students.clear();
+            }
         } else if (depth == 2 && in_formation) {
             next_back = (val == "back");
+            if (next_back) {
+                back_students.clear();
+            }
         }
         return true;
     }
@@ -136,9 +139,13 @@ std::vector<std::string> extract_students(const WorkflowModel& model, const std:
             }
         }
     }
-    if (raw_text.find("\"back\"") != std::string::npos) {
-        FormationBackSax sax(add_student);
-        (void)nlohmann::json::sax_parse(raw_text, &sax, nlohmann::json::input_format_t::json, false);
+    if (!raw_text.empty()) {
+        FormationBackSax sax;
+        if (nlohmann::json::sax_parse(raw_text, &sax, nlohmann::json::input_format_t::json, false)) {
+            for (const std::string& name : sax.back_students) {
+                add_student(name);
+            }
+        }
     }
     return ordered;
 }

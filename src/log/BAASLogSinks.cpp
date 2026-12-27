@@ -75,6 +75,35 @@ bool is_symlink_or_reparse(const std::filesystem::path& path) noexcept
     return !ec && st.type() == std::filesystem::file_type::symlink;
 }
 
+bool has_reparse_or_symlink_in_chain(const std::filesystem::path& path) noexcept
+{
+    if (path.empty()) {
+        return false;
+    }
+    try {
+        std::error_code ec;
+        std::filesystem::path cur = std::filesystem::absolute(path, ec);
+        if (ec) {
+            cur = path;
+        }
+        cur = cur.lexically_normal();
+        const std::filesystem::path root = cur.root_path();
+        while (!cur.empty() && cur != root) {
+            if (is_symlink_or_reparse(cur)) {
+                return true;
+            }
+            const std::filesystem::path parent = cur.parent_path();
+            if (parent.empty() || parent == cur) {
+                break;
+            }
+            cur = parent;
+        }
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
+
 bool paths_equal_platform(const std::filesystem::path& a, const std::filesystem::path& b) noexcept
 {
 #ifdef _WIN32
@@ -232,18 +261,22 @@ bool is_baas_log_filename(std::string_view filename) noexcept
     } else {
         return false;
     }
-    if (const std::size_t dot = stem.rfind('.'); dot != std::string_view::npos) {
-        if (!is_all_digits(stem.substr(dot + 1))) {
+    const std::size_t pid_pos = stem.rfind("-pid");
+    if (pid_pos == std::string_view::npos || pid_pos == 0) {
+        return false;
+    }
+    std::string_view tail = stem.substr(pid_pos + 4);
+    if (const std::size_t dot = tail.rfind('.'); dot != std::string_view::npos) {
+        if (!is_all_digits(tail.substr(dot + 1))) {
             return false;
         }
-        stem = stem.substr(0, dot);
+        tail = tail.substr(0, dot);
     }
-    if (const std::size_t rpos = stem.rfind("-r");
-        rpos != std::string_view::npos && is_all_digits(stem.substr(rpos + 2))) {
-        stem = stem.substr(0, rpos);
+    if (const std::size_t rpos = tail.rfind("-r");
+        rpos != std::string_view::npos && is_all_digits(tail.substr(rpos + 2))) {
+        tail = tail.substr(0, rpos);
     }
-    const std::size_t pid_pos = stem.rfind("-pid");
-    return pid_pos != std::string_view::npos && pid_pos > 0 && is_all_digits(stem.substr(pid_pos + 4));
+    return is_all_digits(tail);
 }
 
 bool try_remove_unlocked_log_file(const std::filesystem::path& path) noexcept
@@ -356,11 +389,11 @@ bool baas_write_emergency_file(const std::filesystem::path& output_path, std::st
         if (output_path.has_parent_path()) {
             const auto parent = output_path.parent_path();
             std::error_code ec;
-            if (is_symlink_or_reparse(parent)) {
+            if (has_reparse_or_symlink_in_chain(parent)) {
                 return false;
             }
             std::filesystem::create_directories(parent, ec);
-            if (ec || is_symlink_or_reparse(parent)) {
+            if (ec || has_reparse_or_symlink_in_chain(parent)) {
                 return false;
             }
         }
@@ -487,12 +520,12 @@ void BAASDailyRotatingFileSink::open_for_time(std::chrono::system_clock::time_po
     file_.reset();
 
     std::error_code ec;
-    if (is_symlink_or_reparse(log_dir_)) {
+    if (has_reparse_or_symlink_in_chain(log_dir_)) {
         schedule_open_retry();
         return;
     }
     std::filesystem::create_directories(day_dir, ec);
-    if (ec || is_symlink_or_reparse(day_dir)) {
+    if (ec || has_reparse_or_symlink_in_chain(day_dir)) {
         schedule_open_retry();
         return;
     }
@@ -860,7 +893,7 @@ std::size_t baas_sweep_log_retention(
     }
     try {
         std::error_code ec;
-        if (is_symlink_or_reparse(log_dir) || !std::filesystem::is_directory(log_dir, ec) || ec) {
+        if (has_reparse_or_symlink_in_chain(log_dir) || !std::filesystem::is_directory(log_dir, ec) || ec) {
             return 0;
         }
         const auto now = clock_fn ? clock_fn() : std::chrono::system_clock::now();

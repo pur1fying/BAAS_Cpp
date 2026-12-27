@@ -1022,7 +1022,7 @@ void test_text_format_sanitization_and_infinities()
         BAAS_LOG_INFO(
                 log,
                 dirty_event,
-                dirty_key, std::string("val\0\x1b[32m", 10),
+                dirty_key, std::string("val\0\x1b[32m\x7f", 11),
                 "pos_inf", std::numeric_limits<double>::infinity(),
                 "neg_inf", -std::numeric_limits<double>::infinity(),
                 "nan_v", std::numeric_limits<double>::quiet_NaN()
@@ -1384,6 +1384,76 @@ void test_concurrent_log_flush_shutdown_init_stress()
     baas_test::verify_win32_macro_pollution_immunity();
 }
 
+void test_s15_hardening_regressions()
+{
+    // 1. CORE-S15-P1-02: Lock-free atomic BAASLogSystem::is_initialized() state transitions.
+    baas::BAASLogSystem::shutdown();
+    REQUIRE(!baas::BAASLogSystem::is_initialized(), "is_initialized() must be false after shutdown");
+
+    ScopedTempDir tmp("baas_log_s15_reg");
+    const auto old_day = tmp.path() / "2020-01-01";
+    std::filesystem::create_directories(old_day);
+
+    // 2. CORE-S15-P2-01: BAAS log filenames containing '.' in role/config_id must be swept by retention.
+    const auto dotted_log = old_day / "baas.app-v1.0-120000-pid99999.jsonl";
+    {
+        std::ofstream ofs(dotted_log, std::ios::binary);
+        ofs << "{\"event\":\"old\"}\n";
+    }
+    const auto non_baas_dotted = old_day / "baas.app-pid99999.bak.jsonl";
+    {
+        std::ofstream ofs(non_baas_dotted, std::ios::binary);
+        ofs << "keep\n";
+    }
+    baas::BAASLogRetentionConfig ret;
+    ret.max_age_days = 7;
+    ret.max_files = 50;
+    const std::size_t removed = baas::BAASLogSystem::sweep_retention(tmp.path(), ret);
+    REQUIRE(removed == 1 && !std::filesystem::exists(dotted_log) && std::filesystem::exists(non_baas_dotted),
+            "Retention must sweep dotted role/config_id BAAS logs while preserving non-BAAS .bak.jsonl");
+
+#ifdef _WIN32
+    // 3. CORE-S15-P2-03: Grandparent NTFS junctions (<junc>\nested_logs and <junc>\sub\crash.jsonl) must be rejected.
+    const auto ext_target = tmp.path() / "external_victim";
+    std::filesystem::create_directories(ext_target);
+    const auto junc = tmp.path() / "junc_parent";
+    const std::wstring mklink_cmd = L"cmd.exe /c mklink /J \"" + junc.wstring() + L"\" \"" + ext_target.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(mklink_cmd.begin(), mklink_cmd.end());
+    cmd_buf.push_back(L'\0');
+    if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (GetFileAttributesW(junc.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        baas::BAASLogConfig jcfg;
+        jcfg.mode = baas::BAASLogMode::FILE_ONLY;
+        jcfg.log_dir = junc / "nested_logs";
+        jcfg.default_level = baas::BAASLogLevel::INFO;
+        {
+            baas::BAASLogSystemGuard guard(jcfg);
+            REQUIRE(baas::BAASLogSystem::is_initialized(), "is_initialized() must be true while initialized");
+            REQUIRE(baas::BAASLogSystem::current_log_file().empty(),
+                    "Grandparent NTFS junction log_dir must not open a file inside victim target");
+            const auto log = baas::baas_get_logger("junc.probe");
+            BAAS_LOG_INFO(log, "junc.entry");
+            baas::BAASLogSystem::flush();
+            REQUIRE(!baas::BAASLogSystem::emergency_flush_to(junc / "sub" / "crash.jsonl"),
+                    "emergency_flush_to() must reject grandparent NTFS junction paths");
+        }
+        REQUIRE(!baas::BAASLogSystem::is_initialized(), "is_initialized() must return false after guard exit");
+        REQUIRE(!std::filesystem::exists(ext_target / "nested_logs") &&
+                !std::filesystem::exists(ext_target / "sub"),
+                "Grandparent NTFS junction must create zero directories inside victim target");
+        RemoveDirectoryW(junc.c_str());
+    }
+#endif
+}
+
 } // namespace
 
 int main(
@@ -1417,6 +1487,7 @@ int main(
         test_nonblocking_stderr_full_pipe_and_file_only_zero_stderr();
         test_redaction_64k_boundary_and_ringbuffer_emergency_flush();
         test_concurrent_log_flush_shutdown_init_stress();
+        test_s15_hardening_regressions();
         baas::BAASLogSystem::shutdown();
         std::cout << "BAASLoggingTest PASSED all checks.\n";
         return 0;

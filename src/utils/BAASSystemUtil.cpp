@@ -250,6 +250,13 @@ bool is_windows_batch_path(std::wstring_view path_sv) noexcept
     std::wstring_view filename =
             (slash == std::wstring_view::npos) ? path_sv : path_sv.substr(slash + 1);
 
+    // Strip Win32 drive-relative prefix (e.g. "C:evil.bat") before inspecting NTFS ADS ':'.
+    if (slash == std::wstring_view::npos && filename.size() >= 2 && filename[1] == L':' &&
+        ((filename[0] >= L'A' && filename[0] <= L'Z') ||
+         (filename[0] >= L'a' && filename[0] <= L'z'))) {
+        filename.remove_prefix(2);
+    }
+
     // Strip any NTFS alternate data stream suffix before inspecting extension.
     const std::size_t colon = filename.find(L':');
     if (colon != std::wstring_view::npos) {
@@ -339,8 +346,19 @@ bool resolve_windows_executable(
     const bool has_dot = (exe_wide.find(L'.') != std::wstring::npos);
     if (has_dot) {
         if (!search_path_win(exe_wide.c_str(), nullptr, resolved_out)) {
-            error_out = "Executable not found on PATH";
-            return false;
+            // SearchPathW ignores lpExtension when lpFileName already contains '.', so retry
+            // explicitly with ".exe" for dotted native binaries (e.g. "my.tool" -> "my.tool.exe").
+            const std::wstring with_exe = exe_wide + L".exe";
+            if (!search_path_win(with_exe.c_str(), nullptr, resolved_out)) {
+                std::wstring batch_probe;
+                if (search_path_win((exe_wide + L".bat").c_str(), nullptr, batch_probe) ||
+                    search_path_win((exe_wide + L".cmd").c_str(), nullptr, batch_probe)) {
+                    error_out = "Refusing to execute Windows batch script (.bat/.cmd) in shell-free run_process";
+                    return false;
+                }
+                error_out = "Executable not found on PATH";
+                return false;
+            }
         }
         if (is_windows_batch_path(resolved_out)) {
             error_out = "Refusing to execute Windows batch script (.bat/.cmd) in shell-free run_process";

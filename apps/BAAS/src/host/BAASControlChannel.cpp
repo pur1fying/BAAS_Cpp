@@ -97,6 +97,7 @@ bool is_valid_jsonrpc_id(const nlohmann::json& value) noexcept
 
 struct QueuedFrame {
     BAASControlPriority stat_priority = BAASControlPriority::P1_EVENT;
+    std::uint64_t enqueue_seq = 0;
     std::string wire;
 };
 
@@ -104,13 +105,19 @@ struct BoundedLane {
     std::deque<QueuedFrame> queue;
     std::size_t bytes = 0;
 
-    bool try_push(std::string&& wire, BAASControlPriority stat, std::size_t max_len, std::size_t max_bytes)
+    bool try_push(
+            std::string&& wire,
+            BAASControlPriority stat,
+            std::uint64_t seq,
+            std::size_t max_len,
+            std::size_t max_bytes
+    )
     {
         if (queue.size() >= max_len || (bytes + wire.size() > max_bytes && !queue.empty())) {
             return false;
         }
         bytes += wire.size();
-        queue.push_back(QueuedFrame{stat, std::move(wire)});
+        queue.push_back(QueuedFrame{stat, seq, std::move(wire)});
         return true;
     }
 
@@ -251,6 +258,7 @@ struct BAASControlChannel::Impl {
 
     std::mutex write_mutex;
     std::condition_variable write_cv;
+    std::uint64_t next_enqueue_seq = 0;
     BoundedLane p0_lane;
     BoundedLane terminal_lane;
     BoundedLane p1_lane;
@@ -381,7 +389,8 @@ struct BAASControlChannel::Impl {
                 const auto stat = (priority == BAASControlPriority::P0_RPC_RESPONSE)
                                           ? BAASControlPriority::P0_RPC_RESPONSE
                                           : BAASControlPriority::P1_EVENT;
-                accepted = p0_lane.try_push(std::move(wire), stat, max_p0_queue, max_queue_bytes);
+                accepted = p0_lane.try_push(
+                        std::move(wire), stat, ++next_enqueue_seq, max_p0_queue, max_queue_bytes);
                 if (!accepted) {
                     auto& ctr = (stat == BAASControlPriority::P0_RPC_RESPONSE) ? p0_dropped : p1_dropped;
                     const bool first = (ctr.fetch_add(1, std::memory_order_relaxed) == 0);
@@ -390,14 +399,15 @@ struct BAASControlChannel::Impl {
                 }
             } else if (priority == BAASControlPriority::P1_TERMINAL) {
                 accepted = terminal_lane.try_push(
-                        std::move(wire), BAASControlPriority::P1_EVENT,
+                        std::move(wire), BAASControlPriority::P1_EVENT, ++next_enqueue_seq,
                         kMaxTerminalQueue, kMaxTerminalQueueBytes);
                 if (!accepted) {
                     warn_p1 = (p1_dropped.fetch_add(1, std::memory_order_relaxed) == 0);
                 }
             } else {
                 accepted = p1_lane.try_push(
-                        std::move(wire), BAASControlPriority::P1_EVENT, max_p1_queue, max_queue_bytes);
+                        std::move(wire), BAASControlPriority::P1_EVENT, ++next_enqueue_seq,
+                        max_p1_queue, max_queue_bytes);
                 if (!accepted) {
                     warn_p1 = (p1_dropped.fetch_add(1, std::memory_order_relaxed) == 0);
                 }
@@ -722,7 +732,9 @@ struct BAASControlChannel::Impl {
                     auto f = p0_lane.pop();
                     wire = std::move(f.wire);
                     chosen = f.stat_priority;
-                } else if (!terminal_lane.queue.empty()) {
+                } else if (!terminal_lane.queue.empty() &&
+                           (p1_lane.queue.empty() ||
+                            terminal_lane.queue.front().enqueue_seq < p1_lane.queue.front().enqueue_seq)) {
                     auto f = terminal_lane.pop();
                     wire = std::move(f.wire);
                     chosen = f.stat_priority;
@@ -808,11 +820,11 @@ struct BAASControlChannel::Impl {
             }
             write_cv.notify_all();
             bool exited = false;
-            {
+            if (drain_outbound) {
                 std::unique_lock<std::mutex> lock(state_mutex);
                 exited = writer_cv.wait_for(
                         lock,
-                        drain_outbound ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(5),
+                        std::chrono::milliseconds(2000),
                         [this]() { return writer_exited; });
             }
             if (!exited) {
@@ -878,6 +890,7 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
         std::lock_guard<std::mutex> lock(impl_->write_mutex);
         impl_->writer_stopping = false;
         impl_->drain_on_stop = true;
+        impl_->next_enqueue_seq = 0;
         impl_->p0_lane.clear();
         impl_->terminal_lane.clear();
         impl_->p1_lane.clear();

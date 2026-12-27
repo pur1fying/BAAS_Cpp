@@ -527,6 +527,7 @@ struct LogRegistry {
     std::map<std::string, BAASLogLevel> filters;
     std::shared_mutex runtime_mutex;
     std::shared_ptr<LogRuntimeState> runtime;
+    std::atomic<bool> initialized{false};
 };
 
 // Immortal singleton avoids static-teardown races on registry mutexes during process exit.
@@ -632,6 +633,7 @@ void detach_and_stop_runtime_locked(LogRegistry& reg, bool clear_filters) noexce
             }
         }
         std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
+        reg.initialized.store(false, std::memory_order_release);
         old_state = std::move(reg.runtime);
     }
     if (old_state) {
@@ -864,6 +866,7 @@ void BAASLogSystem::init(const BAASLogConfig& config)
     {
         std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
         reg.runtime = state;
+        reg.initialized.store(true, std::memory_order_release);
     }
     refresh_all_target_levels_locked(reg, true, state->default_level);
 }
@@ -880,9 +883,7 @@ void BAASLogSystem::shutdown() noexcept
 
 bool BAASLogSystem::is_initialized() noexcept
 {
-    LogRegistry& reg = log_registry();
-    std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-    return reg.runtime && reg.runtime->initialized;
+    return log_registry().initialized.load(std::memory_order_acquire);
 }
 
 void BAASLogSystem::set_level_filter(std::string_view target_prefix, BAASLogLevel level)

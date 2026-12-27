@@ -434,6 +434,29 @@ void test_cve_2024_24576_batch_and_embedded_nul_rejection(const std::filesystem:
                 "Rejected batch target must never execute shell payload");
     }
 
+    // CORE-S15-P1-01: Drive-relative batch paths without slash (e.g. "C:evil.bat" / "D:evil.cmd")
+    // must also be rejected (drive ':' must not be misread as NTFS ADS).
+    {
+        const std::wstring drive_prefix = tmp.path().root_name().native();
+        if (drive_prefix.size() == 2 && drive_prefix[1] == L':') {
+            baas::BAASProcessOptions cwd_opts;
+            cwd_opts.working_directory = tmp.path();
+            const std::vector<std::filesystem::path> drive_rel_targets = {
+                    std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat"),
+                    std::filesystem::path(drive_prefix + L"baas_inert_probe_cmd.CMD"),
+                    std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat::$DATA"),
+                    std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat .")
+            };
+            for (const auto& target : drive_rel_targets) {
+                const auto res = baas::BAASSystemUtil::run_process(target, {payload}, cwd_opts);
+                REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                        "Drive-relative .bat/.cmd target must be rejected (CORE-S15-P1-01)");
+                REQUIRE(!std::filesystem::exists(canary),
+                        "Rejected drive-relative batch target must never execute shell payload");
+            }
+        }
+    }
+
     {
         ScopedWinPathPrefix path_guard(tmp.path());
         for (const char* bare : {"baas_inert_probe_bat.bat", "baas_inert_probe_bat",
@@ -446,7 +469,8 @@ void test_cve_2024_24576_batch_and_embedded_nul_rejection(const std::filesystem:
         }
     }
 
-    // Verify SearchPathW bare-name resolution works for legitimate native .exe targets.
+    // Verify SearchPathW bare-name resolution works for legitimate native .exe targets
+    // (including dotted stems like "my.tool" -> "my.tool.exe", CORE-S15-P2-02).
     {
         ScopedWinPathPrefix exe_path_guard(self_exe.parent_path());
         const auto by_filename = baas::BAASSystemUtil::run_process(
@@ -457,6 +481,17 @@ void test_cve_2024_24576_batch_and_embedded_nul_rejection(const std::filesystem:
                 self_exe.stem(), {"--child-exit", "0"}
         );
         REQUIRE(by_stem.ok(), "PATH-resolved .exe by extensionless stem must succeed: " + by_stem.error_message);
+    }
+    {
+        const std::filesystem::path dotted_exe = tmp.path() / "baas.dotted.probe.exe";
+        std::filesystem::copy_file(self_exe, dotted_exe, std::filesystem::copy_options::overwrite_existing);
+        ScopedWinPathPrefix dotted_path_guard(tmp.path());
+        const auto by_dotted_stem = baas::BAASSystemUtil::run_process(
+                std::filesystem::path("baas.dotted.probe"), {"--child-exit", "0"}
+        );
+        REQUIRE(by_dotted_stem.ok(),
+                "PATH-resolved dotted .exe without .exe suffix must succeed: " +
+                        by_dotted_stem.error_message);
     }
 #endif
 }

@@ -116,10 +116,59 @@ public:
             return false;
         }
         const std::string scrubbed = redact_locked(message);
-        if (scrubbed.empty() || scrubbed.size() >= 4096) {
+        return write_raw_locked(scrubbed);
+    }
+
+    // Redact secrets strictly inside JSON string values BEFORE serialization so tokens such as ":"
+    // or "\"" can never corrupt JSON structure.
+    bool try_write_json(const std::string& json_message)
+    {
+        if (json_message.empty()) {
             return false;
         }
-        const auto line = scrubbed + '\n';
+        std::unique_lock lock(writer_, std::try_to_lock);
+        if (!lock || disabled_) {
+            return false;
+        }
+        if (secrets_.empty()) {
+            return write_raw_locked(json_message);
+        }
+        try {
+            nlohmann::ordered_json doc = nlohmann::ordered_json::parse(json_message);
+            std::vector<nlohmann::ordered_json*> stack;
+            stack.push_back(&doc);
+            while (!stack.empty()) {
+                nlohmann::ordered_json* cur = stack.back();
+                stack.pop_back();
+                if (cur->is_string()) {
+                    std::string& val = cur->get_ref<std::string&>();
+                    val = redact_locked(val);
+                } else if (cur->is_array()) {
+                    for (auto& item : *cur) {
+                        stack.push_back(&item);
+                    }
+                } else if (cur->is_object()) {
+                    for (auto& [k, item] : cur->items()) {
+                        (void)k;
+                        stack.push_back(&item);
+                    }
+                }
+            }
+            return write_raw_locked(
+                    doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+            );
+        } catch (...) {
+            return write_raw_locked(redact_locked(json_message));
+        }
+    }
+
+private:
+    bool write_raw_locked(const std::string& payload)
+    {
+        if (payload.empty() || payload.size() >= 4096) {
+            return false;
+        }
+        const auto line = payload + '\n';
 #ifdef _WIN32
         DWORD written = 0;
         const bool ok = WriteFile(output_, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
@@ -149,8 +198,6 @@ public:
         }
         return complete;
     }
-
-private:
     std::string redact_locked(const std::string& input) const
     {
         if (secrets_.empty()) {
@@ -1362,11 +1409,13 @@ int run_auto_fight_mcp_server(
             return 1;
         }
 
-        const bool enable_mcp_logging =
-                opts.logging.has_log_mode ||
-                opts.logging.has_log_format ||
-                !opts.logging.log_dir.empty() ||
-                opts.logging.has_log_level;
+        // McpDiagnostics is the sole stderr writer in MCP mode so MCP_HTTP_LISTENING and
+        // JSON diagnostics are never interleaved by BAASNonBlockingStderrSink. Only enable
+        // BAASLogSystem in strict FILE_ONLY mode when file logging is requested.
+        const bool enable_mcp_file_logging =
+                opts.logging.log_mode == "file" ||
+                opts.logging.log_mode == "stderr_and_file" ||
+                (!opts.logging.log_dir.empty() && opts.logging.log_mode != "null");
         const bool suppress_diagnostics =
                 opts.logging.log_mode == "file" || opts.logging.log_mode == "null";
 
@@ -1374,11 +1423,13 @@ int run_auto_fight_mcp_server(
         host_cfg.role = "mcp";
         host_cfg.project_dir = session->path_policy().canonical_root();
         host_cfg.init_winsock = (opts.transport == "http");
-        host_cfg.enable_logging = enable_mcp_logging;
-        if (enable_mcp_logging) {
+        host_cfg.enable_logging = enable_mcp_file_logging;
+        if (enable_mcp_file_logging) {
             const std::filesystem::path fallback_log_root = RuntimePaths::resolve_project_dir({});
+            BAASLoggingOptions file_log_opts = opts.logging;
+            file_log_opts.log_mode = "file";
             host_cfg.log_config = baas_make_log_config(
-                    opts.logging,
+                    file_log_opts,
                     fallback_log_root,
                     "mcp",
                     {},
@@ -1418,7 +1469,7 @@ int run_auto_fight_mcp_server(
 #endif
             BAAS_LOG_INFO(kLog, "mcp.started", "transport", "stdio", "workspace", workspace_utf8);
             if (!legacy && !suppress_diagnostics) {
-                diagnostics.try_write(session->status_json("stdio", ""));
+                diagnostics.try_write_json(session->status_json("stdio", ""));
             }
             McpStdioLineReader reader(host.control_token());
             std::string line;
@@ -1434,7 +1485,7 @@ int run_auto_fight_mcp_server(
                 if (!event.empty()) {
                     BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
                     if (!suppress_diagnostics) {
-                        diagnostics.try_write(event);
+                        diagnostics.try_write_json(event);
                     }
                 }
                 if (resp.has_value()) {
@@ -1502,7 +1553,7 @@ int run_auto_fight_mcp_server(
             if (!event.empty()) {
                 BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
                 if (!suppress_diagnostics) {
-                    diagnostics.try_write(event);
+                    diagnostics.try_write_json(event);
                 }
             }
             if (!reply.has_value()) {
@@ -1543,7 +1594,11 @@ int run_auto_fight_mcp_server(
                 if (!svr.is_running()) {
                     return;
                 }
-                if (!diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) && opts.port == 0) {
+                // Ephemeral ports (--port 0) must announce MCP_HTTP_LISTENING so the host can
+                // discover the bound port; fixed ports honor --log-mode file/null suppression.
+                const bool emit_listening = (!suppress_diagnostics) || (opts.port == 0);
+                if (emit_listening && !diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) &&
+                    opts.port == 0) {
                     svr.stop();
                     return;
                 }
@@ -1558,7 +1613,7 @@ int run_auto_fight_mcp_server(
                         workspace_utf8
                 );
                 if (!suppress_diagnostics) {
-                    diagnostics.try_write(startup);
+                    diagnostics.try_write_json(startup);
                 }
 
                 const auto control_token = host.control_token();

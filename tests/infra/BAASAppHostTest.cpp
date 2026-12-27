@@ -1392,6 +1392,109 @@ void test_framer_channel_security_and_qos()
                 "LEGACY_V1_STDIO whitespace JSON '{\"cmd\": \"stop\"}' must cancel control token");
         ch.stop(false);
     }
+
+    // 6. HOST-S15-P1-03 regression: zero-overflow causal ordering (60 P1s + terminal run-completed -> pos 61/61).
+    {
+#ifdef _WIN32
+        WinPipe in_pipe(false, false);
+        WinPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
+        cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe.write_end);
+        cfg.take_handle_ownership = false;
+#else
+        PosixPipe in_pipe(false, false);
+        PosixPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = static_cast<std::intptr_t>(in_pipe.read_fd);
+        cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
+        cfg.take_handle_ownership = false;
+#endif
+        cfg.max_p1_queue = 256U;
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        for (int i = 1; i <= 60; ++i) {
+            REQUIRE(ch.send_notification(
+                            "event",
+                            {{"kind", "state-entered"}, {"seq", i}},
+                            baas::BAASControlPriority::P1_EVENT),
+                    "Zero-overflow P1 send must succeed");
+        }
+        REQUIRE(ch.send_notification(
+                        "event",
+                        {{"kind", "run-completed"}, {"seq", 61}},
+                        baas::BAASControlPriority::P1_EVENT),
+                "Terminal run-completed send must succeed");
+
+        std::vector<nlohmann::json> ordered_events;
+        std::thread reader([&]() {
+            std::string buf;
+            std::string line;
+#ifdef _WIN32
+            while (read_pipe_line(out_pipe.read_end, buf, line)) {
+#else
+            while (read_fd_line(out_pipe.read_fd, buf, line)) {
+#endif
+                ordered_events.push_back(nlohmann::json::parse(line));
+            }
+        });
+        ch.stop(true);
+        out_pipe.close_write();
+        reader.join();
+
+        REQUIRE(ch.stats().p1_dropped == 0, "Zero-overflow run must have p1_dropped == 0");
+        REQUIRE(ordered_events.size() == 61U,
+                "Expected all 61 events delivered, got " + std::to_string(ordered_events.size()));
+        for (std::size_t i = 0; i < 60U; ++i) {
+            const auto& params = ordered_events[i].at("params");
+            REQUIRE(params.at("kind") == "state-entered" &&
+                            params.at("seq").get<int>() == static_cast<int>(i + 1U),
+                    "P1 event seq inversion detected at position " + std::to_string(i));
+        }
+        const auto& last_params = ordered_events[60].at("params");
+        REQUIRE(last_params.at("kind") == "run-completed" && last_params.at("seq").get<int>() == 61,
+                "Terminal run-completed MUST arrive strictly last at position 61/61");
+    }
+
+#ifdef _WIN32
+    // 7. HOST-S15-P1-02 regression: Win32 stop(false) on a full unread pipe must abort in < 5 ms.
+    {
+        WinPipe in_pipe(false, false);
+        HANDLE out_r = INVALID_HANDLE_VALUE;
+        HANDLE out_w = INVALID_HANDLE_VALUE;
+        REQUIRE(CreatePipe(&out_r, &out_w, nullptr, 4096) != FALSE, "CreatePipe 4KB failed");
+
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
+        cfg.out_handle = reinterpret_cast<std::intptr_t>(out_w);
+        cfg.take_handle_ownership = false;
+        cfg.max_p1_queue = 512U;
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        const std::string filler(2048U, 'X');
+        for (int i = 0; i < 64; ++i) {
+            (void)ch.send_notification("event", {{"kind", "state-entered"}, {"pad", filler}});
+        }
+        // Allow writer_thread to fill the 4 KB OS pipe and block inside WriteFile.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ch.stop(false);
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0
+                                ).count();
+        CloseHandle(out_w);
+        CloseHandle(out_r);
+        REQUIRE(elapsed_us < 5000,
+                "Win32 full-pipe stop(false) must meet < 5 ms SLA (actual=" +
+                        std::to_string(elapsed_us) + " us)");
+    }
+#endif
 }
 
 void test_guarded_stdio_isolates_stray_stdout(const std::filesystem::path& exe_path)

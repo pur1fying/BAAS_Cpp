@@ -214,13 +214,14 @@ bool bind_typed_value(const BAASCliOptionSpec& opt, std::string_view raw, BAASCl
     const char* begin = raw.data();
     const char* end = begin + raw.size();
     if (opt.kind == BAASCliOptionKind::INT64) {
-        if (raw == "-0" || (opt.min_i64 >= 0 && !raw.empty() && raw.front() == '-')) {
+        if (opt.min_i64 >= 0 && !raw.empty() && raw.front() == '-') {
             error = "Invalid integer value for " + key;
             return false;
         }
         std::int64_t num = 0;
         const auto [ptr, ec] = std::from_chars(begin, end, num);
-        if (ec != std::errc{} || ptr != end || num < opt.min_i64 || num > opt.max_i64) {
+        if (ec != std::errc{} || ptr != end || (num == 0 && !raw.empty() && raw.front() == '-') ||
+            num < opt.min_i64 || num > opt.max_i64) {
             error = "Invalid integer value for " + key;
             return false;
         }

@@ -18,8 +18,9 @@ struct BAASCrashReportConfig {
 };
 
 // Explicitly RAII-managed crash reporter (zero static destructor uninstall / loader-lock risk).
-// Windows SEH writes the filtered .dmp FIRST with zero heap allocations, then flushes the
-// BAASLogSystem ringbuffer tail to an owner-only <dump_base>.tail.jsonl.
+// Windows SEH avoids C++/CRT heap allocations in BAASCrashReport itself and writes the filtered
+// .dmp FIRST, then flushes the BAASLogSystem ringbuffer tail to an owner-only <dump_base>.tail.jsonl
+// (note: Win32 CreateFileW / in-process MiniDumpWriteDump may still acquire the process heap lock).
 // POSIX signal handler remains 100% async-signal-safe.
 class BAASCrashReport {
 public:

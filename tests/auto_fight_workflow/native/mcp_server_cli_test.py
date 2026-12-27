@@ -5,10 +5,12 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -294,11 +296,12 @@ def main():
         assert sentinel_token not in jsonl_text, "Raw BAAS_IPC_TOKEN leaked in MCP .jsonl log"
         assert "[REDACTED]" in jsonl_text, "Expected [REDACTED] in MCP .jsonl log"
 
-        # 4c. Explicit `mcp --transport http` /healthz must reject non-local Host and Origin with 403.
+        # 4c. Explicit `mcp --transport http` with --log-level debug must keep MCP_HTTP_LISTENING
+        # strictly on line 1 (no BAASNonBlockingStderrSink interleaving) and guard /healthz with 403.
         http_auth_proc = subprocess.Popen(
             [
                 str(baas_app), "mcp", "--transport", "http", "--host", "127.0.0.1", "--port", "0",
-                "--workspace", str(token_ws),
+                "--log-level", "debug", "--workspace", str(token_ws),
             ],
             cwd=str(ws),
             env=env_with_token,
@@ -308,6 +311,7 @@ def main():
         )
         try:
             auth_port_holder = []
+            auth_lines = []
             auth_ready = threading.Event()
 
             def read_auth_stderr():
@@ -316,6 +320,7 @@ def main():
                     if not line:
                         break
                     assert sentinel_token not in line, "Raw BAAS_IPC_TOKEN leaked on HTTP MCP stderr"
+                    auth_lines.append(line)
                     m = re.search(r"MCP_HTTP_LISTENING\s+http://127\.0\.0\.1:(\d+)/mcp", line)
                     if m and not auth_port_holder:
                         auth_port_holder.append(int(m.group(1)))
@@ -324,6 +329,9 @@ def main():
             t_auth = threading.Thread(target=read_auth_stderr, daemon=True)
             t_auth.start()
             assert auth_ready.wait(timeout=5.0) and auth_port_holder, "Timed out waiting for explicit mcp HTTP"
+            assert auth_lines[0].startswith("MCP_HTTP_LISTENING http://127.0.0.1:"), (
+                f"Expected MCP_HTTP_LISTENING strictly on stderr line 1 under --log-level debug, got {auth_lines!r}"
+            )
             auth_port = auth_port_holder[0]
 
             def get_healthz(headers):
@@ -346,10 +354,66 @@ def main():
             http_auth_proc.stdin.write(b"stop\n")
             http_auth_proc.stdin.close()
             assert http_auth_proc.wait(timeout=5.0) == 0
+            t_auth.join(timeout=2.0)
+            assert len(auth_lines) >= 2 and json.loads(auth_lines[1])["type"] == "mcp_status", auth_lines
         finally:
             if http_auth_proc.poll() is None:
                 http_auth_proc.kill()
                 http_auth_proc.wait(timeout=5.0)
+
+        # 4d. S15-CLI-P2-1: BAAS_IPC_TOKEN=":" on mcp stdio must still emit valid JSON on stderr.
+        colon_proc = subprocess.run(
+            [str(baas_app), "mcp", "--transport", "stdio", "--workspace", str(ws)],
+            cwd=str(ws),
+            env=dict(os.environ, BAAS_IPC_TOKEN=":"),
+            input=b'{"jsonrpc":"2.0","id":3,"method":"ping"}\n',
+            capture_output=True,
+            timeout=10.0,
+        )
+        assert colon_proc.returncode == 0, colon_proc
+        assert json.loads(colon_proc.stdout.decode("utf-8").strip()) == {"jsonrpc": "2.0", "id": 3, "result": {}}
+        colon_status = json.loads(colon_proc.stderr.decode("utf-8").strip())
+        assert colon_status["type"] == "mcp_status" and colon_status["status"]["transport"] == "stdio", colon_status
+
+        # 4e. S15-CLI-P1-1: Fixed --port > 0 with --log-mode null must emit 0 bytes to stderr.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            fixed_port = probe_sock.getsockname()[1]
+        quiet_http = subprocess.Popen(
+            [
+                str(baas_app), "mcp", "--transport", "http", "--host", "127.0.0.1",
+                "--port", str(fixed_port), "--log-mode", "null", "--workspace", str(token_ws),
+            ],
+            cwd=str(ws),
+            env=env_with_token,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ready_ok = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", fixed_port, timeout=1.0)
+                    conn.request("GET", "/healthz")
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    if resp.status == 200:
+                        ready_ok = True
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            assert ready_ok, "Fixed-port quiet MCP HTTP server did not become ready"
+            out_q, err_q = quiet_http.communicate(b"stop\n", timeout=5.0)
+            assert quiet_http.returncode == 0 and out_q == b"" and err_q == b"", (
+                quiet_http.returncode, out_q, err_q
+            )
+        finally:
+            if quiet_http.poll() is None:
+                quiet_http.kill()
+                quiet_http.wait(timeout=5.0)
 
     print("BAAS_APP --mcp stdio and loopback HTTP end-to-end verification passed.")
 
