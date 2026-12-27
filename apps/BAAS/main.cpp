@@ -275,20 +275,24 @@ int run_fight_command(
             }
         });
 
-        baas::AutoFight fight(session.get());
-        if (event_sink) {
-            fight.set_event_sink(event_sink);
-        }
-        if (!opts.workflow_file.empty()) {
-            fight.init_workflow_file(baas::BAASTextUtil::utf8_to_path(opts.workflow_file));
-        } else if (!opts.workflow_name.empty()) {
-            fight.init_workflow(baas::BAASTextUtil::utf8_to_path(opts.workflow_name));
-        } else {
-            fight.init_workflow();
+        {
+            baas::AutoFight fight(session.get());
+            if (event_sink) {
+                fight.set_event_sink(event_sink);
+            }
+            if (!opts.workflow_file.empty()) {
+                fight.init_workflow_file(baas::BAASTextUtil::utf8_to_path(opts.workflow_file));
+            } else if (!opts.workflow_name.empty()) {
+                fight.init_workflow(baas::BAASTextUtil::utf8_to_path(opts.workflow_name));
+            } else {
+                fight.init_workflow();
+            }
+
+            fight.start_state_transition(opts.skip_enter_fight);
         }
 
-        fight.start_state_transition(opts.skip_enter_fight);
         session.reset();
+        event_sink.reset();
         host.shutdown();
         return 0;
     } catch (const baas::MissingAssetError& error) {

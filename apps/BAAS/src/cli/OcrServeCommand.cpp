@@ -169,12 +169,12 @@ int run_ocr_serve(
 
     config.instance_id = id;
     config.generation = baas_random_ipc_token().substr(0, 24);
-    OcrServer server(config);
-    const int port = server.start();
+    auto server = std::make_shared<OcrServer>(config);
+    const int port = server->start();
     const std::string ready_host = config.host == "localhost" ? "127.0.0.1" : config.host;
     BAAS_LOG_INFO(kLog, "ocr_server.ready", "host", ready_host, "port", port);
 
-    auto ready = server.health();
+    auto ready = server->health();
     ready["event"] = "ready";
     ready["role"] = "ocr_serve";
     ready["pid"] = BAASProcessControl::current_pid();
@@ -194,8 +194,12 @@ int run_ocr_serve(
 
     const auto& channel = host.control_channel();
     if (channel && channel->transport_mode() != BAASControlTransportMode::LEGACY_V1_STDIO) {
-        channel->register_method("ocr.status", [&server](const nlohmann::json&) {
-            return BAASControlRpcResult::success(server.health());
+        std::weak_ptr<OcrServer> weak_server = server;
+        channel->register_method("ocr.status", [weak_server](const nlohmann::json&) {
+            if (auto locked = weak_server.lock()) {
+                return BAASControlRpcResult::success(locked->health());
+            }
+            return BAASControlRpcResult::failure(-32000, "OCR server is shutting down");
         });
         (void)channel->send_notification("ocr.ready", ready, BAASControlPriority::P1_EVENT);
     } else {
@@ -221,8 +225,9 @@ int run_ocr_serve(
     if (channel) {
         channel->stop(true);
     }
-    const bool healthy = server.running();
-    server.stop();
+    const bool healthy = server->running();
+    server->stop();
+    server.reset();
     BAAS_LOG_INFO(kLog, "ocr_server.stopped");
     project_lock.release();
     host.shutdown();
