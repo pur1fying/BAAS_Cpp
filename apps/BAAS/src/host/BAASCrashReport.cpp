@@ -1,3 +1,18 @@
+#include "host/BAASCrashReport.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <exception>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,21 +29,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
-
-#include "host/BAASCrashReport.h"
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <cstdlib>
-#include <exception>
-#include <string>
-#include <system_error>
-#include <thread>
-#include <type_traits>
-#include <utility>
-#include <vector>
 
 #include "host/BAASRuntimeInstanceLock.h"
 #include "log/BAASLogSystem.h"
@@ -343,16 +343,28 @@ bool BAASCrashReport::install(const BAASCrashReportConfig& config) noexcept
 
     try {
         impl_->config = config;
-        std::filesystem::path dir = config.dump_dir.empty()
-                                            ? (baas_private_runtime_root() / "crash")
-                                            : config.dump_dir;
-        dir = std::filesystem::absolute(dir).lexically_normal();
-        if (!dir.has_filename() && dir.has_parent_path()) {
-            dir = dir.parent_path();
+        std::filesystem::path dir;
+#ifdef _WIN32
+        dir = config.dump_dir.empty() ? (baas_private_runtime_root() / "crash") : config.dump_dir;
+#else
+        if (!config.dump_dir.empty()) {
+            dir = config.dump_dir;
+        } else {
+            try {
+                dir = baas_private_runtime_root() / "crash";
+            } catch (...) {
+                // POSIX fatal signal reporting writes only to pipe stderr; unset HOME is allowed.
+            }
         }
-
-        if (config.max_dump_files > 0) {
-            (void)prune_old_dumps(dir, config.max_dump_files);
+#endif
+        if (!dir.empty()) {
+            dir = std::filesystem::absolute(dir).lexically_normal();
+            if (!dir.has_filename() && dir.has_parent_path()) {
+                dir = dir.parent_path();
+            }
+            if (config.max_dump_files > 0) {
+                (void)prune_old_dumps(dir, config.max_dump_files);
+            }
         }
 
 #ifdef _WIN32
@@ -431,8 +443,13 @@ bool BAASCrashReport::install(const BAASCrashReportConfig& config) noexcept
         }
 #else
         const std::string base_name = std::to_string(static_cast<long long>(::getpid()));
-        impl_->dump_path = dir / (base_name + ".dmp");
-        impl_->tail_log_path = dir / (base_name + ".tail.jsonl");
+        if (!dir.empty()) {
+            impl_->dump_path = dir / (base_name + ".dmp");
+            impl_->tail_log_path = dir / (base_name + ".tail.jsonl");
+        } else {
+            impl_->dump_path.clear();
+            impl_->tail_log_path.clear();
+        }
 
         struct sigaction action{};
         action.sa_handler = posix_fatal_signal_handler;

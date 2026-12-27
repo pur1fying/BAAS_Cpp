@@ -888,7 +888,7 @@ void test_two_process_inherited_control_channel(const std::filesystem::path& exe
     REQUIRE(!got_more, "Expected EOF after child shutdown");
     REQUIRE(eof_elapsed_ms < 2000,
             "EOF took too long (" + std::to_string(eof_elapsed_ms) +
-                    " ms) — grandchild may have leaked control pipe handle");
+                    " ms) -- grandchild may have leaked control pipe handle");
 
 #ifdef _WIN32
     REQUIRE(WaitForSingleObject(child.process, 3000) == WAIT_OBJECT_0, "Child did not exit cleanly");
@@ -1060,6 +1060,107 @@ void test_codec_cancel_latency_p2_coalescing_and_legacy()
         REQUIRE(saw_completed, "P1 run-completed event must be received after P2 flood");
         REQUIRE(last_snapshot_idx == 999,
                 "Final coalesced P2 snapshot (frame_idx=999) must be delivered");
+    }
+
+    // 5. Chunked oversized NDJSON frame tail discard (must not smuggle trailing bytes as a new frame).
+    {
+#ifdef _WIN32
+        WinPipe in_pipe(false, false);
+        WinPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = reinterpret_cast<std::intptr_t>(in_pipe.read_end);
+        cfg.out_handle = reinterpret_cast<std::intptr_t>(out_pipe.write_end);
+        cfg.take_handle_ownership = false;
+        cfg.codec = std::make_unique<baas::BAASNdjsonFrameCodec>(256U, true);
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        // Chunk 1: 300 bytes with NO newline -> exceeds 256B cap and triggers discard_until_newline.
+        const std::string chunk1(300U, 'A');
+        DWORD w1 = 0;
+        REQUIRE(WriteFile(in_pipe.write_end, chunk1.data(), static_cast<DWORD>(chunk1.size()),
+                          &w1, nullptr) != 0 && w1 == chunk1.size(),
+                "WriteFile chunk1 failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        // Chunk 2: smuggled JSON-RPC payload as tail of oversized line + real valid line after '\n'.
+        const std::string chunk2 =
+                "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"host.ping\",\"params\":{}}\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"host.ping\",\"params\":{}}\n";
+        DWORD w2 = 0;
+        REQUIRE(WriteFile(in_pipe.write_end, chunk2.data(), static_cast<DWORD>(chunk2.size()),
+                          &w2, nullptr) != 0 && w2 == chunk2.size(),
+                "WriteFile chunk2 failed");
+
+        std::string rx_buf;
+        std::string line;
+        bool saw_error = false;
+        bool saw_smuggled_99 = false;
+        bool saw_valid_100 = false;
+        while (read_pipe_line(out_pipe.read_end, rx_buf, line)) {
+            const auto msg = nlohmann::json::parse(line);
+            if (msg.contains("error")) {
+                saw_error = true;
+            } else if (msg.contains("id") && msg.at("id") == 99) {
+                saw_smuggled_99 = true;
+            } else if (msg.contains("id") && msg.at("id") == 100 &&
+                       msg.at("result").at("ok").get<bool>()) {
+                saw_valid_100 = true;
+                break;
+            }
+        }
+        ch.stop(false);
+        REQUIRE(saw_error, "Oversized chunk must emit frame error");
+        REQUIRE(!saw_smuggled_99, "Tail of oversized line MUST be discarded (no frame smuggling)");
+        REQUIRE(saw_valid_100, "Valid frame immediately following oversized line must decode");
+#else
+        PosixPipe in_pipe(false, false);
+        PosixPipe out_pipe(false, false);
+        baas::BAASControlChannelConfig cfg;
+        cfg.mode = baas::BAASControlTransportMode::INHERITED_HANDLES;
+        cfg.in_handle = static_cast<std::intptr_t>(in_pipe.read_fd);
+        cfg.out_handle = static_cast<std::intptr_t>(out_pipe.write_fd);
+        cfg.take_handle_ownership = false;
+        cfg.codec = std::make_unique<baas::BAASNdjsonFrameCodec>(256U, true);
+        baas::BAASControlChannel ch;
+        ch.start(std::move(cfg));
+
+        const std::string chunk1(300U, 'A');
+        REQUIRE(::write(in_pipe.write_fd, chunk1.data(), chunk1.size()) ==
+                        static_cast<ssize_t>(chunk1.size()),
+                "write chunk1 failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        const std::string chunk2 =
+                "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"host.ping\",\"params\":{}}\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"host.ping\",\"params\":{}}\n";
+        REQUIRE(::write(in_pipe.write_fd, chunk2.data(), chunk2.size()) ==
+                        static_cast<ssize_t>(chunk2.size()),
+                "write chunk2 failed");
+
+        std::string rx_buf;
+        std::string line;
+        bool saw_error = false;
+        bool saw_smuggled_99 = false;
+        bool saw_valid_100 = false;
+        while (read_fd_line(out_pipe.read_fd, rx_buf, line)) {
+            const auto msg = nlohmann::json::parse(line);
+            if (msg.contains("error")) {
+                saw_error = true;
+            } else if (msg.contains("id") && msg.at("id") == 99) {
+                saw_smuggled_99 = true;
+            } else if (msg.contains("id") && msg.at("id") == 100 &&
+                       msg.at("result").at("ok").get<bool>()) {
+                saw_valid_100 = true;
+                break;
+            }
+        }
+        ch.stop(false);
+        REQUIRE(saw_error, "Oversized chunk must emit frame error");
+        REQUIRE(!saw_smuggled_99, "Tail of oversized line MUST be discarded (no frame smuggling)");
+        REQUIRE(saw_valid_100, "Valid frame immediately following oversized line must decode");
+#endif
     }
 
     // 4. BAASEventPublisher UTF-8 sanitization + LEGACY_V1_STDIO stop command.
@@ -1250,6 +1351,23 @@ void test_parent_kill_watchdog(const std::filesystem::path& exe_path)
 #else
         (void)gc_pid;
 #endif
+    }
+    // Verify moving an active BAASProcessControl has zero UAF when watchdog thread runs.
+    {
+        auto moved_token = std::make_shared<baas::BAASBattleControlToken>();
+        baas::BAASProcessControlConfig mv_cfg;
+        mv_cfg.parent_pid = baas::BAASProcessControl::current_pid();
+        mv_cfg.handle_os_signals = false;
+        mv_cfg.control_token = moved_token;
+        baas::BAASProcessControl original(mv_cfg);
+        baas::BAASProcessControl moved_to(std::move(original));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        moved_to.request_stop("moved_stop");
+        REQUIRE(moved_to.wait_until_stopped_for(std::chrono::seconds(2)),
+                "Moved BAASProcessControl must stop cleanly");
+        REQUIRE(moved_token->is_cancelled() && moved_to.stop_reason() == "moved_stop",
+                "Moved BAASProcessControl must cancel token and record reason");
+        moved_to.stop();
     }
 }
 
@@ -1532,6 +1650,13 @@ void test_ocr_runtime_settings_readonly()
             "Missing global_setting.json must yield exact defaults");
     REQUIRE(!std::filesystem::exists(missing_root),
             "Loading missing settings must create ZERO directories or files");
+
+    // Verify 64-bit overflowing integers do not wrap into valid port/thread ranges.
+    const baas::BAASOcrRuntimeSettings overflowed = baas::BAASOcrRuntimeSettings::load_from_json_string(
+            R"({"ocr":{"num_thread":4294967304,"server":{"port":4294969590}}})"
+    );
+    REQUIRE(overflowed.num_thread == 4 && overflowed.server.port == 1145,
+            "Overflowing 64-bit JSON integers must fall back to defaults instead of wrapping");
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,6 +1750,25 @@ void test_app_host_deterministic_teardown_order()
     REQUIRE(log_content.find("\"name\":\"second\"") != std::string::npos &&
                     log_content.find("\"name\":\"first\"") != std::string::npos,
             "Logs emitted inside shutdown hooks must be flushed before BAASLogSystem::shutdown()");
+
+    // Verify shutdown() idempotency and clean re-start() with empty project_dir auto-resolution.
+    host.shutdown();
+    REQUIRE(order.size() == 2, "Second shutdown() must be an idempotent no-op");
+
+    baas::BAASAppHostConfig restart_cfg;
+    restart_cfg.role = "restarted";
+    restart_cfg.project_dir.clear();
+    restart_cfg.init_winsock = false;
+    host.start(std::move(restart_cfg));
+    REQUIRE(host.is_running() && !host.control_token()->is_cancelled(),
+            "Re-started BAASAppHost must have a fresh uncancelled control token");
+    REQUIRE(!host.ocr_runtime_settings().has_value() && host.control_channel() == nullptr,
+            "Re-started BAASAppHost must not retain stale ocr_settings or control_channel");
+    const baas::RuntimePaths expected_paths =
+            baas::RuntimePaths::from_project_dir(baas::RuntimePaths::resolve_project_dir({}));
+    REQUIRE(host.paths().project_dir == expected_paths.project_dir,
+            "Empty project_dir must resolve via RuntimePaths::resolve_project_dir");
+    host.shutdown();
 }
 
 } // namespace

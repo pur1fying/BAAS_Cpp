@@ -37,9 +37,10 @@ void BAASAppHost::start(BAASAppHostConfig config)
     }
 
     role_ = config.role.empty() ? std::string("app") : config.role;
-    if (!control_token_) {
-        control_token_ = std::make_shared<BAASBattleControlToken>();
-    }
+    // Reset any stale state from a previous lifecycle before starting fresh.
+    ocr_settings_.reset();
+    control_channel_.reset();
+    control_token_ = std::make_shared<BAASBattleControlToken>();
 
     try {
         // 1. Platform networking guard.
@@ -47,8 +48,10 @@ void BAASAppHost::start(BAASAppHostConfig config)
             winsock_guard_.emplace();
         }
 
-        // 2. Runtime directory resolution (never writes to disk).
-        paths_ = RuntimePaths::from_project_dir(config.project_dir);
+        // 2. Runtime directory resolution via auto-detection sentinel (never writes to disk).
+        paths_ = RuntimePaths::from_project_dir(
+                RuntimePaths::resolve_project_dir(config.project_dir)
+        );
 
         // 3. Structured logging system.
         if (config.enable_logging) {

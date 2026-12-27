@@ -46,7 +46,8 @@ void BAASBattleControlToken::throw_if_cancelled() const
 
 void BAASBattleControlToken::request_pause() noexcept
 {
-    if (cancelled_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cancelled_.load(std::memory_order_relaxed)) {
         return;
     }
     paused_.store(true, std::memory_order_release);

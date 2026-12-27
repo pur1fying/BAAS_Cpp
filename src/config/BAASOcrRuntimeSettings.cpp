@@ -1,6 +1,8 @@
 #include "config/BAASOcrRuntimeSettings.h"
 
+#include <cstdint>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <system_error>
 
@@ -23,10 +25,22 @@ int read_int_or(
 ) noexcept
 {
     const auto it = obj.find(key);
-    if (it != obj.end() && it->is_number_integer()) {
-        return it->get<int>();
+    if (it == obj.end() || !it->is_number_integer()) {
+        return fallback;
     }
-    return fallback;
+    if (it->is_number_unsigned()) {
+        const auto u = it->get<std::uint64_t>();
+        if (u > static_cast<std::uint64_t>((std::numeric_limits<int>::max)())) {
+            return fallback;
+        }
+        return static_cast<int>(u);
+    }
+    const auto v = it->get<std::int64_t>();
+    if (v < static_cast<std::int64_t>((std::numeric_limits<int>::min)()) ||
+        v > static_cast<std::int64_t>((std::numeric_limits<int>::max)())) {
+        return fallback;
+    }
+    return static_cast<int>(v);
 }
 
 bool read_bool_or(

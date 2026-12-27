@@ -75,7 +75,7 @@ struct BAASControlChannelConfig {
 // and single 3-tier causal priority writer thread.
 class BAASControlChannel {
 public:
-    static constexpr const char* PROTOCOL_NAME = "host.control_rpc.v1";
+    static constexpr std::string_view PROTOCOL_NAME = "host.control_rpc.v1";
 
     BAASControlChannel();
     ~BAASControlChannel() noexcept;

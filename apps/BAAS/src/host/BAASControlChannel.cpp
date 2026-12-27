@@ -1,3 +1,19 @@
+#include "host/BAASControlChannel.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
+#include <vector>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,22 +30,6 @@
 #include <poll.h>
 #include <unistd.h>
 #endif
-
-#include "host/BAASControlChannel.h"
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <cstdio>
-#include <deque>
-#include <map>
-#include <mutex>
-#include <optional>
-#include <thread>
-#include <utility>
-#include <vector>
 
 #include "BAASExceptions.h"
 #include "log/BAASLogSystem.h"
@@ -123,11 +123,40 @@ void cancel_win32_thread_io(
         }
     }
 }
+#else
+bool create_nonblocking_cloexec_pipe(
+        int& read_fd_out,
+        int& write_fd_out
+) noexcept
+{
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+    (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    (void)::fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    read_fd_out = fds[0];
+    write_fd_out = fds[1];
+    return true;
+}
+
+void notify_posix_pipe(int write_fd) noexcept
+{
+    if (write_fd >= 0) {
+        const char byte = 1;
+        const ssize_t ignored = ::write(write_fd, &byte, 1);
+        (void)ignored;
+    }
+}
 #endif
 
 } // namespace
 
 struct BAASControlChannel::Impl {
+    std::mutex lifecycle_mutex;
+
     BAASControlTransportMode mode = BAASControlTransportMode::INHERITED_HANDLES;
     std::string role = "app";
     std::size_t max_p0_queue = 256;
@@ -144,11 +173,14 @@ struct BAASControlChannel::Impl {
     int out_fd = -1;
     int wake_read_fd = -1;
     int wake_write_fd = -1;
+    int writer_wake_read_fd = -1;
+    int writer_wake_write_fd = -1;
 #endif
     bool owns_handles = true;
 
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
+    std::atomic<bool> writer_abort{false};
     std::atomic<bool> write_broken{false};
 
     std::mutex handlers_mutex;
@@ -181,6 +213,9 @@ struct BAASControlChannel::Impl {
     std::atomic<std::uint64_t> rpc_received{0};
     std::atomic<std::uint64_t> decode_errors{0};
 
+    static thread_local Impl* tls_reader_owner;
+    static thread_local Impl* tls_writer_owner;
+
     void register_builtin_handlers()
     {
         std::lock_guard<std::mutex> lock(handlers_mutex);
@@ -207,7 +242,7 @@ struct BAASControlChannel::Impl {
                     {"ok", true},
                     {"role", role},
                     {"pid", current_process_id()},
-                    {"protocol", PROTOCOL_NAME},
+                    {"protocol", std::string(PROTOCOL_NAME)},
                     {"transport_mode", std::string(transport_mode_name(mode))},
                     {"codec", codec ? codec->name() : std::string("ndjson")},
                     {"methods", std::move(methods)}
@@ -430,6 +465,9 @@ struct BAASControlChannel::Impl {
     {
         std::size_t offset = 0;
         while (offset < data.size()) {
+            if (writer_abort.load(std::memory_order_acquire)) {
+                return false;
+            }
 #ifdef _WIN32
             if (!is_valid_win_handle(out_handle)) {
                 return false;
@@ -447,16 +485,38 @@ struct BAASControlChannel::Impl {
                 return false;
             }
             const ssize_t written = ::write(out_fd, data.data() + offset, data.size() - offset);
-            if (written < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
+            if (written > 0) {
+                offset += static_cast<std::size_t>(written);
+                continue;
             }
             if (written == 0) {
                 return false;
             }
-            offset += static_cast<std::size_t>(written);
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                std::array<pollfd, 2> fds{{
+                        {out_fd, POLLOUT, 0},
+                        {writer_wake_read_fd, POLLIN, 0}
+                }};
+                const int ready = ::poll(fds.data(), writer_wake_read_fd >= 0 ? 2 : 1, -1);
+                if (ready < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (writer_abort.load(std::memory_order_acquire) ||
+                    (writer_wake_read_fd >= 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))) {
+                    return false;
+                }
+                if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
 #endif
         }
         return true;
@@ -464,8 +524,23 @@ struct BAASControlChannel::Impl {
 
     void reader_loop()
     {
+        struct ReaderScope {
+            Impl* prev = nullptr;
+            explicit ReaderScope(Impl* self) noexcept
+                : prev(tls_reader_owner)
+            {
+                tls_reader_owner = self;
+            }
+            ~ReaderScope() noexcept
+            {
+                tls_reader_owner = prev;
+            }
+        };
+        const ReaderScope scope(this);
+
         std::string rx_buffer;
         std::array<char, 4096> chunk{};
+        bool discarding_oversized_line = false;
 
         while (!stop_requested.load(std::memory_order_acquire)) {
             std::size_t bytes_read = 0;
@@ -522,8 +597,21 @@ struct BAASControlChannel::Impl {
                 continue;
             }
 #endif
-            rx_buffer.append(chunk.data(), bytes_read);
+            std::string_view incoming(chunk.data(), bytes_read);
+            if (discarding_oversized_line) {
+                const std::size_t nl = incoming.find('\n');
+                if (nl == std::string_view::npos) {
+                    continue;
+                }
+                discarding_oversized_line = false;
+                incoming.remove_prefix(nl + 1U);
+            }
+            if (!incoming.empty()) {
+                rx_buffer.append(incoming.data(), incoming.size());
+            }
+
             for (;;) {
+                const bool had_newline = (rx_buffer.find('\n') != std::string::npos);
                 BAASFrameDecodeResult decoded = codec->try_decode(rx_buffer);
                 if (decoded.status == BAASFrameDecodeStatus::NEED_MORE_DATA) {
                     break;
@@ -531,6 +619,10 @@ struct BAASControlChannel::Impl {
                 if (decoded.status == BAASFrameDecodeStatus::FRAME_READY) {
                     handle_frame(decoded.payload);
                     continue;
+                }
+                if (decoded.status == BAASFrameDecodeStatus::FRAME_TOO_LARGE && !had_newline) {
+                    // Discard remaining bytes of this unterminated oversized line through the next '\n'.
+                    discarding_oversized_line = true;
                 }
                 decode_errors.fetch_add(1, std::memory_order_relaxed);
                 BAAS_LOG_WARN(kControlLog, "control.frame_decode_error", "error", decoded.error_message);
@@ -549,6 +641,20 @@ struct BAASControlChannel::Impl {
 
     void writer_loop()
     {
+        struct WriterScope {
+            Impl* prev = nullptr;
+            explicit WriterScope(Impl* self) noexcept
+                : prev(tls_writer_owner)
+            {
+                tls_writer_owner = self;
+            }
+            ~WriterScope() noexcept
+            {
+                tls_writer_owner = prev;
+            }
+        };
+        const WriterScope scope(this);
+
         for (;;) {
             std::string wire;
             BAASControlPriority chosen = BAASControlPriority::P1_EVENT;
@@ -638,6 +744,14 @@ struct BAASControlChannel::Impl {
             ::close(wake_write_fd);
             wake_write_fd = -1;
         }
+        if (writer_wake_read_fd >= 0) {
+            ::close(writer_wake_read_fd);
+            writer_wake_read_fd = -1;
+        }
+        if (writer_wake_write_fd >= 0) {
+            ::close(writer_wake_write_fd);
+            writer_wake_write_fd = -1;
+        }
         if (owns_handles) {
             if (in_fd >= 0) {
                 ::close(in_fd);
@@ -650,7 +764,63 @@ struct BAASControlChannel::Impl {
         out_fd = -1;
 #endif
     }
+
+    void stop_locked(bool drain_outbound) noexcept
+    {
+        stop_requested.store(true, std::memory_order_release);
+
+        if (reader_thread.joinable()) {
+#ifdef _WIN32
+            cancel_win32_thread_io(in_handle, reader_thread, state_mutex, reader_cv, reader_exited);
+#else
+            notify_posix_pipe(wake_write_fd);
+#endif
+            reader_thread.join();
+        }
+
+        if (writer_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(write_mutex);
+                drain_on_stop = drain_outbound;
+                writer_stopping = true;
+            }
+            if (!drain_outbound) {
+                writer_abort.store(true, std::memory_order_release);
+#ifndef _WIN32
+                notify_posix_pipe(writer_wake_write_fd);
+#endif
+            }
+            write_cv.notify_all();
+
+            const auto wait_limit =
+                    drain_outbound ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(5);
+            bool exited = false;
+            {
+                std::unique_lock<std::mutex> lock(state_mutex);
+                exited = writer_cv.wait_for(
+                        lock,
+                        wait_limit,
+                        [this]() { return writer_exited; }
+                );
+            }
+            if (!exited) {
+                writer_abort.store(true, std::memory_order_release);
+#ifdef _WIN32
+                cancel_win32_thread_io(out_handle, writer_thread, state_mutex, writer_cv, writer_exited);
+#else
+                notify_posix_pipe(writer_wake_write_fd);
+#endif
+            }
+            writer_thread.join();
+        }
+
+        running.store(false, std::memory_order_release);
+        close_handles();
+    }
 };
+
+thread_local BAASControlChannel::Impl* BAASControlChannel::Impl::tls_reader_owner = nullptr;
+thread_local BAASControlChannel::Impl* BAASControlChannel::Impl::tls_writer_owner = nullptr;
 
 BAASControlChannel::BAASControlChannel()
     : impl_(std::make_unique<Impl>())
@@ -665,8 +835,10 @@ BAASControlChannel::~BAASControlChannel() noexcept
 
 void BAASControlChannel::start(BAASControlChannelConfig config)
 {
-    if (impl_->running.load(std::memory_order_acquire)) {
-        stop(true);
+    std::lock_guard<std::mutex> life_lock(impl_->lifecycle_mutex);
+    if (impl_->running.load(std::memory_order_acquire) ||
+        impl_->reader_thread.joinable() || impl_->writer_thread.joinable()) {
+        impl_->stop_locked(true);
     }
 
     impl_->mode = config.mode;
@@ -677,6 +849,7 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
     impl_->on_shutdown_requested = std::move(config.on_shutdown_requested);
     impl_->codec = config.codec ? std::move(config.codec) : std::make_unique<BAASNdjsonFrameCodec>();
     impl_->stop_requested.store(false, std::memory_order_release);
+    impl_->writer_abort.store(false, std::memory_order_release);
     impl_->write_broken.store(false, std::memory_order_release);
 
     {
@@ -734,16 +907,11 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
     }
 #else
     (void)std::signal(SIGPIPE, SIG_IGN);
-    int wake_fds[2] = {-1, -1};
-    if (::pipe(wake_fds) != 0) {
-        throw RuntimeError("Failed to create control channel wakeup pipe");
+    if (!create_nonblocking_cloexec_pipe(impl_->wake_read_fd, impl_->wake_write_fd) ||
+        !create_nonblocking_cloexec_pipe(impl_->writer_wake_read_fd, impl_->writer_wake_write_fd)) {
+        impl_->close_handles();
+        throw RuntimeError("Failed to create control channel wakeup pipes");
     }
-    impl_->wake_read_fd = wake_fds[0];
-    impl_->wake_write_fd = wake_fds[1];
-    (void)::fcntl(impl_->wake_read_fd, F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(impl_->wake_write_fd, F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(impl_->wake_read_fd, F_SETFL, O_NONBLOCK);
-    (void)::fcntl(impl_->wake_write_fd, F_SETFL, O_NONBLOCK);
 
     if (config.mode == BAASControlTransportMode::INHERITED_HANDLES) {
         const int in_fd = static_cast<int>(config.in_handle);
@@ -775,6 +943,10 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
             (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
         }
     }
+    const int out_flags = ::fcntl(impl_->out_fd, F_GETFL, 0);
+    if (out_flags >= 0) {
+        (void)::fcntl(impl_->out_fd, F_SETFL, out_flags | O_NONBLOCK);
+    }
 #endif
 
     {
@@ -783,82 +955,28 @@ void BAASControlChannel::start(BAASControlChannelConfig config)
         impl_->writer_exited = false;
     }
 
+    // Mark running BEFORE starting threads so early RPC handlers can emit P1 events immediately.
+    impl_->running.store(true, std::memory_order_release);
     try {
-        impl_->writer_thread = std::thread([this]() { impl_->writer_loop(); });
-        impl_->reader_thread = std::thread([this]() { impl_->reader_loop(); });
+        Impl* raw_impl = impl_.get();
+        impl_->writer_thread = std::thread([raw_impl]() { raw_impl->writer_loop(); });
+        impl_->reader_thread = std::thread([raw_impl]() { raw_impl->reader_loop(); });
     } catch (...) {
-        stop(false);
+        impl_->stop_locked(false);
         throw;
     }
-    impl_->running.store(true, std::memory_order_release);
 }
 
 void BAASControlChannel::stop(bool drain_outbound) noexcept
 {
     impl_->stop_requested.store(true, std::memory_order_release);
-
-    const bool on_reader_thread =
-            impl_->reader_thread.joinable() &&
-            std::this_thread::get_id() == impl_->reader_thread.get_id();
-
-    if (impl_->reader_thread.joinable() && !on_reader_thread) {
-#ifdef _WIN32
-        cancel_win32_thread_io(
-                impl_->in_handle,
-                impl_->reader_thread,
-                impl_->state_mutex,
-                impl_->reader_cv,
-                impl_->reader_exited
-        );
-#else
-        if (impl_->wake_write_fd >= 0) {
-            const char byte = 1;
-            (void)::write(impl_->wake_write_fd, &byte, 1);
-        }
-#endif
-        impl_->reader_thread.join();
+    // If called re-entrantly from reader/writer thread (e.g. inside on_shutdown_requested),
+    // return immediately so handle_frame finishes enqueuing its ACK and owner teardown drains/joins.
+    if (Impl::tls_reader_owner == impl_.get() || Impl::tls_writer_owner == impl_.get()) {
+        return;
     }
-
-    if (impl_->writer_thread.joinable() &&
-        std::this_thread::get_id() != impl_->writer_thread.get_id()) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->write_mutex);
-            impl_->drain_on_stop = drain_outbound;
-            impl_->writer_stopping = true;
-        }
-        impl_->write_cv.notify_all();
-
-        const auto wait_limit =
-                drain_outbound ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(5);
-        bool exited = false;
-        {
-            std::unique_lock<std::mutex> lock(impl_->state_mutex);
-            exited = impl_->writer_cv.wait_for(
-                    lock,
-                    wait_limit,
-                    [this]() { return impl_->writer_exited; }
-            );
-        }
-#ifdef _WIN32
-        if (!exited) {
-            cancel_win32_thread_io(
-                    impl_->out_handle,
-                    impl_->writer_thread,
-                    impl_->state_mutex,
-                    impl_->writer_cv,
-                    impl_->writer_exited
-            );
-        }
-#else
-        (void)exited;
-#endif
-        impl_->writer_thread.join();
-    }
-
-    if (!on_reader_thread) {
-        impl_->running.store(false, std::memory_order_release);
-        impl_->close_handles();
-    }
+    std::lock_guard<std::mutex> life_lock(impl_->lifecycle_mutex);
+    impl_->stop_locked(drain_outbound);
 }
 
 bool BAASControlChannel::is_running() const noexcept

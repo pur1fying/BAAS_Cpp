@@ -1,3 +1,14 @@
+#include "host/BAASRuntimeInstanceLock.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstddef>
+#include <cstdlib>
+#include <fstream>
+#include <system_error>
+#include <utility>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,16 +25,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
-
-#include "host/BAASRuntimeInstanceLock.h"
-
-#include <array>
-#include <cctype>
-#include <cstddef>
-#include <cstdlib>
-#include <fstream>
-#include <system_error>
-#include <utility>
 
 #include "BAASExceptions.h"
 #include "utils/BAASTextUtil.h"
@@ -98,7 +99,13 @@ void validate_existing_runtime_file(
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(file, ec);
-    if (ec || !std::filesystem::exists(status)) {
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return;
+    }
+    if (ec) {
+        throw RuntimeError("Unable to inspect existing runtime file status: " + ec.message());
+    }
+    if (!std::filesystem::exists(status)) {
         return;
     }
     if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status)) {
@@ -397,9 +404,15 @@ void BAASRuntimeInstanceLock::release() noexcept
         try {
             std::error_code ec;
             const auto status = std::filesystem::symlink_status(file_, ec);
-            if (!ec && std::filesystem::is_regular_file(status) &&
-                !std::filesystem::is_symlink(status) &&
-                std::filesystem::file_size(file_, ec) == published_.size() && !ec) {
+            bool safe_regular =
+                    !ec && std::filesystem::is_regular_file(status) &&
+                    !std::filesystem::is_symlink(status);
+#ifdef _WIN32
+            if (safe_regular && is_reparse_point_win(file_)) {
+                safe_regular = false;
+            }
+#endif
+            if (safe_regular && std::filesystem::file_size(file_, ec) == published_.size() && !ec) {
                 std::ifstream input(file_, std::ios::in | std::ios::binary);
                 std::string actual(published_.size(), '\0');
                 if (input.read(actual.data(), static_cast<std::streamsize>(actual.size())) &&

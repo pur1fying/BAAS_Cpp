@@ -1,3 +1,13 @@
+#include "host/BAASProcessControl.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <csignal>
+#include <mutex>
+#include <thread>
+#include <utility>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -17,16 +27,6 @@
 #endif
 #endif
 
-#include "host/BAASProcessControl.h"
-
-#include <array>
-#include <atomic>
-#include <condition_variable>
-#include <csignal>
-#include <mutex>
-#include <thread>
-#include <utility>
-
 #include "BAASExceptions.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -43,13 +43,16 @@ constexpr int kSigKindTerm = 2;
 constexpr int kSigKindConsole = 3;
 
 #ifdef _WIN32
-HANDLE g_signal_event = nullptr;
+// Process-lifetime wakeup event (never closed while process is alive so an in-flight
+// ConsoleCtrlHandler or signal callback can never touch a closed/reused HANDLE).
+std::atomic<HANDLE> g_signal_event{nullptr};
 
 void signal_os_event(int kind) noexcept
 {
     g_last_signal_kind.store(kind, std::memory_order_release);
-    if (g_signal_event != nullptr) {
-        SetEvent(g_signal_event);
+    const HANDLE ev = g_signal_event.load(std::memory_order_acquire);
+    if (ev != nullptr) {
+        SetEvent(ev);
     }
 }
 
@@ -67,18 +70,23 @@ BOOL WINAPI win32_console_ctrl_handler(DWORD) noexcept
 HANDLE acquire_os_signal_event()
 {
     std::lock_guard<std::mutex> lock(g_signal_reg_mutex);
-    if (g_signal_ref_count == 0) {
-        g_last_signal_kind.store(kSigKindNone, std::memory_order_release);
-        g_signal_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (g_signal_event == nullptr) {
+    HANDLE ev = g_signal_event.load(std::memory_order_acquire);
+    if (ev == nullptr) {
+        ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ev == nullptr) {
             throw RuntimeError("Failed to create OS signal wakeup event");
         }
+        g_signal_event.store(ev, std::memory_order_release);
+    }
+    if (g_signal_ref_count == 0) {
+        g_last_signal_kind.store(kSigKindNone, std::memory_order_release);
+        ResetEvent(ev);
         (void)SetConsoleCtrlHandler(win32_console_ctrl_handler, TRUE);
         (void)std::signal(SIGINT, os_signal_handler);
         (void)std::signal(SIGTERM, os_signal_handler);
     }
     ++g_signal_ref_count;
-    return g_signal_event;
+    return ev;
 }
 
 void release_os_signal_event() noexcept
@@ -92,22 +100,22 @@ void release_os_signal_event() noexcept
         (void)SetConsoleCtrlHandler(win32_console_ctrl_handler, FALSE);
         (void)std::signal(SIGINT, SIG_DFL);
         (void)std::signal(SIGTERM, SIG_DFL);
-        if (g_signal_event != nullptr) {
-            CloseHandle(g_signal_event);
-            g_signal_event = nullptr;
-        }
     }
 }
 #else
+// Process-lifetime self-pipe so an in-flight async signal handler never writes to a closed fd.
 int g_sig_pipe_read = -1;
-int g_sig_pipe_write = -1;
+std::atomic<int> g_sig_pipe_write{-1};
+struct sigaction g_prev_sigint{};
+struct sigaction g_prev_sigterm{};
 
 void posix_stop_signal_handler(int sig) noexcept
 {
     g_last_signal_kind.store(sig == SIGTERM ? kSigKindTerm : kSigKindInt, std::memory_order_release);
-    if (g_sig_pipe_write >= 0) {
+    const int wfd = g_sig_pipe_write.load(std::memory_order_acquire);
+    if (wfd >= 0) {
         const char b = 1;
-        const ssize_t ignored = ::write(g_sig_pipe_write, &b, 1);
+        const ssize_t ignored = ::write(wfd, &b, 1);
         (void)ignored;
     }
 }
@@ -115,25 +123,29 @@ void posix_stop_signal_handler(int sig) noexcept
 int acquire_os_signal_pipe()
 {
     std::lock_guard<std::mutex> lock(g_signal_reg_mutex);
-    if (g_signal_ref_count == 0) {
-        g_last_signal_kind.store(kSigKindNone, std::memory_order_release);
+    if (g_sig_pipe_read < 0) {
         int fds[2] = {-1, -1};
         if (::pipe(fds) != 0) {
             throw RuntimeError("Failed to create OS signal wakeup pipe");
         }
+        (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+        (void)::fcntl(fds[1], F_SETFL, O_NONBLOCK);
         g_sig_pipe_read = fds[0];
-        g_sig_pipe_write = fds[1];
-        (void)::fcntl(g_sig_pipe_read, F_SETFD, FD_CLOEXEC);
-        (void)::fcntl(g_sig_pipe_write, F_SETFD, FD_CLOEXEC);
-        (void)::fcntl(g_sig_pipe_read, F_SETFL, O_NONBLOCK);
-        (void)::fcntl(g_sig_pipe_write, F_SETFL, O_NONBLOCK);
-
+        g_sig_pipe_write.store(fds[1], std::memory_order_release);
+    }
+    if (g_signal_ref_count == 0) {
+        g_last_signal_kind.store(kSigKindNone, std::memory_order_release);
+        std::array<char, 64> drain{};
+        while (::read(g_sig_pipe_read, drain.data(), drain.size()) > 0) {
+        }
         struct sigaction act{};
         act.sa_handler = posix_stop_signal_handler;
         sigemptyset(&act.sa_mask);
         act.sa_flags = 0;
-        (void)sigaction(SIGINT, &act, nullptr);
-        (void)sigaction(SIGTERM, &act, nullptr);
+        (void)sigaction(SIGINT, &act, &g_prev_sigint);
+        (void)sigaction(SIGTERM, &act, &g_prev_sigterm);
     }
     ++g_signal_ref_count;
     return g_sig_pipe_read;
@@ -147,16 +159,8 @@ void release_os_signal_pipe() noexcept
     }
     --g_signal_ref_count;
     if (g_signal_ref_count == 0) {
-        (void)std::signal(SIGINT, SIG_DFL);
-        (void)std::signal(SIGTERM, SIG_DFL);
-        if (g_sig_pipe_read >= 0) {
-            ::close(g_sig_pipe_read);
-            g_sig_pipe_read = -1;
-        }
-        if (g_sig_pipe_write >= 0) {
-            ::close(g_sig_pipe_write);
-            g_sig_pipe_write = -1;
-        }
+        (void)sigaction(SIGINT, &g_prev_sigint, nullptr);
+        (void)sigaction(SIGTERM, &g_prev_sigterm, nullptr);
     }
 }
 
@@ -195,6 +199,7 @@ std::string signal_reason_from_kind(int kind)
 } // namespace
 
 struct BAASProcessControl::Impl {
+    std::mutex lifecycle_mutex;
     std::shared_ptr<BAASBattleControlToken> control_token;
     std::function<void(const std::string&)> on_stop;
     bool os_signals_registered = false;
@@ -214,10 +219,28 @@ struct BAASProcessControl::Impl {
 #else
     pid_t parent_pid = 0;
     bool parent_was_direct_ppid = false;
+    bool pdeathsig_armed = false;
     int wake_read_fd = -1;
     int wake_write_fd = -1;
     int signal_read_fd = -1;
 #endif
+
+    static thread_local Impl* tls_current_watchdog;
+
+    void signal_wake() noexcept
+    {
+#ifdef _WIN32
+        if (wake_event != nullptr) {
+            SetEvent(wake_event);
+        }
+#else
+        if (wake_write_fd >= 0) {
+            const char b = 1;
+            const ssize_t ignored = ::write(wake_write_fd, &b, 1);
+            (void)ignored;
+        }
+#endif
+    }
 
     void trigger_stop(const std::string& reason) noexcept
     {
@@ -269,6 +292,12 @@ struct BAASProcessControl::Impl {
             os_signals_registered = false;
         }
 #else
+#ifdef __linux__
+        if (pdeathsig_armed) {
+            (void)::prctl(PR_SET_PDEATHSIG, 0);
+            pdeathsig_armed = false;
+        }
+#endif
         if (wake_read_fd >= 0) {
             ::close(wake_read_fd);
             wake_read_fd = -1;
@@ -285,8 +314,41 @@ struct BAASProcessControl::Impl {
 #endif
     }
 
+    void stop_locked() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!stopping.load(std::memory_order_relaxed)) {
+                stop_reason = "host_stop";
+                stopping.store(true, std::memory_order_release);
+            }
+        }
+        cv.notify_all();
+        signal_wake();
+
+        if (watchdog_thread.joinable()) {
+            watchdog_thread.join();
+        }
+        close_os_handles();
+        active = false;
+    }
+
     void watchdog_loop()
     {
+        struct ThreadScope {
+            Impl* prev = nullptr;
+            explicit ThreadScope(Impl* self) noexcept
+                : prev(tls_current_watchdog)
+            {
+                tls_current_watchdog = self;
+            }
+            ~ThreadScope() noexcept
+            {
+                tls_current_watchdog = prev;
+            }
+        };
+        const ThreadScope scope(this);
+
 #ifdef _WIN32
         std::array<HANDLE, 3> handles{};
         std::array<int, 3> tags{};
@@ -352,6 +414,8 @@ struct BAASProcessControl::Impl {
     }
 };
 
+thread_local BAASProcessControl::Impl* BAASProcessControl::Impl::tls_current_watchdog = nullptr;
+
 BAASProcessControl::BAASProcessControl()
     : impl_(std::make_unique<Impl>())
 {
@@ -387,8 +451,9 @@ void BAASProcessControl::start(const BAASProcessControlConfig& config)
     if (!impl_) {
         impl_ = std::make_unique<Impl>();
     }
+    std::lock_guard<std::mutex> life_lock(impl_->lifecycle_mutex);
     if (impl_->active) {
-        stop();
+        impl_->stop_locked();
     }
 
     impl_->control_token = config.control_token;
@@ -428,14 +493,6 @@ void BAASProcessControl::start(const BAASProcessControlConfig& config)
             if (!posix_parent_alive(impl_->parent_pid, impl_->parent_was_direct_ppid)) {
                 throw RuntimeError("Parent process unavailable");
             }
-#ifdef __linux__
-            if (impl_->parent_was_direct_ppid) {
-                (void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
-                if (::getppid() != impl_->parent_pid) {
-                    throw RuntimeError("Parent process exited during startup");
-                }
-            }
-#endif
         }
         int fds[2] = {-1, -1};
         if (::pipe(fds) != 0) {
@@ -450,11 +507,23 @@ void BAASProcessControl::start(const BAASProcessControlConfig& config)
         if (config.handle_os_signals) {
             impl_->signal_read_fd = acquire_os_signal_pipe();
             impl_->os_signals_registered = true;
+#ifdef __linux__
+            // Only arm PR_SET_PDEATHSIG when SIGTERM is actually caught by our handler.
+            if (impl_->parent_was_direct_ppid) {
+                if (::prctl(PR_SET_PDEATHSIG, SIGTERM) == 0) {
+                    impl_->pdeathsig_armed = true;
+                }
+                if (::getppid() != impl_->parent_pid) {
+                    throw RuntimeError("Parent process exited during startup");
+                }
+            }
+#endif
         }
 #endif
 
         if (config.parent_pid > 0 || config.handle_os_signals) {
-            impl_->watchdog_thread = std::thread([this]() { impl_->watchdog_loop(); });
+            Impl* raw_impl = impl_.get();
+            impl_->watchdog_thread = std::thread([raw_impl]() { raw_impl->watchdog_loop(); });
         }
         impl_->active = true;
     } catch (...) {
@@ -468,33 +537,22 @@ void BAASProcessControl::stop() noexcept
     if (!impl_) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (!impl_->stopping.load(std::memory_order_relaxed)) {
-            impl_->stop_reason = "host_stop";
-            impl_->stopping.store(true, std::memory_order_release);
+    // If called re-entrantly from on_stop on watchdog_thread, defer join/close to owner teardown.
+    if (Impl::tls_current_watchdog == impl_.get()) {
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            if (!impl_->stopping.load(std::memory_order_relaxed)) {
+                impl_->stop_reason = "host_stop";
+                impl_->stopping.store(true, std::memory_order_release);
+            }
         }
+        impl_->cv.notify_all();
+        impl_->signal_wake();
+        return;
     }
-    impl_->cv.notify_all();
 
-#ifdef _WIN32
-    if (impl_->wake_event != nullptr) {
-        SetEvent(impl_->wake_event);
-    }
-#else
-    if (impl_->wake_write_fd >= 0) {
-        const char b = 1;
-        const ssize_t ignored = ::write(impl_->wake_write_fd, &b, 1);
-        (void)ignored;
-    }
-#endif
-
-    if (impl_->watchdog_thread.joinable() &&
-        std::this_thread::get_id() != impl_->watchdog_thread.get_id()) {
-        impl_->watchdog_thread.join();
-    }
-    impl_->close_os_handles();
-    impl_->active = false;
+    std::lock_guard<std::mutex> life_lock(impl_->lifecycle_mutex);
+    impl_->stop_locked();
 }
 
 void BAASProcessControl::request_stop(const std::string& reason) noexcept
@@ -503,17 +561,7 @@ void BAASProcessControl::request_stop(const std::string& reason) noexcept
         return;
     }
     impl_->trigger_stop(reason);
-#ifdef _WIN32
-    if (impl_->wake_event != nullptr) {
-        SetEvent(impl_->wake_event);
-    }
-#else
-    if (impl_->wake_write_fd >= 0) {
-        const char b = 1;
-        const ssize_t ignored = ::write(impl_->wake_write_fd, &b, 1);
-        (void)ignored;
-    }
-#endif
+    impl_->signal_wake();
 }
 
 bool BAASProcessControl::is_stopping() const noexcept
