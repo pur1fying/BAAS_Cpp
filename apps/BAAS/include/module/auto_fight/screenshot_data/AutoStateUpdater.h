@@ -1,7 +1,7 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_AUTOSTATEUPDATER_H_
 
-#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,7 +24,7 @@ public:
 
 private:
     double _time_cost = 0.0;
-    std::vector<std::reference_wrapper<const BaseFeature>> auto_features;
+    std::vector<std::shared_ptr<const BaseFeature>> auto_features;
 };
 
 BAAS_NAMESPACE_END

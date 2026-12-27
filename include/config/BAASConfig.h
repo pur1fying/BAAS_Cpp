@@ -9,7 +9,6 @@
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
-#include <memory>
 #include <string>
 #include <typeinfo>
 
@@ -40,22 +39,7 @@ public:
 
     void save();
 
-    [[nodiscard]] nlohmann::json::const_iterator begin() const
-    {
-        return config.begin();
-    }
-
-    [[nodiscard]] nlohmann::json::const_iterator end() const
-    {
-        return config.end();
-    }
-
-    [[nodiscard]] nlohmann::json::const_iterator find(const std::string& key) const
-    {
-        return config.find(key);
-    }
-
-    inline unsigned int get_array_size(const std::string& key) const
+    [[nodiscard]] inline unsigned int get_array_size(const std::string& key) const
     {
         assert(!key.empty());
         if (key[0] != '/') {
@@ -80,7 +64,7 @@ public:
         return static_cast<unsigned int>(target->size());
     }
 
-    inline nlohmann::json::value_t value_type(const std::string& key) const
+    [[nodiscard]] inline nlohmann::json::value_t value_type(const std::string& key) const
     {
         assert(!key.empty());
         if (key[0] != '/') {
@@ -108,27 +92,6 @@ public:
             return true;
         } catch (const std::exception&) {
             return false;
-        }
-    }
-
-    inline void getBAASConfig(
-            const std::string& key,
-            BAASConfig& output
-    ) const
-    {
-        assert(!key.empty());
-        if (key[0] != '/') {
-            auto it = config.find(key);
-            if (it == config.end()) {
-                throw_key_error("Key [ " + key + " ] not found.");
-            }
-            output = BAASConfig(*it);
-            return;
-        }
-        try {
-            output = BAASConfig(config.at(nlohmann::json::json_pointer(key)));
-        } catch (const std::exception&) {
-            throw_key_error("Key [ " + key + " ] not found.");
         }
     }
 
@@ -162,54 +125,6 @@ public:
     ) const
     {
         return get<std::array<std::uint8_t, 3>>(key, default_value);
-    }
-
-    [[nodiscard]] inline BAASPoint get_point(
-            const std::string& key,
-            const BAASPoint& default_value = {0, 0}
-    ) const
-    {
-        return get<BAASPoint>(key, default_value);
-    }
-
-    [[nodiscard]] inline BAASRectangle get_rect(
-            const std::string& key,
-            const BAASRectangle& default_value = {0, 0, 0, 0}
-    ) const
-    {
-        return get<BAASRectangle>(key, default_value);
-    }
-
-    [[nodiscard]] inline long getLong(
-            const std::string& key,
-            long default_value = 0
-    ) const
-    {
-        return get<long>(key, default_value);
-    }
-
-    [[nodiscard]] inline unsigned long getULong(
-            const std::string& key,
-            unsigned long default_value = 0
-    ) const
-    {
-        return get<unsigned long>(key, default_value);
-    }
-
-    [[nodiscard]] inline long long getLLong(
-            const std::string& key,
-            long long default_value = 0
-    ) const
-    {
-        return get<long long>(key, default_value);
-    }
-
-    [[nodiscard]] inline unsigned long long getULLong(
-            const std::string& key,
-            unsigned long long default_value = 0
-    ) const
-    {
-        return get<unsigned long long>(key, default_value);
     }
 
     [[nodiscard]] inline nlohmann::json getJson(
@@ -265,7 +180,7 @@ public:
     }
 
     template <typename T>
-    inline T get(
+    [[nodiscard]] inline T get(
             const std::string& key,
             const T& default_value
     ) const noexcept
@@ -290,7 +205,7 @@ public:
     }
 
     template <typename T>
-    inline T get(const std::string& key) const
+    [[nodiscard]] inline T get(const std::string& key) const
     {
         T default_value{};
         assert(!key.empty());
@@ -346,125 +261,18 @@ public:
         }
     }
 
-    template <typename T>
-    inline void replace_and_save(
-            const std::string& key,
-            const T& value
-    )
-    {
-        replace(key, value);
-        save();
-    }
-
-    template <typename T>
-    void update(
-            const std::string& key,
-            const T& value
-    )
-    {
-        assert(!key.empty());
-        if (key[0] != '/') {
-            auto it = config.find(key);
-            if (it == config.end()) {
-                log_key_created(key);
-                config[key] = value;
-            } else if (*it != value) {
-                *it = value;
-            }
-            return;
-        }
-        try {
-            nlohmann::json& j = config.at(nlohmann::json::json_pointer(key));
-            if (j != value) {
-                j = value;
-            }
-        } catch (const std::exception&) {
-            config[nlohmann::json::json_pointer(key)] = value;
-        }
-    }
-
-    template <typename T>
-    inline void update_reference(
-            const std::string& key,
-            const T& value
-    )
-    {
-        update(key, value);
-    }
-
-    void update(const BAASConfig* patch)
-    {
-        if (patch == nullptr) {
-            return;
-        }
-        for (const auto& item : patch->get_config().items()) {
-            update(item.key(), item.value());
-        }
-    }
-
-    template <typename T>
-    inline void update_and_save(
-            const std::string& key,
-            const T& value
-    )
-    {
-        update(key, value);
-        save();
-    }
-
-    template <typename T>
-    inline void insert(
-            const std::string& key,
-            const T& value
-    )
-    {
-        assert(!key.empty());
-        config[key] = value;
-    }
-
     void remove(const std::string& key);
-
-    inline void remove_and_save(const std::string& key)
-    {
-        remove(key);
-        save();
-    }
 
     static nlohmann::json flatten_json(const nlohmann::json& value);
 
     static nlohmann::json unflatten_json(const nlohmann::json& flat);
 
-    void my_flatten();
-
-    void my_unflatten();
-
-    void diff(
-            const nlohmann::json& j,
-            nlohmann::json& result
-    ) const;
-
-    void clear() noexcept;
-
-    void replace_all(const nlohmann::json& new_config);
-
-    static inline void parent_pointer(std::string& ptr)
-    {
-        if (!ptr.empty()) {
-            ptr = ptr.substr(0, ptr.find_last_of('/'));
-        }
-    }
-
-    [[nodiscard]] inline const std::string& get_config_name() const
-    {
-        return config_name;
-    }
-
-    [[nodiscard]] inline const std::filesystem::path& get_path() const
+    [[nodiscard]] inline const std::filesystem::path& get_path() const noexcept
     {
         return path;
     }
 
-    [[nodiscard]] inline const nlohmann::json& get_config() const
+    [[nodiscard]] inline const nlohmann::json& get_config() const noexcept
     {
         return config;
     }
@@ -473,8 +281,6 @@ protected:
     void _check_p(const std::filesystem::path& rel_path);
 
     void _init_config();
-
-    void log_key_created(const std::string& key) const;
 
     inline nlohmann::json::iterator findByKey(const std::string& key)
     {
@@ -485,29 +291,11 @@ protected:
         return it;
     }
 
-    template <typename T>
-    inline void updateByKey(
-            const std::string& key,
-            const T& value
-    )
-    {
-        if (!config.contains(key) || config[key] != value) {
-            config[key] = value;
-        }
-    }
-
-    inline void removeByKey(const std::string& key)
-    {
-        if (config.contains(key)) {
-            config.erase(key);
-        }
-    }
-
     [[noreturn]] inline void throw_key_error(const std::string& desc) const
     {
         std::string msg;
         if (!path.empty()) {
-            msg = "In Config file : [ " + path.string() + " ] : \n";
+            msg = "In Config file : [ " + BAASTextUtil::path_to_utf8(path) + " ] : \n";
         }
         msg += desc;
         throw KeyError(msg);
@@ -517,7 +305,7 @@ protected:
     {
         std::string msg;
         if (!path.empty()) {
-            msg = "In Config file : [ " + path.string() + " ] : \n";
+            msg = "In Config file : [ " + BAASTextUtil::path_to_utf8(path) + " ] : \n";
         }
         msg += desc;
         throw TypeError(msg);
@@ -525,8 +313,6 @@ protected:
 
     nlohmann::json config = nlohmann::json::object();
     std::filesystem::path path;
-    std::string config_name;
-    std::string config_type;
 };
 
 extern const BAASConfig* config_name_change;

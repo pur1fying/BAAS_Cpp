@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "BAAS.h"
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "BAASImageResource.h"
@@ -59,15 +60,188 @@ bool needs_object_positions(const WorkflowModel& workflow)
     return false;
 }
 
-class BaasSessionActionContext final : public BattleActionContext {
+class BaasBattleSessionContext final : public BattleSessionContext {
 public:
-    BaasSessionActionContext(
-            BAAS* baas,
+    explicit BaasBattleSessionContext(BAAS& baas)
+        : baas_(baas)
+    {
+    }
+
+    void ensure_running() override
+    {
+        if (!baas_.is_running()) {
+            throw HumanTakeOverError("Stop signaled");
+        }
+    }
+
+    [[nodiscard]] int max_updater_threads() const noexcept override
+    {
+        const BAASUserConfig* cfg = baas_.get_config();
+        if (cfg == nullptr) {
+            return 4;
+        }
+        try {
+            return (std::max)(1, cfg->getInt("/auto_fight/d_update_max_thread", 4));
+        } catch (...) {
+            return 4;
+        }
+    }
+
+    [[nodiscard]] bool has_live_device() const noexcept override
+    {
+        return true;
+    }
+
+    [[nodiscard]] const BAASUserConfig* user_config() const noexcept override
+    {
+        return baas_.get_config();
+    }
+
+    [[nodiscard]] std::string server() const override
+    {
+        return baas_.get_server();
+    }
+
+    [[nodiscard]] std::string language() const override
+    {
+        return baas_.get_language();
+    }
+
+    [[nodiscard]] std::string image_resource_prefix() const override
+    {
+        return baas_.get_image_resource_prefix();
+    }
+
+    [[nodiscard]] std::shared_ptr<IOcrBackend> ocr_backend() override
+    {
+        return baas_.ocr_backend_shared();
+    }
+
+    [[nodiscard]] FeatureContext make_feature_context(bool show_log) const override
+    {
+        return baas_.make_feature_context(show_log);
+    }
+
+    void capture_screenshot_and_reset_features() override
+    {
+        baas_.i_update_screenshot_array();
+        baas_.reset_all_feature();
+    }
+
+    [[nodiscard]] ScreenshotFrame latest_frame() const override
+    {
+        return baas_.latest_frame();
+    }
+
+    [[nodiscard]] bool at_fight_page() override
+    {
+        FeatureMatchResult result;
+        return baas_.feature_appear("fight_pause-button_appear", result, false);
+    }
+
+    bool next_fight_frame(ScreenshotFrame& out_frame) override
+    {
+        baas_.i_update_screenshot_array();
+        baas_.reset_all_feature();
+        if (!at_fight_page()) {
+            return false;
+        }
+        out_frame = baas_.latest_frame();
+        return true;
+    }
+
+    void solve_procedure(
+            const std::string& name,
+            bool skip_first_screenshot
+    ) override
+    {
+        ensure_running();
+        baas_.solve_procedure(name, skip_first_screenshot);
+    }
+
+    void solve_procedure(
+            const std::string& name,
+            ProcedureResult& out,
+            bool skip_first_screenshot
+    ) override
+    {
+        ensure_running();
+        baas_.solve_procedure(name, out, skip_first_screenshot);
+    }
+
+    void solve_procedure(
+            const std::string& name,
+            const ProcedurePatch& patch,
+            bool skip_first_screenshot
+    ) override
+    {
+        ensure_running();
+        baas_.solve_procedure(name, patch, skip_first_screenshot);
+    }
+
+private:
+    BAAS& baas_;
+};
+
+std::unique_ptr<BattleSessionContext> make_baas_session_context(BAAS* baas)
+{
+    if (baas == nullptr) {
+        throw ValueError("AutoFight received null BAAS pointer.");
+    }
+    return std::make_unique<BaasBattleSessionContext>(*baas);
+}
+
+class HeadlessBattleSessionContext final : public BattleSessionContext {
+public:
+    HeadlessBattleSessionContext(
+            AutoFight::HeadlessHooks hooks,
+            int max_threads
+    )
+        : hooks_(std::move(hooks)),
+          max_threads_((std::max)(1, max_threads))
+    {
+    }
+
+    void ensure_running() override
+    {
+        if (hooks_.ensure_running) {
+            hooks_.ensure_running();
+        }
+    }
+
+    [[nodiscard]] int max_updater_threads() const noexcept override
+    {
+        return max_threads_;
+    }
+
+    bool next_fight_frame(ScreenshotFrame& out_frame) override
+    {
+        if (!hooks_.next_fight_frame) {
+            out_frame = {};
+            return true;
+        }
+        cv::Mat headless_mat;
+        if (!hooks_.next_fight_frame(headless_mat)) {
+            return false;
+        }
+        out_frame = ScreenshotFrame::from_unique_mat(std::move(headless_mat));
+        return true;
+    }
+
+private:
+    AutoFight::HeadlessHooks hooks_;
+    int max_threads_;
+};
+
+class SessionBattleActionContext final : public BattleActionContext {
+public:
+    SessionBattleActionContext(
+            BattleSessionContext& session,
             const BattleCatalog& catalog,
             BattleSnapshot& snapshot,
             CostUpdater*& cost_updater
     )
-        : baas_(baas),
+        : session_(session),
           catalog_(catalog),
           snapshot_(snapshot),
           cost_updater_(cost_updater)
@@ -96,15 +270,13 @@ public:
 
     void ensure_running() override
     {
-        if (!baas_->is_running()) {
-            throw HumanTakeOverError("Stop signaled");
-        }
+        session_.ensure_running();
     }
 
     void solve_procedure(const std::string& name, bool skip_first_screenshot) override
     {
-        ensure_running();
-        baas_->solve_procedure(name, skip_first_screenshot);
+        session_.ensure_running();
+        session_.solve_procedure(name, skip_first_screenshot);
     }
 
     void solve_procedure(
@@ -113,8 +285,8 @@ public:
             bool skip_first_screenshot
     ) override
     {
-        ensure_running();
-        baas_->solve_procedure(name, out, skip_first_screenshot);
+        session_.ensure_running();
+        session_.solve_procedure(name, out, skip_first_screenshot);
     }
 
     void solve_procedure(
@@ -123,39 +295,75 @@ public:
             bool skip_first_screenshot
     ) override
     {
-        ensure_running();
-        baas_->solve_procedure(name, patch, skip_first_screenshot);
+        session_.ensure_running();
+        session_.solve_procedure(name, patch, skip_first_screenshot);
     }
 
     void update_cost_synchronously() override
     {
-        ensure_running();
-        baas_->i_update_screenshot_array();
-        baas_->reset_all_feature();
+        session_.ensure_running();
+        session_.capture_screenshot_and_reset_features();
         if (cost_updater_ == nullptr) {
             return;
         }
-        const ScreenshotFrame frame = baas_->latest_frame();
-        const FeatureContext feature_ctx = baas_->make_feature_context(false);
+        const ScreenshotFrame frame = session_.latest_frame();
+        const FeatureContext feature_ctx = session_.make_feature_context(false);
         snapshot_.cost = cost_updater_->recognize_cost(frame.canonical_1280(), feature_ctx);
     }
 
 private:
-    BAAS* baas_;
+    BattleSessionContext& session_;
     const BattleCatalog& catalog_;
     BattleSnapshot& snapshot_;
     CostUpdater*& cost_updater_;
 };
 
+struct StateExitDrainGuard {
+    BattleUpdaterScheduler* scheduler = nullptr;
+
+    ~StateExitDrainGuard() noexcept
+    {
+        if (scheduler != nullptr) {
+            try {
+                scheduler->drain_in_flight();
+            } catch (...) {
+            }
+        }
+    }
+};
+
 } // namespace
 
 AutoFight::AutoFight(BAAS* baas)
-    : baas(baas),
-      config(baas->get_config()),
-      d_update_max_thread(std::max(1, config->getInt("/auto_fight/d_update_max_thread", 4))),
-      action_context_(std::make_unique<BaasSessionActionContext>(baas, catalog_, snapshot_, cost_updater_)),
-      scheduler_(std::make_unique<BattleUpdaterScheduler>(d_update_max_thread))
+    : AutoFight(make_baas_session_context(baas), nullptr)
 {
+}
+
+AutoFight::AutoFight(std::unique_ptr<BattleSessionContext> session)
+    : AutoFight(std::move(session), nullptr)
+{
+}
+
+AutoFight::AutoFight(
+        std::unique_ptr<BattleSessionContext> session,
+        std::unique_ptr<BattleActionContext> action_context
+)
+    : session_(std::move(session)),
+      d_update_max_thread(session_ ? (std::max)(1, session_->max_updater_threads()) : 1),
+      action_context_(std::move(action_context))
+{
+    if (!session_) {
+        throw ValueError("AutoFight received null BattleSessionContext.");
+    }
+    if (!action_context_) {
+        action_context_ = std::make_unique<SessionBattleActionContext>(
+                *session_,
+                catalog_,
+                snapshot_,
+                cost_updater_
+        );
+    }
+    scheduler_ = std::make_unique<BattleUpdaterScheduler>(d_update_max_thread);
 }
 
 AutoFight::AutoFight(
@@ -163,12 +371,10 @@ AutoFight::AutoFight(
         HeadlessHooks hooks,
         int max_threads
 )
-    : baas(nullptr),
-      config(nullptr),
-      headless_hooks_(std::move(hooks)),
-      d_update_max_thread(std::max(1, max_threads)),
-      action_context_(std::move(action_context)),
-      scheduler_(std::make_unique<BattleUpdaterScheduler>(d_update_max_thread))
+    : AutoFight(
+              std::make_unique<HeadlessBattleSessionContext>(std::move(hooks), max_threads),
+              std::move(action_context)
+      )
 {
 }
 
@@ -181,6 +387,10 @@ AutoFight::~AutoFight()
     }
     cost_updater_ = nullptr;
     updaters_.clear();
+    ocr_backend_.reset();
+    _actions.reset();
+    action_context_.reset();
+    session_.reset();
 }
 
 void AutoFight::_ensure_running()
@@ -190,15 +400,7 @@ void AutoFight::_ensure_running()
             throw BAASRunCancelledError(reason->empty() ? std::string("Run cancelled") : *reason);
         }
     }
-    if (baas != nullptr) {
-        if (!baas->is_running()) {
-            throw HumanTakeOverError("Stop signaled");
-        }
-        return;
-    }
-    if (headless_hooks_.ensure_running) {
-        headless_hooks_.ensure_running();
-    }
+    session_->ensure_running();
 }
 
 void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
@@ -209,16 +411,22 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     d_updater_map.clear();
     catalog_.all_possible_obj_names = *workflow.formation.front;
 
-    const FeatureContext cost_ctx = baas->make_feature_context(false);
+    const FeatureContext cost_ctx = session_->make_feature_context(false);
+    const BAASUserConfig* user_cfg = session_->user_config();
+    ocr_backend_ = session_->ocr_backend();
+    if (!ocr_backend_) {
+        throw RuntimeError("BattleSessionContext has no OCR backend.");
+    }
+    IOcrBackend& ocr = *ocr_backend_;
 
     // BIT [ 0 ]: cost
-    auto cost_updater = std::make_unique<CostUpdater>(config, catalog_);
+    auto cost_updater = std::make_unique<CostUpdater>(user_cfg, catalog_);
     cost_updater_ = cost_updater.get();
     updaters_.push_back(std::move(cost_updater));
     d_updater_map["cost"] = 1ULL << 0;
 
     // BIT [ 1 ]: boss health
-    updaters_.push_back(std::make_unique<BossHealthUpdater>(baas->ocr_backend(), *workflow.boss_health));
+    updaters_.push_back(std::make_unique<BossHealthUpdater>(ocr, *workflow.boss_health));
     d_updater_map["boss_health"] = 1ULL << 1;
 
     // BIT [ 2 ]: skill name
@@ -227,7 +435,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
 
     // BIT [ 3 ]: skill cost
     updaters_.push_back(std::make_unique<SkillCostUpdater>(
-            baas->ocr_backend(),
+            ocr,
             workflow_resources().skill_cost_regions,
             workflow_resources().skill_cost_ocr_model,
             workflow_resources().skill_cost_score_threshold));
@@ -244,7 +452,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     // BIT [ 6 ]: object position
     if (needs_object_positions(workflow)) {
         updaters_.push_back(std::make_unique<ObjectPositionUpdater>(
-                config, *workflow.yolo, catalog_, snapshot_));
+                user_cfg, *workflow.yolo, catalog_, snapshot_));
         d_updater_map["object_position"] = 1ULL << 6;
     } else {
         // Preserve the bit-7 battle timer even without the bit-6 detector.
@@ -252,7 +460,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     }
 
     // BIT [ 7 ]: battle left time
-    updaters_.push_back(std::make_unique<BattleTimeUpdater>(baas->ocr_backend(), *workflow.battle_time));
+    updaters_.push_back(std::make_unique<BattleTimeUpdater>(ocr, *workflow.battle_time));
     d_updater_map["battle_time"] = 1ULL << 7;
 
     const auto initial_mask = updaters_[6] ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK : 0ULL;
@@ -268,15 +476,18 @@ std::shared_ptr<UpdaterRoundRequest> AutoFight::_build_round_request(
     static_cast<UpdaterScheduleFlags&>(*req) = flags;
     req->round_id = round_cnt_;
     req->frame = frame;
-    if (baas != nullptr) {
-        req->feature_context = baas->make_feature_context(false);
-    } else {
-        req->feature_context.image_resource_prefix = catalog_.image_resource_prefix;
-        req->feature_context.rgb_feature_key = catalog_.server.empty()
-                ? std::string("default")
-                : (catalog_.server + "_" + catalog_.language);
+    req->feature_context = session_->make_feature_context(false);
+    if (!session_->has_live_device()) {
+        if (req->feature_context.image_resource_prefix.empty()) {
+            req->feature_context.image_resource_prefix = catalog_.image_resource_prefix;
+        }
+        if (req->feature_context.rgb_feature_key.empty() ||
+            req->feature_context.rgb_feature_key == "default") {
+            req->feature_context.rgb_feature_key = catalog_.server.empty()
+                    ? std::string("default")
+                    : (catalog_.server + "_" + catalog_.language);
+        }
         req->feature_context.screen_ratio = frame.screen_ratio();
-        req->feature_context.show_log = false;
     }
     req->feature_context.frame = frame;
     req->prior_skills = snapshot_.skills;
@@ -306,10 +517,7 @@ void AutoFight::update_data()
     }
 
     ++round_cnt_;
-    ScreenshotFrame frame;
-    if (baas != nullptr) {
-        frame = baas->latest_frame();
-    }
+    const ScreenshotFrame frame = session_->latest_frame();
     const auto req = _build_round_request(round_flags_, frame);
 
     (void)scheduler_->run_round(
@@ -377,10 +585,11 @@ void AutoFight::init_workflow_file(const std::filesystem::path& explicit_path)
 
 void AutoFight::_load_and_apply_workflow()
 {
-    const auto* connection = baas->get_connection();
+    const std::string resolved_server = session_->server();
+    const std::string resolved_language = session_->language();
     const WorkflowParseOptions options{
-        .EmulatorServer = connection->get_server(),
-        .EmulatorLanguage = connection->get_language(),
+        .EmulatorServer = resolved_server,
+        .EmulatorLanguage = resolved_language,
     };
     const auto workflow = parse_workflow_file(workflow_path, options);
     for (const auto& diagnostic : workflow.Errors) {
@@ -414,9 +623,9 @@ void AutoFight::_load_and_apply_workflow()
 
     catalog_.clear();
     catalog_.battle_type = *workflow.battle_type;
-    catalog_.server = connection->get_server();
-    catalog_.language = connection->get_language();
-    catalog_.image_resource_prefix = baas->get_image_resource_prefix();
+    catalog_.server = resolved_server;
+    catalog_.language = resolved_language;
+    catalog_.image_resource_prefix = session_->image_resource_prefix();
 
     if (event_sink_) {
         event_sink_->set_workflow_identity(workflow_name, workflow_resources().identity);
@@ -543,8 +752,12 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
 void AutoFight::_resolve_workflow_path(const std::filesystem::path& name)
 {
     if (name.empty()) {
-        workflow_name = config->getString("/auto_fight/workflow_name");
-        workflow_path = config->getPath("/auto_fight/workflow_name");
+        const BAASUserConfig* user_cfg = session_->user_config();
+        if (user_cfg == nullptr) {
+            throw ValueError("Workflow name not provided and session has no user config.");
+        }
+        workflow_name = user_cfg->getString("/auto_fight/workflow_name");
+        workflow_path = user_cfg->getPath("/auto_fight/workflow_name");
     } else {
         workflow_name = BAASTextUtil::path_to_utf8(name);
         workflow_path = name;
@@ -687,11 +900,10 @@ void AutoFight::start_state_transition(bool skip_enter_fight)
         if (skip_enter_fight) {
             ensure_fighting_page();
         } else {
-            baas->i_update_screenshot_array();
-            baas->reset_all_feature();
-            if (!BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
+            session_->capture_screenshot_and_reset_features();
+            if (!session_->at_fight_page()) {
                 const std::string form_key =
-                        baas->get_image_resource_prefix() + "total_assault.formation";
+                        session_->image_resource_prefix() + "total_assault.formation";
                 if (resource != nullptr && resource->is_loaded(form_key)) {
                     enter_fight();
                 } else {
@@ -700,8 +912,8 @@ void AutoFight::start_state_transition(bool skip_enter_fight)
             }
         }
         if (cost_updater_ != nullptr && cost_updater_->get_detect_max_cost_when() == "enter_fight") {
-            const ScreenshotFrame frame = baas->latest_frame();
-            cost_updater_->detect_max_cost(frame.canonical_1280(), baas->make_feature_context(false));
+            const ScreenshotFrame frame = session_->latest_frame();
+            cost_updater_->detect_max_cost(frame.canonical_1280(), session_->make_feature_context(false));
         }
     } catch (const BAASRunCancelledError& e) {
         if (event_sink_) {
@@ -747,16 +959,15 @@ void AutoFight::run_state_transition_loop()
 
 void AutoFight::ensure_fighting_page()
 {
-    if (baas == nullptr) {
+    if (!session_->has_live_device()) {
         return;
     }
     const long long start_ms = BAASChronoUtil::getCurrentTimeMS();
     constexpr long long kFightHudTimeoutMs = 30000;
     while (true) {
         _ensure_running();
-        baas->i_update_screenshot_array();
-        baas->reset_all_feature();
-        if (BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
+        session_->capture_screenshot_and_reset_features();
+        if (session_->at_fight_page()) {
             return;
         }
         if (BAASChronoUtil::getCurrentTimeMS() - start_ms >= kFightHudTimeoutMs) {
@@ -768,23 +979,25 @@ void AutoFight::ensure_fighting_page()
 void AutoFight::enter_fight()
 {
     BAAS_LOG_INFO(kLog, "autofight.enter_fight");
-    baas->solve_procedure("UI-FROM_PAGE_formation_TO_PAGE_fighting", true);
+    session_->solve_procedure("UI-FROM_PAGE_formation_TO_PAGE_fighting", true);
 }
 
 void AutoFight::restart_fight(bool update_room_left_time)
 {
     BAAS_LOG_INFO(kLog, "autofight.restart_fight");
-    baas->solve_procedure("UI-GO-TO_fight_pause_page", true);
+    _wait_d_update_running_thread_end();
+    session_->solve_procedure("UI-GO-TO_fight_pause_page", true);
     if (update_room_left_time) {
         // Reserved for room timer refresh.
     }
     snapshot_.last_rel_skill_slot_idx.clear();
-    baas->solve_procedure("fight_execute_restart", true);
+    session_->solve_procedure("fight_execute_restart", true);
     snapshot_.reset_all();
 }
 
 bool AutoFight::_state_start_trans_cond_j_loop()
 {
+    const StateExitDrainGuard drain_guard{scheduler_.get()};
     _state_reset_all_cond();
     _state_cond_j_start_t = BAASChronoUtil::getCurrentTimeMS();
     _state_cond_j_loop_running_flg = true;
@@ -799,19 +1012,8 @@ bool AutoFight::_state_start_trans_cond_j_loop()
         }
 
         ScreenshotFrame round_frame;
-        if (baas != nullptr) {
-            baas->i_update_screenshot_array();
-            baas->reset_all_feature();
-            if (!BaseDataUpdater::at_fight_page(baas->make_feature_context(false))) {
-                continue;
-            }
-            round_frame = baas->latest_frame();
-        } else if (headless_hooks_.next_fight_frame) {
-            cv::Mat headless_mat;
-            if (!headless_hooks_.next_fight_frame(headless_mat)) {
-                continue;
-            }
-            round_frame = ScreenshotFrame::from_unique_mat(std::move(headless_mat));
+        if (!session_->next_fight_frame(round_frame)) {
+            continue;
         }
 
         _state_set_d_update_flags();
@@ -876,6 +1078,7 @@ bool AutoFight::_state_start_trans_cond_j_loop()
 
 void AutoFight::_execute_state_transition()
 {
+    _wait_d_update_running_thread_end();
     const std::uint64_t next_idx = _state_trans_next_state_idx.value();
     BAAS_LOG_INFO(
             kLog,
@@ -1069,7 +1272,7 @@ std::optional<bool> AutoFight::_recursive_cond_j(std::uint64_t cond_idx)
 void AutoFight::_state_set_d_update_flags()
 {
     std::fill(_cond_checked.begin(), _cond_checked.end(), false);
-    const std::uint64_t base_mask = (baas != nullptr && d_updater_map.contains("object_position"))
+    const std::uint64_t base_mask = (session_->has_live_device() && d_updater_map.contains("object_position"))
             ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK
             : 0ULL;
     round_flags_.reset_for_round(static_cast<std::size_t>(catalog_.slot_count), base_mask);
@@ -1187,8 +1390,7 @@ void AutoFight::update_screenshot()
 {
     const bool trace = kLog.should_log(BAASLogLevel::TRACE);
     const auto t_start = trace ? BAASChronoUtil::getCurrentTimeMS() : 0LL;
-    baas->i_update_screenshot_array();
-    baas->reset_all_feature();
+    session_->capture_screenshot_and_reset_features();
     if (trace) {
         const auto t_end = BAASChronoUtil::getCurrentTimeMS();
         BAAS_LOG_TRACE(kLog, "autofight.screenshot_updated", "elapsed_ms", t_end - t_start);

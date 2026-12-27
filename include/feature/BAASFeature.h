@@ -1,9 +1,12 @@
 #ifndef BAAS_CPP_FEATURE_BAASFEATURE_H_
 #define BAAS_CPP_FEATURE_BAASFEATURE_H_
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -14,27 +17,43 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASFeature {
 public:
+    using FeatureMap = std::map<std::string, std::shared_ptr<const BaseFeature>>;
+
     static void show();
 
     static void load();
 
     static void clear() noexcept;
 
+    [[nodiscard]] static std::shared_ptr<const BaseFeature> find_feature(
+            const std::string& feature_name
+    );
+
+    [[nodiscard]] static std::shared_ptr<const FeatureMap> snapshot() noexcept;
+
     static const BaseFeature& get_feature(const std::string& feature_name);
 
     static std::vector<std::string> get_feature_list();
 
-    [[nodiscard]] static inline bool contains(const std::string& feature_name) noexcept
-    {
-        return features.find(feature_name) != features.end();
-    }
+    [[nodiscard]] static bool contains(const std::string& feature_name);
+
+    [[nodiscard]] static std::uint64_t generation() noexcept;
 
 private:
-    static void validate_references();
+    using StagedFeatureMap = std::map<std::string, std::shared_ptr<BaseFeature>>;
 
-    static int load_from_json(const std::filesystem::path& json_path);
+    static void validate_references(StagedFeatureMap& staged);
 
-    static std::map<std::string, std::unique_ptr<BaseFeature>> features;
+    static void validate_acyclic(const StagedFeatureMap& staged);
+
+    static int load_from_json(
+            const std::filesystem::path& json_path,
+            StagedFeatureMap& staged
+    );
+
+    static std::shared_ptr<const FeatureMap> features_;
+    static std::shared_mutex features_mutex_;
+    static std::atomic<std::uint64_t> registry_generation_;
 };
 
 class BAASFeatureError : public BAASException {

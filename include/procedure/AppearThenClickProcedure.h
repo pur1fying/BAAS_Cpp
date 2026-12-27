@@ -36,6 +36,8 @@ public:
             bool skip_first_screenshot = false
     ) const override;
 
+    [[nodiscard]] std::vector<std::string> referenced_features() const override;
+
 private:
     static _click_param _get_click_param(const BAASConfig& parameters);
 

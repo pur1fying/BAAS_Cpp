@@ -68,7 +68,7 @@ option(BUILD_TESTING                     "Build BAAS CTest unit tests"          
 option(BUILD_BAAS_BENCHMARKS             "Build Google Benchmark suites"                            OFF)
 option(BUILD_BAAS_NMS_BENCHMARK          "Build BAAS vs OpenCV dnn NMS Google Benchmark executable" OFF)
 option(BUILD_BAAS_TOOLS                  "Build standalone battle recording and screenshot CLI tools" OFF)
-option(BUILD_BAAS_DEV_TOOLS              "Build developer image extraction utilities in BAAS_APP"   OFF)
+option(BAAS_BUNDLE_ADB                   "Copy adb binaries into bin/"                              OFF)
 option(BAAS_AUTO_FIGHT_ENABLE_SANITIZERS "Instrument Auto Fight Workflow Core with ASan and UBSan"  OFF)
 option(BAAS_BUILD_WASM                   "Build Contract C WASM authoring module"                   OFF)
 

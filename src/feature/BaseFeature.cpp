@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <unordered_map>
 
 #include "BAASExceptions.h"
 #include "feature/BAASFeature.h"
@@ -41,25 +42,48 @@ double BaseFeature::self_average_cost(const FeatureContext& context) const
 
 double BaseFeature::all_average_cost(const FeatureContext& context) const
 {
+    const auto snapshot = BAASFeature::snapshot();
+    static const BAASFeature::FeatureMap kEmptyMap;
+    std::unordered_map<const BaseFeature*, double> memo;
+    return all_average_cost(context, snapshot ? *snapshot : kEmptyMap, memo);
+}
+
+double BaseFeature::all_average_cost(
+        const FeatureContext& context,
+        const std::map<std::string, std::shared_ptr<const BaseFeature>>& feature_map,
+        std::unordered_map<const BaseFeature*, double>& memo
+) const
+{
+    if (const auto cached = memo.find(this); cached != memo.end()) {
+        return cached->second;
+    }
+
     std::vector<double> all_costs;
     if (feature_type != -1) {
         all_costs.push_back(self_average_cost(context));
     }
     for (const auto& child_name : and_features) {
-        all_costs.push_back(BAASFeature::get_feature(child_name).all_average_cost(context));
+        if (const auto it = feature_map.find(child_name); it != feature_map.end() && it->second) {
+            all_costs.push_back(it->second->all_average_cost(context, feature_map, memo));
+        }
     }
     for (const auto& child_name : or_features) {
-        all_costs.push_back(BAASFeature::get_feature(child_name).all_average_cost(context));
+        if (const auto it = feature_map.find(child_name); it != feature_map.end() && it->second) {
+            all_costs.push_back(it->second->all_average_cost(context, feature_map, memo));
+        }
     }
-    if (all_costs.empty()) {
-        return 0.0;
+
+    double result = 0.0;
+    if (!all_costs.empty()) {
+        std::sort(all_costs.begin(), all_costs.end());
+        double sum = 0.0;
+        for (std::size_t i = 0; i < all_costs.size(); ++i) {
+            sum += all_costs[i] * static_cast<double>(all_costs.size() - i);
+        }
+        result = sum / static_cast<double>(all_costs.size());
     }
-    std::sort(all_costs.begin(), all_costs.end());
-    double sum = 0.0;
-    for (std::size_t i = 0; i < all_costs.size(); ++i) {
-        sum += all_costs[i] * static_cast<double>(all_costs.size() - i);
-    }
-    return sum / static_cast<double>(all_costs.size());
+    memo[this] = result;
+    return result;
 }
 
 const std::vector<std::string>& BaseFeature::get_and_features() const

@@ -14,24 +14,5 @@
       ["fight_restart-notice_appear", 886, 164],
       ["common_skip-animation-notice_appear", 762, 507, 0.3]
     ]
-  },
-
-  "UI-GO-TO_PAGE_fight-pause": {
-    "procedure_type": 0,
-    "max_stuck_time": 100,
-    "ends": "fight_pause-notice_appear",
-    "possibles": [
-      ["fight_pause-button_appear", 1250, 40, 0.0]
-    ]
-  },
-
-  "fight_confirm_restart": {
-    "procedure_type": 0,
-    "max_stuck_time": 100,
-    "ends": "fight_pause-button_appear",
-    "possibles": [
-      ["fight_pause-notice_appear", 554, 540, 0.0],
-      ["fight_restart-notice_appear", 772, 502, 0.0, 0.0, 1.0]
-    ]
   }
 }

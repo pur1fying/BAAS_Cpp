@@ -55,7 +55,7 @@ void init_local_ocr(const std::string& project_dir, LocalOcrScopeGuard& ocr_guar
     );
     init_path(resolved);
     ocr_guard.active = true;
-    static_config = BAASStaticConfig::getStaticConfig();
+    (void)BAASStaticConfig::get_shared();
     const auto settings = BAASOcrRuntimeSettings::load_or_default(runtime_paths());
     if (settings.loaded_from_file) {
         BAASOCR::shared().set_runtime_settings(settings);
@@ -136,7 +136,10 @@ int run_ocr_test_command(const BAASOcrTestOptions& options)
             prepare_language(lang, options.gpu_id);
             timer = Clock::now();
             const auto image = read_bgr_image(path);
-            const auto detector = static_config->getString("/ocr_model_name/" + lang + "/det", "");
+            const auto static_cfg = BAASStaticConfig::current_shared();
+            const auto detector = static_cfg
+                    ? static_cfg->getString("/ocr_model_name/" + lang + "/det", "")
+                    : std::string{};
             if (detector.empty()) {
                 throw std::runtime_error("Missing detector");
             }

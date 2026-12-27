@@ -12,6 +12,8 @@
 
 BAAS_NAMESPACE_BEGIN
 
+class BaseFeature;
+
 class FeatureCache {
 public:
     struct FeatureState {
@@ -38,8 +40,6 @@ public:
 
     void set_screenshot(const cv::Mat& screenshot);
 
-    [[nodiscard]] cv::Mat screenshot() const;
-
     [[nodiscard]] cv::Mat screenshot_clone() const;
 
     [[nodiscard]] FeatureContext context(bool show_log) const;
@@ -62,7 +62,10 @@ public:
     }
 
 private:
-    FeatureState& ensure_state_unlocked(const std::string& name);
+    FeatureState& ensure_state_unlocked(
+            const std::string& name,
+            const BaseFeature* known_feature = nullptr
+    );
 
     mutable std::recursive_mutex mutex_;
     FeatureContext context_;

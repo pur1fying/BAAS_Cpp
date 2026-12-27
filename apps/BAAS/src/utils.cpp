@@ -41,7 +41,7 @@ void init_globals(
 
     BAAS_LOG_INFO(kLog, "runtime.project_dir", "path", BAAS_PROJECT_DIR);
     resource = BAASImageResource::get_instance();
-    static_config = BAASStaticConfig::getStaticConfig();
+    (void)BAASStaticConfig::get_shared();
     if (local_ocr) {
         if (ocr_settings != nullptr) {
             BAASOCR::shared().set_runtime_settings(*ocr_settings);
@@ -83,6 +83,7 @@ void reset_globals() noexcept
         } catch (...) {
         }
     }
+    GameServer::reset();
     BAASStaticConfig::reset();
 }
 

@@ -25,7 +25,11 @@ SkillNameUpdater::SkillNameUpdater(BattleCatalog& catalog)
     : BaseDataUpdater(),
       catalog_(catalog)
 {
-    each_skill_match_template_region = static_config->get<std::vector<BAASRectangle>>(
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
+        throw RuntimeError("static_config is not initialized.");
+    }
+    each_skill_match_template_region = cfg->get<std::vector<BAASRectangle>>(
             "/BAAS/auto_fight/Skill/slot/match_template_regions"
     );
     if (static_cast<int>(each_skill_match_template_region.size()) != catalog.slot_count) {
@@ -34,8 +38,8 @@ SkillNameUpdater::SkillNameUpdater(BattleCatalog& catalog)
                 "slot_count", catalog.slot_count);
         return;
     }
-    _threshold = static_config->getDouble("/BAAS/auto_fight/Skill/threshold");
-    _rgb_diff = static_cast<std::uint8_t>(static_config->getUInt("/BAAS/auto_fight/Skill/rgb_diff"));
+    _threshold = cfg->getDouble("/BAAS/auto_fight/Skill/threshold");
+    _rgb_diff = static_cast<std::uint8_t>(cfg->getUInt("/BAAS/auto_fight/Skill/rgb_diff"));
     _init_skill_estimated_match_template_cost(catalog);
 }
 

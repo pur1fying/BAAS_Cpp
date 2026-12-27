@@ -12,7 +12,7 @@ if (MSVC)
     add_compile_options("$<$<NOT:$<BOOL:$<TARGET_PROPERTY:BAAS_STRICT_WARNINGS>>>:/W0>")
 endif()
 
-option(BAAS_BUNDLE_ADB "Copy adb binaries into bin/" ON)
+option(BAAS_BUNDLE_ADB "Copy adb binaries into bin/" OFF)
 
 set(
         _baas_app_runtime_resources
@@ -76,15 +76,12 @@ set(
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/SkillNameUpdater.cpp"
 )
 
-if(BUILD_BAAS_DEV_TOOLS)
-    list(APPEND BAAS_APP_MODULE_SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/BAASDevelopUtils.cpp")
-endif()
-
 add_library(
         BAAS_auto_fight_runtime
         STATIC
         ${BAAS_APP_MODULE_SOURCES}
 )
+_baas_app_host_apply_strict_options(BAAS_auto_fight_runtime)
 
 target_include_directories(
         BAAS_auto_fight_runtime
@@ -102,14 +99,6 @@ target_link_libraries(
         BAAS::AutoFightWorkflowNative
 )
 
-if(BUILD_BAAS_DEV_TOOLS)
-    target_compile_definitions(
-            BAAS_auto_fight_runtime
-            PUBLIC
-            BAAS_ENABLE_DEV_TOOLS
-    )
-endif()
-
 # Layer 4: Thin BAAS_APP executable composing CliCore, AppHost, L3 Runtime, OCR, and MCP.
 add_executable(
         BAAS_APP
@@ -118,8 +107,12 @@ add_executable(
         src/cli/OcrCommand.cpp
         src/cli/OcrServeCommand.cpp
         src/cli/OcrConnection.cpp
+        src/module/auto_fight/mcp/McpDiagnostics.cpp
+        src/module/auto_fight/mcp/McpStdioTransport.cpp
+        src/module/auto_fight/mcp/McpHttpTransport.cpp
         src/module/auto_fight/mcp/McpServer.cpp
 )
+_baas_app_host_apply_strict_options(BAAS_APP)
 
 set_property(SOURCE
         src/cli/OcrCommand.cpp

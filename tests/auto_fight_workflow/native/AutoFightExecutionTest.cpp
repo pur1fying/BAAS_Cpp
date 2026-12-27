@@ -1,13 +1,16 @@
 // Compile-time boundary verification: decoupled auto_fight component headers must not pull in BAAS.h.
+#include "module/auto_fight/BattleSessionContext.h"
 #include "module/auto_fight/actions/base_handler.h"
+#include "module/auto_fight/auto_fight.h"
 #include "module/auto_fight/conditions/BaseCondition.h"
 #include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
 #if defined(BAAS_CPP_BAAS_H_) || defined(BAAS_BAAS_H_)
-#error "AutoFight condition, updater, and action headers must not include BAAS.h"
+#error "AutoFight session context, condition, updater, action, and auto_fight headers must not include BAAS.h"
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -32,18 +35,24 @@
 
 #include "BAASExceptions.h"
 #include "BAASGlobals.h"
+#include "BAASImageResource.h"
+#include "RuntimePaths.h"
+#include "ScreenshotFrame.h"
 #include "config/BAASStaticConfig.h"
+#include "config/BAASUserConfig.h"
+#include "feature/BAASFeature.h"
 #include "module/auto_fight/BattleUpdaterScheduler.h"
 #include "module/auto_fight/RuntimeEventSink.h"
 #include "module/auto_fight/actions/skill_handler.h"
-#include "module/auto_fight/auto_fight.h"
 #include "module/auto_fight/screenshot_data/BattleTimeUpdater.h"
 #include "module/auto_fight/screenshot_data/BossHealthUpdater.h"
+#include "module/auto_fight/screenshot_data/CostUpdater.h"
 #include "module/auto_fight/screenshot_data/SkillCostUpdater.h"
 #include "module/auto_fight/screenshot_data/SkillNameUpdater.h"
 #include "module/auto_fight/workflow/WorkflowParser.h"
 #include "module/auto_fight/workflow/WorkflowResources.h"
 #include "ocr_server/IOcrBackend.h"
+#include "utils/BAASImageUtil.h"
 #include "yolo/BAAS_yolo.h"
 
 namespace {
@@ -1922,6 +1931,420 @@ void test_yolo_statelessness_and_skill_name_cost(
     }
 }
 
+// 11. Verify AutoFight consumes narrow BattleSessionContext directly (zero BAAS/HeadlessHooks)
+//     and drains in-flight updaters at state-transition boundaries before next state begins.
+void test_battle_session_context_and_state_transition_drain()
+{
+    class SlowBossUpdater final : public BaseDataUpdater {
+    public:
+        SlowBossUpdater(
+                SignalEvent& started,
+                std::atomic<bool>& in_flight,
+                std::atomic<bool>& finished
+        )
+            : started_(started),
+              in_flight_(in_flight),
+              finished_(finished)
+        {
+        }
+
+        UpdaterResult update(const UpdaterRoundRequest&) override
+        {
+            in_flight_.store(true, std::memory_order_release);
+            started_.set();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            finished_.store(true, std::memory_order_release);
+            in_flight_.store(false, std::memory_order_release);
+            return BossHealthUpdateResult{true, false, 999999LL, std::nullopt};
+        }
+
+        double estimated_time_cost(const UpdaterScheduleFlags&) const override
+        {
+            return 10.0;
+        }
+
+        std::string data_name() const override
+        {
+            return "SlowBoss";
+        }
+
+        void display_data(const BattleSnapshot&) const override
+        {
+        }
+
+    private:
+        SignalEvent& started_;
+        std::atomic<bool>& in_flight_;
+        std::atomic<bool>& finished_;
+    };
+
+    class FastCostAfterSlowStartUpdater final : public BaseDataUpdater {
+    public:
+        explicit FastCostAfterSlowStartUpdater(SignalEvent& slow_started)
+            : slow_started_(slow_started)
+        {
+        }
+
+        UpdaterResult update(const UpdaterRoundRequest&) override
+        {
+            slow_started_.wait();
+            return CostUpdateResult{8.0};
+        }
+
+        double estimated_time_cost(const UpdaterScheduleFlags&) const override
+        {
+            return 20.0;
+        }
+
+        std::string data_name() const override
+        {
+            return "FastCost";
+        }
+
+        void display_data(const BattleSnapshot&) const override
+        {
+        }
+
+    private:
+        SignalEvent& slow_started_;
+    };
+
+    class CustomBattleSession final : public BattleSessionContext {
+    public:
+        CustomBattleSession(
+                std::atomic<bool>& slow_in_flight,
+                std::atomic<bool>& slow_finished,
+                std::atomic<bool>& observed_clean_drain,
+                std::vector<std::string>& procedures
+        )
+            : slow_in_flight_(slow_in_flight),
+              slow_finished_(slow_finished),
+              observed_clean_drain_(observed_clean_drain),
+              procedures_(procedures)
+        {
+        }
+
+        void ensure_running() override
+        {
+            ++ensure_running_calls_;
+        }
+
+        [[nodiscard]] int max_updater_threads() const noexcept override
+        {
+            return 2;
+        }
+
+        [[nodiscard]] std::string server() const override
+        {
+            return "CN";
+        }
+
+        [[nodiscard]] std::string language() const override
+        {
+            return "zh-cn";
+        }
+
+        [[nodiscard]] std::string image_resource_prefix() const override
+        {
+            return "CN.zh-cn.";
+        }
+
+        bool next_fight_frame(ScreenshotFrame& out_frame) override
+        {
+            ++frames_delivered_;
+            out_frame = ScreenshotFrame::from_unique_mat(cv::Mat(8, 8, CV_8UC3, cv::Scalar(1, 2, 3)));
+            return true;
+        }
+
+        void solve_procedure(const std::string& name, bool) override
+        {
+            // When State B's action runs, State A's slow updater MUST already be completely drained.
+            if (slow_in_flight_.load(std::memory_order_acquire) ||
+                !slow_finished_.load(std::memory_order_acquire)) {
+                observed_clean_drain_.store(false, std::memory_order_release);
+            }
+            procedures_.push_back(name);
+        }
+
+        std::atomic<int> ensure_running_calls_{0};
+        std::atomic<int> frames_delivered_{0};
+
+    private:
+        std::atomic<bool>& slow_in_flight_;
+        std::atomic<bool>& slow_finished_;
+        std::atomic<bool>& observed_clean_drain_;
+        std::vector<std::string>& procedures_;
+    };
+
+    Json doc = {
+        {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array({"Ako"})}}},
+        {"start_state", "state_a"},
+        {"actions", {
+            {"state_b_act", Json::array({{{"t", "acc"}, {"op", "2"}}})}
+        }},
+        {"conditions", {
+            {"boss_low", {{"type", "boss_health"}, {"op", "C_below"}, {"value", 10}, {"timeout", 5000}}},
+            {"cost_ready", {
+                {"type", "cost"},
+                {"op", "over"},
+                {"value", 5.0},
+                {"timeout", 5000},
+                {"or", Json::array({"boss_low"})}
+            }}
+        }},
+        {"states", {
+            {"state_a", {
+                {"transitions", Json::array({{{"condition", "cost_ready"}, {"next", "state_b"}}})}
+            }},
+            {"state_b", {
+                {"action", "state_b_act"}
+            }}
+        }}
+    };
+
+    SignalEvent slow_started;
+    std::atomic<bool> slow_in_flight{false};
+    std::atomic<bool> slow_finished{false};
+    std::atomic<bool> observed_clean_drain{true};
+    std::vector<std::string> procedures;
+
+    auto session = std::make_unique<CustomBattleSession>(
+            slow_in_flight,
+            slow_finished,
+            observed_clean_drain,
+            procedures
+    );
+    auto* raw_session = session.get();
+
+    AutoFight fight(std::move(session));
+    std::vector<std::unique_ptr<BaseDataUpdater>> updaters;
+    updaters.push_back(std::make_unique<FastCostAfterSlowStartUpdater>(slow_started));
+    updaters.push_back(std::make_unique<SlowBossUpdater>(slow_started, slow_in_flight, slow_finished));
+
+    fight.init_workflow_from_model(parse_checked_workflow(doc), std::move(updaters));
+    fight.run_state_transition_loop();
+
+    require(fight.current_state_name() == "state_b", "AutoFight must transition via BattleSessionContext");
+    require(raw_session->ensure_running_calls_.load() > 0 && raw_session->frames_delivered_.load() >= 1,
+            "AutoFight must drive lifecycle and frames through BattleSessionContext");
+    require(procedures.size() == 1 && procedures[0] == "fight_set_acc_phase_2",
+            "SessionBattleActionContext must dispatch state_b action through BattleSessionContext");
+    require(slow_finished.load() && !slow_in_flight.load() && observed_clean_drain.load(),
+            "State transition must drain in-flight updaters before next state's action executes");
+}
+
+// 12. Verify BaseDataUpdater::at_fight_page and CostUpdater reuse a persistent FeatureCache across frames
+//     via set_frame_and_reset() without per-frame rebuild or FramePool pinning.
+void test_persistent_feature_cache_in_updaters(const std::filesystem::path& repo_root)
+{
+    const auto prev_paths = baas::runtime_paths();
+    baas::RuntimePaths paths = baas::RuntimePaths::from_project_dir(repo_root);
+    paths.feature_dir = repo_root / "apps" / "BAAS" / "resource" / "feature";
+    baas::apply_runtime_paths(paths);
+    baas::static_config = BAASStaticConfig::getStaticConfig();
+    baas::resource = BAASImageResource::get_instance();
+    baas::resource->clear();
+    BAASFeature::load();
+
+    // 12a. BaseDataUpdater::at_fight_page persistent cache reuse + FramePool non-pinning.
+    {
+        BAASImage pause_tmpl(1200, 20, 1216, 32, 0);
+        pause_tmpl.image = cv::Mat(12, 16, CV_8UC3);
+        for (int y = 0; y < 12; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                pause_tmpl.image.at<cv::Vec3b>(y, x) = cv::Vec3b(30 + x * 9, 40 + y * 8, 60 + (x + y) * 4);
+            }
+        }
+        pause_tmpl.mean_rgb = BAASImageUtil::get_mean_rgb(pause_tmpl.image);
+        baas::resource->set("CN", "zh-cn", "fight", "pause-button", pause_tmpl);
+
+        FramePool pool(4);
+        FeatureContext ctx;
+        ctx.image_resource_prefix = "CN.zh-cn.";
+        ctx.rgb_feature_key = "CN_zh-cn";
+        ctx.screen_ratio = 1.0;
+        ctx.show_log = false;
+
+        const std::size_t init_before = BaseDataUpdater::at_fight_page_cache_init_count();
+        const std::vector<bool> expected_pattern = {true, false, true, false, true};
+        for (std::size_t i = 0; i < expected_pattern.size(); ++i) {
+            cv::Mat buf = pool.acquire(720, 1280, CV_8UC3);
+            buf.setTo(cv::Scalar(0, 0, 0));
+            if (expected_pattern[i]) {
+                pause_tmpl.image.copyTo(buf(cv::Rect(1200, 20, 16, 12)));
+            }
+            ctx.frame = ScreenshotFrame::from_published(pool.publish(std::move(buf)), i + 1, 0);
+            const bool matched = BaseDataUpdater::at_fight_page(ctx);
+            require(matched == expected_pattern[i],
+                    "BaseDataUpdater::at_fight_page must reflect frame-to-frame changes via set_frame_and_reset");
+            ctx.frame = ScreenshotFrame{};
+            require(pool.idle_count() == 1,
+                    "BaseDataUpdater::at_fight_page must release FramePool buffer immediately on return");
+        }
+        const std::size_t init_after = BaseDataUpdater::at_fight_page_cache_init_count();
+        require(init_after - init_before == 1,
+                "BaseDataUpdater::at_fight_page must initialize persistent FeatureCache only once across frames");
+    }
+
+    // 12b. CostUpdater persistent cache reuse across positive/negative/neutral frames + FramePool non-pinning.
+    {
+        // Build a valid 10-block synthetic white mask inside normal ROI {824, 682, 1146, 698}.
+        BAASImage cost_mask(0, 0, 1280, 720, 0);
+        cost_mask.image = cv::Mat(720, 1280, CV_8UC3, cv::Scalar(0, 0, 0));
+        for (int b = 0; b < 10; ++b) {
+            const int x0 = 830 + b * 31;
+            const int x1 = x0 + 24;
+            cv::rectangle(cost_mask.image, cv::Point(x0, 684), cv::Point(x1, 696), cv::Scalar(255, 255, 255), cv::FILLED);
+        }
+        cost_mask.mean_rgb = BAASImageUtil::get_mean_rgb(cost_mask.image);
+        baas::resource->set("CN", "zh-cn", "plot_cost_mask", "10.0", cost_mask);
+
+        BAASUserConfig user_cfg(Json{
+            {"auto_fight", {
+                {"detect_max_cost_when", "specify"},
+                {"max_cost", 10.0}
+            }}
+        });
+        BattleCatalog catalog;
+        catalog.battle_type = "normal";
+        catalog.image_resource_prefix = "CN.zh-cn.";
+        CostUpdater cost_updater(&user_cfg, catalog);
+
+        FramePool pool(4);
+        FeatureContext ctx;
+        ctx.image_resource_prefix = "CN.zh-cn.";
+        ctx.rgb_feature_key = "CN_zh-cn";
+        ctx.screen_ratio = 1.0;
+        ctx.show_log = false;
+
+        const int roi_y = baas::static_config->getInt("/BAAS/auto_fight/cost/recognize_y/normal");
+        for (int round = 0; round < 6; ++round) {
+            cv::Mat buf = pool.acquire(720, 1280, CV_8UC3);
+            buf.setTo(cv::Scalar(0, 0, 0));
+            const int mode = round % 3;
+            if (mode == 0) {
+                // Positive sign pixel at (828, 690): RGB in [0..255, 100..255, 210..255] -> BGR=(230, 200, 50).
+                buf.at<cv::Vec3b>(690, 828) = cv::Vec3b(230, 200, 50);
+                // Fill first 3 blocks at roi_y with positive bar color RGB=(100, 200, 220) -> BGR=(220, 200, 100).
+                for (int b = 0; b < 3; ++b) {
+                    const int x0 = 830 + b * 31;
+                    for (int x = x0; x <= x0 + 24; ++x) {
+                        buf.at<cv::Vec3b>(roi_y, x) = cv::Vec3b(220, 200, 100);
+                    }
+                }
+            } else if (mode == 1) {
+                // Negative sign pixel at (828, 690): RGB in [160..255, 100..255, 0..120] -> BGR=(50, 180, 220).
+                buf.at<cv::Vec3b>(690, 828) = cv::Vec3b(50, 180, 220);
+                // Fill first 2 blocks at roi_y with negative bar color RGB=(220, 180, 50) -> BGR=(50, 180, 220).
+                for (int b = 0; b < 2; ++b) {
+                    const int x0 = 830 + b * 31;
+                    for (int x = x0; x <= x0 + 24; ++x) {
+                        buf.at<cv::Vec3b>(roi_y, x) = cv::Vec3b(50, 180, 220);
+                    }
+                }
+            }
+
+            ctx.frame = ScreenshotFrame::from_published(pool.publish(std::move(buf)), static_cast<std::uint64_t>(round + 1), 0);
+            const double recognized = cost_updater.recognize_cost(ctx.frame.canonical_1280(), ctx);
+            if (mode == 0) {
+                require(recognized > 2.5 && recognized < 3.5,
+                        "CostUpdater positive frame must recognize ~3.0 cost");
+            } else if (mode == 1) {
+                require(recognized < -1.5 && recognized > -2.5,
+                        "CostUpdater negative frame must recognize ~-2.0 cost");
+            } else {
+                require(recognized == 0.0, "CostUpdater blank frame must return 0.0");
+            }
+            ctx.frame = ScreenshotFrame{};
+            require(pool.idle_count() == 1,
+                    "CostUpdater persistent FeatureCache must release FramePool buffer immediately on return");
+        }
+
+        require(cost_updater.feature_cache_init_count() == 1,
+                "CostUpdater must initialize persistent FeatureCache exactly once across 6 frames");
+    }
+
+    // 12c. ScopedFrame exception-safety & concurrent clear()/load(): FramePool slots must never stay pinned
+    //      even when first-call init/appear throws or when BAASFeature::clear()/load() fires mid-init.
+    {
+        // Out-of-bounds template region forces MatchTemplateFeature::appear() to throw ValueError on first call.
+        BAASImage oob_tmpl(1200, 20, 1400, 32, 0);
+        oob_tmpl.image = cv::Mat(12, 200, CV_8UC3, cv::Scalar(40, 80, 120));
+        oob_tmpl.mean_rgb = BAASImageUtil::get_mean_rgb(oob_tmpl.image);
+        baas::resource->set("CN", "zh-cn", "fight", "pause-button", oob_tmpl);
+
+        FramePool pool(4);
+        FeatureContext ctx;
+        ctx.image_resource_prefix = "CN.zh-cn.";
+        ctx.rgb_feature_key = "CN_zh-cn";
+        ctx.screen_ratio = 1.0;
+        ctx.show_log = true; // forces cache re-init on this first throwing call
+
+        cv::Mat buf = pool.acquire(720, 1280, CV_8UC3);
+        buf.setTo(cv::Scalar(0, 0, 0));
+        auto published = pool.publish(std::move(buf));
+        std::weak_ptr<const cv::Mat> frame_obs = published;
+        ctx.frame = ScreenshotFrame::from_published(std::move(published), 9001, 0);
+
+        bool threw_oob = false;
+        try {
+            (void)BaseDataUpdater::at_fight_page(ctx);
+        } catch (const baas::ValueError&) {
+            threw_oob = true;
+        }
+        ctx.frame = ScreenshotFrame{};
+        require(threw_oob, "OOB template region must throw ValueError during BaseDataUpdater::at_fight_page");
+        require(frame_obs.expired() && pool.idle_count() == 1,
+                "ScopedFrame must release FramePool slot when BaseDataUpdater::at_fight_page throws");
+
+        // Concurrent BAASFeature::clear()/load() while BaseDataUpdater::at_fight_page & CostUpdater run init().
+        BAASImage valid_pause(1200, 20, 1216, 32, 0);
+        valid_pause.image = cv::Mat(12, 16, CV_8UC3, cv::Scalar(50, 90, 130));
+        valid_pause.mean_rgb = BAASImageUtil::get_mean_rgb(valid_pause.image);
+        baas::resource->set("CN", "zh-cn", "fight", "pause-button", valid_pause);
+
+        BAASUserConfig user_cfg(Json{
+            {"auto_fight", {
+                {"detect_max_cost_when", "specify"},
+                {"max_cost", 10.0}
+            }}
+        });
+        BattleCatalog catalog;
+        catalog.battle_type = "normal";
+        catalog.image_resource_prefix = "CN.zh-cn.";
+        CostUpdater cost_updater(&user_cfg, catalog);
+
+        std::atomic<bool> stop_clearer{false};
+        std::thread clearer([&]() {
+            while (!stop_clearer.load(std::memory_order_acquire)) {
+                BAASFeature::clear();
+                std::this_thread::yield();
+            }
+        });
+
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            BAASFeature::load();
+            cv::Mat race_buf = pool.acquire(720, 1280, CV_8UC3);
+            race_buf.setTo(cv::Scalar(0, 0, 0));
+            auto race_pub = pool.publish(std::move(race_buf));
+            std::weak_ptr<const cv::Mat> race_obs = race_pub;
+            ctx.show_log = (attempt % 2 == 0);
+            ctx.frame = ScreenshotFrame::from_published(std::move(race_pub), 9100 + static_cast<std::uint64_t>(attempt), 0);
+            (void)BaseDataUpdater::at_fight_page(ctx);
+            (void)cost_updater.recognize_cost(ctx.frame.canonical_1280(), ctx);
+            ctx.frame = ScreenshotFrame{};
+            require(race_obs.expired() && pool.idle_count() == 1,
+                    "Concurrent BAASFeature::clear()/load() must never pin FramePool slots in persistent FeatureCache");
+        }
+        stop_clearer.store(true, std::memory_order_release);
+        clearer.join();
+    }
+
+    BAASFeature::clear();
+    baas::resource->clear();
+    baas::apply_runtime_paths(prev_paths);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1940,6 +2363,8 @@ int main(int argc, char** argv)
         test_fight_procedure_json_features_exist(repo_root);
         test_skill_handler_yolo_coordinate_math_and_history();
         test_yolo_statelessness_and_skill_name_cost(repo_root, argc > 0 ? argv[0] : nullptr);
+        test_battle_session_context_and_state_transition_drain();
+        test_persistent_feature_cache_in_updaters(repo_root);
         std::cout << "AutoFightExecutionTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& e) {

@@ -1,28 +1,68 @@
-//
-// Created by pc on 2024/7/22.
-//
-
 #include "config/GameServer.h"
 
-#include "config/BAASStaticConfig.h"
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
-using namespace std;
+#include "BAASExceptions.h"
+#include "config/BAASStaticConfig.h"
 
 BAAS_NAMESPACE_BEGIN
 
-vector<string> GameServer::valid_servers = vector<string>{};
-map<string, string> GameServer::package2serverMap = map<string, string>{};
+namespace {
 
-void GameServer::init() {
-    assert(static_config != nullptr);
+std::shared_mutex game_server_mutex;
+std::vector<std::string> cached_valid_servers;
+std::map<std::string, std::string> cached_package_to_server;
 
-    valid_servers.clear();
-    valid_servers = static_config->get("servers", vector<string>{});
-    assert(!valid_servers.empty());
+} // namespace
 
-    package2serverMap.clear();
-    package2serverMap = static_config->get("package2server", map<string, string>{});
-    assert(!package2serverMap.empty());
+void GameServer::init()
+{
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
+        throw RuntimeError("static_config is not initialized.");
+    }
+
+    auto servers = cfg->get("servers", std::vector<std::string>{});
+    if (servers.empty()) {
+        throw ValueError("Static config contains no servers.");
+    }
+
+    auto package_map = cfg->get("package2server", std::map<std::string, std::string>{});
+    if (package_map.empty()) {
+        throw ValueError("Static config contains no package2server mapping.");
+    }
+
+    std::unique_lock<std::shared_mutex> lock(game_server_mutex);
+    cached_valid_servers = std::move(servers);
+    cached_package_to_server = std::move(package_map);
+}
+
+void GameServer::reset() noexcept
+{
+    std::unique_lock<std::shared_mutex> lock(game_server_mutex);
+    cached_valid_servers.clear();
+    cached_package_to_server.clear();
+}
+
+std::string GameServer::package2server(const std::string& package)
+{
+    std::shared_lock<std::shared_mutex> lock(game_server_mutex);
+    const auto it = cached_package_to_server.find(package);
+    if (it != cached_package_to_server.end()) {
+        return it->second;
+    }
+    return "CN";
+}
+
+std::vector<std::string> GameServer::valid_servers()
+{
+    std::shared_lock<std::shared_mutex> lock(game_server_mutex);
+    return cached_valid_servers;
 }
 
 BAAS_NAMESPACE_END

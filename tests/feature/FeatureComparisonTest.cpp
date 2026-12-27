@@ -261,8 +261,45 @@ void check_templates(FeatureCache& cache)
     require(!cache.appear("template"), "template: false");
     require(!cache.appear("filtered"), "filtered: false");
 
-    // A failed child must not cache its parent's successful self observation.
+    // Missing localized templates (CN/JP/Global absent or null resource) must return false cleanly, never crash.
     baas::resource->remove("CN.zh-cn.test.pattern");
+    cache.set_screenshot(screenshot);
+    cache.reset_all();
+    {
+        FeatureMatchResult missing_out;
+        require(!cache.appear("template", missing_out, true), "missing MatchTemplate returns false cleanly");
+        require(!missing_out.matched && !missing_out.log.empty(), "missing MatchTemplate logs cleanly");
+        FeatureMatchResult missing_filtered_out;
+        require(!cache.appear("filtered", missing_filtered_out, true),
+                "missing FilterRGBMatchTemplate returns false cleanly");
+        require(!missing_filtered_out.matched && !missing_filtered_out.log.empty(),
+                "missing FilterRGBMatchTemplate logs cleanly");
+
+        for (const std::string& prefix : {std::string("JP.ja-jp."), std::string("Global.en-us.")}) {
+            FeatureContext localized_ctx = make_default_context();
+            localized_ctx.image_resource_prefix = prefix;
+            FeatureCache localized_cache(localized_ctx);
+            localized_cache.set_screenshot(screenshot);
+            require(!localized_cache.appear("template"), prefix + " missing MatchTemplate must not crash");
+            require(!localized_cache.appear("filtered"), prefix + " missing FilterRGBMatchTemplate must not crash");
+        }
+
+        baas::BAASImageResource* saved_resource = baas::resource;
+        baas::resource = nullptr;
+        cache.reset_all();
+        const bool null_res_match = cache.appear("template");
+        const bool null_res_filter = cache.appear("filtered");
+        const double null_res_cost = BAASFeature::get_feature("template").self_average_cost(make_default_context());
+        baas::resource = saved_resource;
+        require(!null_res_match && !null_res_filter && null_res_cost == 0.0,
+                "null resource pointer must return false/0.0 without crashing");
+    }
+
+    // A failed child exception must not cache its parent's successful self observation.
+    baas::BAASImage out_of_bounds_image(2000, 2000, 2016, 2012, 0);
+    out_of_bounds_image.image = image.image.clone();
+    out_of_bounds_image.mean_rgb = image.mean_rgb;
+    baas::resource->set("CN", "zh-cn", "test", "pattern", out_of_bounds_image);
     auto white = frame({true});
     cache.set_screenshot(white);
     cache.reset_all();
@@ -272,11 +309,233 @@ void check_templates(FeatureCache& cache)
     } catch (const baas::BAASException&) {
         threw = true;
     }
-    require(threw, "missing template throws BAASException");
+    require(threw, "out-of-bounds template region throws BAASException");
 
     baas::resource->set("CN", "zh-cn", "test", "pattern", image);
     cache.set_screenshot(black);
     require(!cache.appear("exception_parent"), "exception leaves parent uncached");
+}
+
+void check_explicit_set_frame_invalidation_contract(FeatureCache& cache)
+{
+    const baas::ScreenshotFrame white_frame = baas::ScreenshotFrame::from_mat(frame({true, true}));
+    const baas::ScreenshotFrame black_frame = baas::ScreenshotFrame::from_mat(frame({false, false}));
+
+    cache.set_frame_and_reset(white_frame);
+    require(cache.appear("p"), "set_frame_and_reset(white) evaluates p == true");
+
+    // Mine #5: set_frame() MUST NOT implicitly invalidate cached appearance results.
+    cache.set_frame(black_frame);
+    require(cache.appear("p"), "set_frame() must preserve cached result until explicit reset");
+
+    // set_frame_and_reset() MUST invalidate cached appearance results.
+    cache.set_frame_and_reset(black_frame);
+    require(!cache.appear("p"), "set_frame_and_reset(black) must invalidate cache and evaluate p == false");
+}
+
+void check_dag_cycle_detection_and_registry_concurrency(const std::filesystem::path& scratch)
+{
+    const std::filesystem::path feature_dir = scratch / "resource" / "feature";
+    const std::filesystem::path cycle_file = feature_dir / "cycle_probe.json";
+    const auto expect_cycle_rejected = [&](const json& cycle_doc, const std::string& label) {
+        {
+            std::ofstream out(cycle_file, std::ios::trunc);
+            out << cycle_doc;
+        }
+        bool caught_value_error = false;
+        try {
+            BAASFeature::load();
+        } catch (const baas::ValueError&) {
+            caught_value_error = true;
+        }
+        std::filesystem::remove(cycle_file);
+        require(caught_value_error, label + ": cyclic feature config must throw ValueError");
+        require(BAASFeature::contains("p") && !BAASFeature::contains("cycle_a"),
+                label + ": rejected cyclic load must preserve prior valid registry state");
+    };
+
+    expect_cycle_rejected({
+        {"cycle_a", {{"and_features", {"cycle_a"}}}}
+    }, "self-loop and_features");
+
+    expect_cycle_rejected({
+        {"cycle_a", {{"or_features", {"cycle_a"}}}}
+    }, "self-loop or_features");
+
+    expect_cycle_rejected({
+        {"cycle_a", {{"and_features", {"cycle_b"}}}},
+        {"cycle_b", {{"or_features", {"cycle_a"}}}}
+    }, "2-node mixed and/or cycle");
+
+    expect_cycle_rejected({
+        {"cycle_a", {{"and_features", {"cycle_b"}}}},
+        {"cycle_b", {{"or_features", {"cycle_c"}}}},
+        {"cycle_c", {{"and_features", {"cycle_a"}}}}
+    }, "3-node cycle");
+
+    // Valid diamond DAG must be accepted cleanly with zero false positives.
+    {
+        std::ofstream out(cycle_file, std::ios::trunc);
+        out << json{
+            {"dag_leaf", rgb_feature(4)},
+            {"dag_left", {{"and_features", {"dag_leaf"}}}},
+            {"dag_right", {{"or_features", {"dag_leaf"}}}},
+            {"dag_top", {{"and_features", {"dag_left", "dag_right"}}}}
+        };
+    }
+    const std::uint64_t gen_before = BAASFeature::generation();
+    BAASFeature::load();
+    require(BAASFeature::generation() > gen_before, "successful load must advance registry generation");
+    require(BAASFeature::contains("dag_top"), "valid diamond DAG must load cleanly");
+
+    // Concurrent BAASFeature registry reads across 8 threads.
+    std::atomic<bool> readers_ok{true};
+    std::vector<std::thread> readers;
+    readers.reserve(8);
+    for (int t = 0; t < 8; ++t) {
+        readers.emplace_back([&]() {
+            FeatureContext ctx = make_default_context();
+            FeatureCache local_cache(ctx);
+            local_cache.set_frame_and_reset(baas::ScreenshotFrame::from_mat(frame({true, true, true, true, true})));
+            for (int iter = 0; iter < 150; ++iter) {
+                if (!BAASFeature::contains("dag_top") || BAASFeature::contains("nonexistent_xyz")) {
+                    readers_ok.store(false);
+                    return;
+                }
+                const auto feat = BAASFeature::find_feature("dag_top");
+                if (!feat || feat->get_name() != "dag_top") {
+                    readers_ok.store(false);
+                    return;
+                }
+                if (BAASFeature::get_feature_list().empty()) {
+                    readers_ok.store(false);
+                    return;
+                }
+                local_cache.reset_all();
+                if (!local_cache.appear("dag_top")) {
+                    readers_ok.store(false);
+                    return;
+                }
+                BAASFeature::show();
+            }
+        });
+    }
+    for (auto& th : readers) {
+        th.join();
+    }
+    require(readers_ok.load(), "concurrent BAASFeature registry reads must be thread-safe");
+    std::filesystem::remove(cycle_file);
+
+    // Non-object root JSON must throw ValueError in Release (never bypassed by stripped assert)
+    // and must roll back cleanly without advancing generation().
+    for (const std::string& bad_json : {std::string("12345"), std::string("[1, 2, 3]")}) {
+        {
+            std::ofstream out(cycle_file, std::ios::trunc);
+            out << bad_json;
+        }
+        const std::uint64_t gen_snapshot = BAASFeature::generation();
+        bool threw_value_error = false;
+        try {
+            BAASFeature::load();
+        } catch (const baas::ValueError&) {
+            threw_value_error = true;
+        }
+        std::filesystem::remove(cycle_file);
+        require(threw_value_error, "non-object feature JSON must throw ValueError: " + bad_json);
+        require(BAASFeature::generation() == gen_snapshot,
+                "rejected non-object feature JSON must not advance registry generation");
+        require(BAASFeature::contains("p") && !BAASFeature::contains(""),
+                "rejected non-object feature JSON must preserve prior valid registry state");
+    }
+
+    // Depth-22 diamond DAG (2^22 = 4,194,304 paths, 46 nodes) must initialize in linear O(V+E) time
+    // via memoized BaseFeature::all_average_cost() rather than stalling exponentially.
+    {
+        json diamond = json::object();
+        diamond["dm_leaf"] = rgb_feature(4);
+        for (int level = 0; level < 22; ++level) {
+            const std::string child_a = (level == 0) ? "dm_leaf" : ("dm_" + std::to_string(level - 1) + "_a");
+            const std::string child_b = (level == 0) ? "dm_leaf" : ("dm_" + std::to_string(level - 1) + "_b");
+            diamond["dm_" + std::to_string(level) + "_a"] = {{"and_features", {child_a, child_b}}};
+            diamond["dm_" + std::to_string(level) + "_b"] = {{"or_features", {child_a, child_b}}};
+        }
+        diamond["dm_root"] = {{"and_features", {"dm_21_a", "dm_21_b"}}};
+        {
+            std::ofstream out(cycle_file, std::ios::trunc);
+            out << diamond;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        BAASFeature::load();
+        FeatureCache diamond_cache(make_default_context());
+        const auto root_feat = BAASFeature::find_feature("dm_root");
+        require(root_feat != nullptr, "depth-22 diamond DAG must load cleanly");
+        const double root_cost = root_feat->all_average_cost(make_default_context());
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+        ).count();
+        require(root_cost > 0.0 && elapsed_ms < 500,
+                "memoized all_average_cost() on depth-22 diamond DAG must finish fast without O(2^D) stall");
+        std::filesystem::remove(cycle_file);
+        BAASFeature::load();
+    }
+
+    // 8-thread concurrent BAASFeature::load() + clear() + FeatureCache::appear() hammer (0 UAF / 0 crashes).
+    {
+        std::atomic<bool> hammer_ok{true};
+        std::atomic<bool> stop_writers{false};
+        std::vector<std::thread> threads;
+        threads.reserve(8);
+        const baas::ScreenshotFrame white_frame = baas::ScreenshotFrame::from_mat(frame({true, true, true, true, true}));
+
+        for (int t = 0; t < 2; ++t) {
+            threads.emplace_back([&]() {
+                for (int iter = 0; iter < 60 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                    try {
+                        BAASFeature::load();
+                    } catch (...) {
+                        hammer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                stop_writers.store(true, std::memory_order_release);
+            });
+        }
+        threads.emplace_back([&]() {
+            while (!stop_writers.load(std::memory_order_acquire) && hammer_ok.load(std::memory_order_relaxed)) {
+                BAASFeature::clear();
+                std::this_thread::yield();
+            }
+        });
+        for (int t = 0; t < 5; ++t) {
+            threads.emplace_back([&]() {
+                FeatureContext ctx = make_default_context();
+                FeatureCache local_cache(ctx);
+                local_cache.set_frame_and_reset(white_frame);
+                for (int iter = 0; iter < 250 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                    try {
+                        if (iter % 15 == 0) {
+                            local_cache.init(ctx);
+                        }
+                        local_cache.set_frame_and_reset(white_frame);
+                        (void)local_cache.appear("nested");
+                        (void)local_cache.appear("p");
+                        if (const auto feat = BAASFeature::find_feature("p")) {
+                            (void)feat->get_name();
+                        }
+                    } catch (...) {
+                        hammer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        BAASFeature::load();
+        require(hammer_ok.load(),
+                "8-thread concurrent BAASFeature::load() + clear() + FeatureCache::appear() must not UAF or throw");
+    }
 }
 
 void check_cache_and_concurrency(
@@ -445,7 +704,9 @@ int main()
         check_case(first, "tie_and_order", {false, false, false}, false, {{"p", true}, {"q", false}});
         check_matrix(first, cases);
         check_templates(first);
+        check_explicit_set_frame_invalidation_contract(first);
         check_cache_and_concurrency(first, second);
+        check_dag_cycle_detection_and_registry_concurrency(scratch);
 
         require(BAASFeature::get_feature("empty").all_average_cost(default_ctx) == 0.0, "empty cost");
         require(!first.appear("missing"), "unknown feature false");

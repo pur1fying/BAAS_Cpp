@@ -37,7 +37,9 @@ CostUpdater::CostUpdater(
 )
     : BaseDataUpdater(),
       battle_type(catalog.battle_type),
-      image_resource_prefix(catalog.image_resource_prefix)
+      image_resource_prefix(catalog.image_resource_prefix),
+      positive_feature_name_("fight_" + catalog.battle_type + "_cost_positive"),
+      negative_feature_name_("fight_" + catalog.battle_type + "_cost_negative")
 {
     _init_static_value(user_config);
 }
@@ -88,17 +90,18 @@ std::string CostUpdater::cost_value_to_mask_name(double cost) const
 
 void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
 {
-    if (static_config == nullptr) {
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
         throw RuntimeError("static_config is not initialized.");
     }
     detect_max_cost_when = user_config != nullptr
-            ? const_cast<BAASUserConfig*>(user_config)->getString("/auto_fight/detect_max_cost_when", "enter_fight")
+            ? user_config->getString("/auto_fight/detect_max_cost_when", "enter_fight")
             : "enter_fight";
-    roi_y = static_config->getInt("/BAAS/auto_fight/cost/recognize_y/" + battle_type);
+    roi_y = cfg->getInt("/BAAS/auto_fight/cost/recognize_y/" + battle_type);
 
     if (detect_max_cost_when == "specify") {
         max_cost = user_config != nullptr
-                ? const_cast<BAASUserConfig*>(user_config)->getDouble("/auto_fight/max_cost", 10.0)
+                ? user_config->getDouble("/auto_fight/max_cost", 10.0)
                 : 10.0;
         _read_max_cost_mask();
         _prepare_current_cost_recognize();
@@ -317,11 +320,17 @@ double CostUpdater::detect_max_cost(const cv::Mat& image, int is_positive, bool 
 
 int CostUpdater::cost_is_positive(const FeatureContext& feature_ctx) const
 {
-    FeatureCache local_cache(feature_ctx);
-    if (local_cache.appear("fight_" + battle_type + "_cost_positive")) {
+    if (feature_ctx.frame.empty()) {
+        return 2;
+    }
+
+    std::lock_guard<std::mutex> lock(feature_cache_mutex_);
+    PersistentFeatureCache::ScopedFrame scoped(persistent_feature_cache_, feature_ctx);
+
+    if (scoped.appear(positive_feature_name_)) {
         return 0;
     }
-    if (local_cache.appear("fight_" + battle_type + "_cost_negative")) {
+    if (scoped.appear(negative_feature_name_)) {
         return 1;
     }
     return 2;

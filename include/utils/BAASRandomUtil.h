@@ -1,9 +1,6 @@
 #ifndef BAAS_CPP_UTILS_BAASRANDOMUTIL_H_
 #define BAAS_CPP_UTILS_BAASRANDOMUTIL_H_
 
-#include <istream>
-#include <string>
-
 #include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -18,11 +15,6 @@ public:
     static int genRandInt(
             const int& min,
             const int& max
-    );
-
-    static std::istream& safeGetLine(
-            std::istream& is,
-            std::string& t
     );
 };
 

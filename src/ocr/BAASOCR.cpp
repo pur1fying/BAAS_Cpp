@@ -107,10 +107,11 @@ void BAASOCR::update_valid_languages()
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     valid_languages_.clear();
-    if (static_config == nullptr) {
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
         return;
     }
-    const auto j = static_config->get<nlohmann::json>("/ocr_model_name", nlohmann::json::object());
+    const auto j = cfg->get<nlohmann::json>("/ocr_model_name", nlohmann::json::object());
     for (const auto& item : j.items()) {
         valid_languages_.push_back(item.key());
     }
@@ -171,14 +172,15 @@ int BAASOCR::init_single_locked(
         return 0;
     }
 
-    if (static_config == nullptr) {
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
         return 0;
     }
 
     const std::string key = "/ocr_model_name/" + language + "/";
-    const std::string det = static_config->getString(key + "det", "");
-    const std::string rec = static_config->getString(key + "rec", "");
-    const std::string dict = static_config->getString(key + "dict", "");
+    const std::string det = cfg->getString(key + "det", "");
+    const std::string rec = cfg->getString(key + "rec", "");
+    const std::string dict = cfg->getString(key + "dict", "");
 
     BAAS_LOG_INFO(
             kLog,

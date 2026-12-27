@@ -6,7 +6,6 @@
 #include <regex>
 
 #include "BAASExceptions.h"
-#include "BAASImageResource.h"
 #include "config/BAASStaticConfig.h"
 #include "config/GameServer.h"
 #include "device/BAASAdbUtils.h"
@@ -54,9 +53,6 @@ void BAASConnection::init_session()
     set_activity();
     set_language();
     resolved_.serial = serial;
-    if (resource != nullptr) {
-        resource->load(resolved_.server, resolved_.language);
-    }
     check_mumu_app_keep_alive();
 }
 
@@ -416,7 +412,11 @@ void BAASConnection::list_package(std::vector<std::string>& packages)
 void BAASConnection::list_all_known_packages(std::vector<std::string>& packages)
 {
     packages.clear();
-    const std::vector<std::string> valid_packages = static_config->valid_packages();
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
+        throw RuntimeError("static_config is not initialized.");
+    }
+    const std::vector<std::string> valid_packages = cfg->valid_packages();
     if (valid_packages.empty()) {
         throw ValueError("Static config contains no valid_packages.");
     }
@@ -589,7 +589,11 @@ void BAASConnection::detect_package()
 
 void BAASConnection::set_activity()
 {
-    resolved_.activity_name = static_config->getString("/activity_name/" + resolved_.package_name);
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
+        throw RuntimeError("static_config is not initialized.");
+    }
+    resolved_.activity_name = cfg->getString("/activity_name/" + resolved_.package_name);
     if (resolved_.activity_name.empty()) {
         BAAS_LOG_INFO(kLog, "device.activity_not_found", "package", resolved_.package_name);
     } else {
@@ -599,7 +603,11 @@ void BAASConnection::set_activity()
 
 void BAASConnection::auto_detect_language()
 {
-    const auto languages = static_config->get<std::vector<std::string>>(
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
+        throw RuntimeError("static_config is not initialized.");
+    }
+    const auto languages = cfg->get<std::vector<std::string>>(
             "/server_language_choice/" + resolved_.server
     );
     if (languages.empty()) {

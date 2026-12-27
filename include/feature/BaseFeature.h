@@ -1,8 +1,10 @@
 #ifndef BAAS_CPP_FEATURE_BASEFEATURE_H_
 #define BAAS_CPP_FEATURE_BASEFEATURE_H_
 
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
@@ -38,6 +40,12 @@ public:
     virtual double self_average_cost(const FeatureContext& context) const;
 
     [[nodiscard]] double all_average_cost(const FeatureContext& context) const;
+
+    [[nodiscard]] double all_average_cost(
+            const FeatureContext& context,
+            const std::map<std::string, std::shared_ptr<const BaseFeature>>& feature_map,
+            std::unordered_map<const BaseFeature*, double>& memo
+    ) const;
 
     [[nodiscard]] inline const BAASConfig& get_config() const
     {

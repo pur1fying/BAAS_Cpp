@@ -53,6 +53,50 @@ MatchTemplateFeature::MatchTemplateFeature(std::unique_ptr<BAASConfig> feature_c
     group_name = template_group + "." + template_name;
 }
 
+bool MatchTemplateFeature::get_template_image(
+        const FeatureContext& context,
+        BAASImage& out
+) const
+{
+    if (resource == nullptr) {
+        BAAS_LOG_WARN(
+                kLog,
+                "feature.template_resource_uninitialized",
+                "feature",
+                name,
+                "group_name",
+                group_name
+        );
+        return false;
+    }
+    std::string resource_ptr;
+    if (!resource->resolve_key(context.image_resource_prefix, group_name, resource_ptr)) {
+        BAAS_LOG_WARN(
+                kLog,
+                "feature.template_missing",
+                "feature",
+                name,
+                "key",
+                resource_ptr
+        );
+        return false;
+    }
+    try {
+        resource->get(resource_ptr, out);
+    } catch (const GetResourceError&) {
+        BAAS_LOG_WARN(
+                kLog,
+                "feature.template_missing",
+                "feature",
+                name,
+                "key",
+                resource_ptr
+        );
+        return false;
+    }
+    return !out.image.empty();
+}
+
 bool MatchTemplateFeature::appear(
         const FeatureContext& context,
         FeatureMatchResult& output
@@ -61,10 +105,9 @@ bool MatchTemplateFeature::appear(
     output.clear();
 
     BAASImage template_image;
-    get_template_image(context, template_image);
-    if (template_image.image.empty()) {
+    if (!get_template_image(context, template_image)) {
         if (context.show_log) {
-            output.log.emplace_back("Template Image is empty, Quit.");
+            output.log.emplace_back("Template Image is missing or empty, Quit.");
         }
         return false;
     }
@@ -149,7 +192,11 @@ double MatchTemplateFeature::self_average_cost(const FeatureContext& context) co
     }
 
     BAASImage template_image;
-    resource->get(image_key, template_image);
+    try {
+        resource->get(image_key, template_image);
+    } catch (const GetResourceError&) {
+        return 0.0;
+    }
     return static_cast<double>(template_image.image.rows) * static_cast<double>(template_image.image.cols);
 }
 

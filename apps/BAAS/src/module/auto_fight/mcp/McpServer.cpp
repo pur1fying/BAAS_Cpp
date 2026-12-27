@@ -1,480 +1,37 @@
 #include "module/auto_fight/mcp/McpServer.h"
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <fcntl.h>
-#include <io.h>
-#include <windows.h>
-#else
-#include <cerrno>
-#include <csignal>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
-#endif
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <iostream>
-#include <mutex>
-#include <string_view>
-#include <thread>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "BAASLocalHttp.h"
+#include "McpInternal.h"
 #include "RuntimePaths.h"
 #include "cli/HostConfigBuilders.h"
 #include "host/BAASAppHost.h"
-#include "host/BAASControlChannel.h"
 #include "host/BAASProcessControl.h"
 #include "host/BAASRuntimeInstanceLock.h"
-#include "log/BAASLogSystem.h"
-#include "log/BAASModuleLogger.h"
-#include "utils/BAASTextUtil.h"
-
 #include "module/auto_fight/authoring/AtomicFile.h"
 #include "module/auto_fight/authoring/AuthoringService.h"
 #include "module/auto_fight/authoring/EditableWorkflow.h"
 #include "module/auto_fight/authoring/OperationCodec.h"
-#include "module/auto_fight/workflow/AuthoringHash.h"
-#include "module/auto_fight/workflow/RuleCatalog.h"
 #include "module/auto_fight/workflow/SchemaService.h"
 #include "module/auto_fight/workflow/WorkflowParser.h"
 #include "module/auto_fight/workflow/WorkflowResources.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
 
-const auto kLog = baas_get_logger("mcp.server");
-
-// A stalled diagnostics consumer must not prevent RPC replies or supervised shutdown.
-class McpDiagnostics {
-public:
-#ifdef _WIN32
-    McpDiagnostics()
-    {
-        add_redact_secret(raw_ipc_token_from_environment());
-        if (GetFileType(output_) != FILE_TYPE_PIPE) {
-            return;
-        }
-        // Switching to PIPE_NOWAIT can fail with ERROR_PIPE_BUSY once a frame is queued.
-        // Set the mode once, before the handshake, and restore it when the session ends.
-        if (!GetNamedPipeHandleStateW(output_, &mode_, nullptr, nullptr, nullptr, nullptr, 0)) {
-            disabled_ = true;
-        } else if (!(mode_ & PIPE_NOWAIT)) {
-            DWORD nonblocking = mode_ | PIPE_NOWAIT;
-            restore_ = SetNamedPipeHandleState(output_, &nonblocking, nullptr, nullptr) != FALSE;
-            disabled_ = !restore_;
-        }
-    }
-
-    ~McpDiagnostics()
-    {
-        if (restore_) {
-            SetNamedPipeHandleState(output_, &mode_, nullptr, nullptr);
-        }
-    }
-#else
-    McpDiagnostics()
-    {
-        add_redact_secret(raw_ipc_token_from_environment());
-        // Both CLI entry points own this process. A closed pipe is a failed write.
-        std::signal(SIGPIPE, SIG_IGN);
-    }
-#endif
-
-    void add_redact_secret(const std::string& secret)
-    {
-        if (secret.empty()) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(writer_);
-        if (std::find(secrets_.begin(), secrets_.end(), secret) == secrets_.end()) {
-            secrets_.push_back(secret);
-        }
-    }
-
-    bool try_write(const std::string& message)
-    {
-        if (message.empty()) {
-            return false;
-        }
-        std::unique_lock lock(writer_, std::try_to_lock);
-        if (!lock || disabled_) {
-            return false;
-        }
-        const std::string scrubbed = redact_locked(message);
-        return write_raw_locked(scrubbed);
-    }
-
-    // Redact secrets strictly inside JSON string values BEFORE serialization so tokens such as ":"
-    // or "\"" can never corrupt JSON structure.
-    bool try_write_json(const std::string& json_message)
-    {
-        if (json_message.empty()) {
-            return false;
-        }
-        std::unique_lock lock(writer_, std::try_to_lock);
-        if (!lock || disabled_) {
-            return false;
-        }
-        if (secrets_.empty()) {
-            return write_raw_locked(json_message);
-        }
-        try {
-            nlohmann::ordered_json doc = nlohmann::ordered_json::parse(json_message);
-            std::vector<nlohmann::ordered_json*> stack;
-            stack.push_back(&doc);
-            while (!stack.empty()) {
-                nlohmann::ordered_json* cur = stack.back();
-                stack.pop_back();
-                if (cur->is_string()) {
-                    std::string& val = cur->get_ref<std::string&>();
-                    val = redact_locked(val);
-                } else if (cur->is_array()) {
-                    for (auto& item : *cur) {
-                        stack.push_back(&item);
-                    }
-                } else if (cur->is_object()) {
-                    for (auto& [k, item] : cur->items()) {
-                        (void)k;
-                        stack.push_back(&item);
-                    }
-                }
-            }
-            return write_raw_locked(
-                    doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
-            );
-        } catch (...) {
-            return write_raw_locked(redact_locked(json_message));
-        }
-    }
-
-private:
-    bool write_raw_locked(const std::string& payload)
-    {
-        if (payload.empty() || payload.size() >= 4096) {
-            return false;
-        }
-        const auto line = payload + '\n';
-#ifdef _WIN32
-        DWORD written = 0;
-        const bool ok = WriteFile(output_, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-        const bool complete = ok && written == line.size();
-#else
-        const auto limit = fpathconf(STDERR_FILENO, _PC_PIPE_BUF);
-        if (limit <= 0 || line.size() > static_cast<std::size_t>(limit)) {
-            return false;
-        }
-        const int flags = fcntl(STDERR_FILENO, F_GETFL);
-        if (flags == -1) {
-            return false;
-        }
-        const bool restore = (flags & O_NONBLOCK) == 0;
-        if (restore && fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) == -1) {
-            return false;
-        }
-        const auto written = write(STDERR_FILENO, line.data(), line.size());
-        if (restore && fcntl(STDERR_FILENO, F_SETFL, flags) == -1) {
-            disabled_ = true;
-        }
-        const bool complete = written == static_cast<ssize_t>(line.size());
-#endif
-        // Do not turn a short write into a malformed record by appending another event.
-        if (!complete && written > 0) {
-            disabled_ = true;
-        }
-        return complete;
-    }
-    std::string redact_locked(const std::string& input) const
-    {
-        if (secrets_.empty()) {
-            return input;
-        }
-        std::size_t pos = 0;
-        std::string out;
-        bool matched_any = false;
-        while (pos < input.size()) {
-            std::size_t best_pos = std::string::npos;
-            std::size_t best_len = 0;
-            for (const std::string& secret : secrets_) {
-                const std::size_t found = input.find(secret, pos);
-                if (found != std::string::npos &&
-                    (found < best_pos || (found == best_pos && secret.size() > best_len))) {
-                    best_pos = found;
-                    best_len = secret.size();
-                }
-            }
-            if (best_pos == std::string::npos) {
-                if (!matched_any) {
-                    return input;
-                }
-                out.append(input.data() + pos, input.size() - pos);
-                break;
-            }
-            if (!matched_any) {
-                out.reserve(input.size());
-                matched_any = true;
-            }
-            if (best_pos > pos) {
-                out.append(input.data() + pos, best_pos - pos);
-            }
-            out.append("[REDACTED]");
-            pos = best_pos + best_len;
-        }
-        return out;
-    }
-
-    std::mutex writer_;
-    bool disabled_ = false;
-    std::vector<std::string> secrets_;
-#ifdef _WIN32
-    HANDLE output_ = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode_ = 0;
-    bool restore_ = false;
-#endif
-};
-
 using OrderedJson = nlohmann::ordered_json;
-
-// Cancelable blocking line reader for MCP stdio transport (interruptible on parent exit or signal).
-class McpStdioLineReader {
-public:
-    explicit McpStdioLineReader(const std::shared_ptr<BAASBattleControlToken>& token)
-        : state_(std::make_shared<State>())
-    {
-#ifdef _WIN32
-        state_->in_handle = GetStdHandle(STD_INPUT_HANDLE);
-        (void)DuplicateHandle(
-                GetCurrentProcess(),
-                GetCurrentThread(),
-                GetCurrentProcess(),
-                &state_->reader_thread,
-                0,
-                FALSE,
-                DUPLICATE_SAME_ACCESS
-        );
-#else
-        int fds[2] = {-1, -1};
-        if (::pipe(fds) == 0) {
-            (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-            (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-            (void)::fcntl(fds[0], F_SETFL, O_NONBLOCK);
-            (void)::fcntl(fds[1], F_SETFL, O_NONBLOCK);
-            state_->wake_read_fd = fds[0];
-            state_->wake_write_fd = fds[1];
-        }
-#endif
-        if (token) {
-            auto st = state_;
-            token->on_cancel([st]() {
-                st->cancelled.store(true, std::memory_order_seq_cst);
-#ifdef _WIN32
-                int fast_yields = 0;
-                for (;;) {
-                    if (!st->in_blocking_read.load(std::memory_order_seq_cst)) {
-                        return;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(st->mutex);
-                        if (!st->active || !st->in_blocking_read.load(std::memory_order_seq_cst)) {
-                            return;
-                        }
-                        if (st->in_handle != nullptr && st->in_handle != INVALID_HANDLE_VALUE) {
-                            (void)CancelIoEx(st->in_handle, nullptr);
-                        }
-                        if (st->reader_thread != nullptr && st->reader_thread != INVALID_HANDLE_VALUE) {
-                            (void)CancelSynchronousIo(st->reader_thread);
-                        }
-                    }
-                    if (fast_yields < 32) {
-                        ++fast_yields;
-                        SwitchToThread();
-                        continue;
-                    }
-                    std::unique_lock<std::mutex> lock(st->mutex);
-                    st->cv.wait_for(
-                            lock,
-                            std::chrono::milliseconds(1),
-                            [&]() {
-                                return !st->active ||
-                                       !st->in_blocking_read.load(std::memory_order_seq_cst);
-                            }
-                    );
-                }
-#else
-                std::lock_guard<std::mutex> lock(st->mutex);
-                if (!st->active) {
-                    return;
-                }
-                if (st->wake_write_fd >= 0) {
-                    const char b = 1;
-                    const ssize_t ignored = ::write(st->wake_write_fd, &b, 1);
-                    (void)ignored;
-                }
-#endif
-            });
-        }
-    }
-
-    ~McpStdioLineReader() noexcept
-    {
-        {
-            std::lock_guard<std::mutex> lock(state_->mutex);
-            state_->active = false;
-#ifdef _WIN32
-            if (state_->reader_thread != nullptr && state_->reader_thread != INVALID_HANDLE_VALUE) {
-                CloseHandle(state_->reader_thread);
-                state_->reader_thread = nullptr;
-            }
-#else
-            if (state_->wake_read_fd >= 0) {
-                ::close(state_->wake_read_fd);
-                state_->wake_read_fd = -1;
-            }
-            if (state_->wake_write_fd >= 0) {
-                ::close(state_->wake_write_fd);
-                state_->wake_write_fd = -1;
-            }
-#endif
-        }
-        state_->cv.notify_all();
-    }
-
-    bool next_line(std::string& line)
-    {
-        constexpr std::size_t kMaxBufferBytes = 32U * 1024U * 1024U;
-        std::array<char, 4096> chunk{};
-        while (!state_->cancelled.load(std::memory_order_acquire)) {
-            const std::size_t nl = buffered_.find('\n');
-            if (nl != std::string::npos || eof_) {
-                if (buffered_.empty()) {
-                    return false;
-                }
-                line = buffered_.substr(0, nl);
-                buffered_.erase(0, nl == std::string::npos ? nl : nl + 1U);
-                return true;
-            }
-#ifdef _WIN32
-            if (state_->in_handle == nullptr || state_->in_handle == INVALID_HANDLE_VALUE) {
-                return false;
-            }
-            struct ScopedReadGuard {
-                State& state;
-                explicit ScopedReadGuard(State& s) noexcept : state(s)
-                {
-                    state.in_blocking_read.store(true, std::memory_order_seq_cst);
-                }
-                ~ScopedReadGuard() noexcept
-                {
-                    state.in_blocking_read.store(false, std::memory_order_seq_cst);
-                    {
-                        std::lock_guard<std::mutex> lock(state.mutex);
-                    }
-                    state.cv.notify_all();
-                }
-            };
-            DWORD got = 0;
-            bool read_ok = false;
-            {
-                ScopedReadGuard read_guard(*state_);
-                if (state_->cancelled.load(std::memory_order_seq_cst)) {
-                    return false;
-                }
-                read_ok = ReadFile(
-                        state_->in_handle,
-                        chunk.data(),
-                        static_cast<DWORD>(chunk.size()),
-                        &got,
-                        nullptr
-                ) != FALSE;
-            }
-            if (!read_ok) {
-                if (state_->cancelled.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                eof_ = true;
-                continue;
-            }
-            if (got == 0) {
-                eof_ = true;
-                continue;
-            }
-            buffered_.append(chunk.data(), static_cast<std::size_t>(got));
-#else
-            std::array<pollfd, 2> fds{{
-                    {STDIN_FILENO, POLLIN, 0},
-                    {state_->wake_read_fd, POLLIN, 0}
-            }};
-            const int ready = ::poll(fds.data(), state_->wake_read_fd >= 0 ? 2 : 1, -1);
-            if (ready < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            if (state_->cancelled.load(std::memory_order_acquire) ||
-                (state_->wake_read_fd >= 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))) {
-                return false;
-            }
-            if (fds[0].revents & (POLLERR | POLLNVAL)) {
-                eof_ = true;
-                continue;
-            }
-            if (fds[0].revents & (POLLIN | POLLHUP)) {
-                const ssize_t got = ::read(STDIN_FILENO, chunk.data(), chunk.size());
-                if (got < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    return false;
-                }
-                if (got == 0) {
-                    eof_ = true;
-                    continue;
-                }
-                buffered_.append(chunk.data(), static_cast<std::size_t>(got));
-            }
-#endif
-            if (buffered_.size() > kMaxBufferBytes) {
-                return false;
-            }
-        }
-        return false;
-    }
-
-private:
-    struct State {
-        std::mutex mutex;
-        std::condition_variable cv;
-        std::atomic<bool> cancelled{false};
-        std::atomic<bool> in_blocking_read{false};
-        bool active = true;
-#ifdef _WIN32
-        HANDLE in_handle = INVALID_HANDLE_VALUE;
-        HANDLE reader_thread = nullptr;
-#else
-        int wake_read_fd = -1;
-        int wake_write_fd = -1;
-#endif
-    };
-
-    std::shared_ptr<State> state_;
-    std::string buffered_;
-    bool eof_ = false;
-};
 
 OrderedJson jsonrpc_result(const nlohmann::json& id, OrderedJson result)
 {
@@ -510,6 +67,89 @@ OrderedJson wrap_tool_result(OrderedJson payload, bool is_error)
         {"structuredContent", std::move(payload)},
         {"isError", is_error},
     };
+}
+
+std::string tool_reply(const nlohmann::json& id, OrderedJson payload, bool is_error)
+{
+    return jsonrpc_result(id, wrap_tool_result(std::move(payload), is_error)).dump();
+}
+
+std::string tool_ok(const nlohmann::json& id, OrderedJson payload)
+{
+    return tool_reply(id, std::move(payload), false);
+}
+
+std::string tool_error_diag(const nlohmann::json& id, const WorkflowErrors& err)
+{
+    return tool_reply(id, {{"ok", false}, {"error", serialize_workflow_diagnostic(err)}}, true);
+}
+
+std::string tool_error_code(
+        const nlohmann::json& id,
+        const std::string& code,
+        const std::string& message
+)
+{
+    return tool_reply(
+            id,
+            {{"ok", false}, {"error", {{"code", code}, {"message", message}}}},
+            true
+    );
+}
+
+std::string tool_error_applied(
+        const nlohmann::json& id,
+        const std::string& code,
+        const std::string& message
+)
+{
+    return tool_reply(
+            id,
+            {{"ok", false}, {"applied", false}, {"error", {{"code", code}, {"message", message}}}},
+            true
+    );
+}
+
+OrderedJson serialize_diagnostics(
+        const std::vector<WorkflowErrors>& diagnostics,
+        bool errors_only = false
+)
+{
+    OrderedJson errs = OrderedJson::array();
+    for (const auto& d : diagnostics) {
+        if (!errors_only || d.severity == DiagnosticSeverity::ERROR_DIAGNOSTIC) {
+            errs.push_back(serialize_workflow_diagnostic(d));
+        }
+    }
+    return errs;
+}
+
+struct WorkspaceFileRead {
+    bool ok = false;
+    ResolvedWorkspacePath resolved;
+    AtomicReadOutcome file;
+    std::string error_reply;
+};
+
+WorkspaceFileRead read_workspace_workflow(
+        const PathPolicy& path_policy,
+        const nlohmann::json& id,
+        const std::string& relative_path
+)
+{
+    WorkspaceFileRead out;
+    WorkflowErrors path_err;
+    if (!path_policy.resolve_json_path(relative_path, out.resolved, path_err)) {
+        out.error_reply = tool_error_diag(id, path_err);
+        return out;
+    }
+    out.file = atomic_read_regular_file(out.resolved.target_path);
+    if (!out.file.ok) {
+        out.error_reply = tool_error_code(id, out.file.error_code, out.file.message);
+        return out;
+    }
+    out.ok = true;
+    return out;
 }
 
 std::string str_arg(const OrderedJson& args, const std::string& key, const std::string& def = "")
@@ -932,7 +572,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             OrderedJson info = OrderedJson::parse(dispatch_authoring_json_request(
                     OrderedJson{{"op", "get_contract_info"}}.dump(), baas_cpp_commit_));
             info["workspace_root"] = BAASTextUtil::path_to_utf8(path_policy_.canonical_root());
-            return jsonrpc_result(id, wrap_tool_result(std::move(info), false)).dump();
+            return tool_ok(id, std::move(info));
         }
 
         if (tool_name == "list_workflows") {
@@ -951,52 +591,37 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                     }
                 }
             }
-            return jsonrpc_result(id, wrap_tool_result({{"ok", true}, {"workflows", std::move(items)}}, false)).dump();
+            return tool_ok(id, {{"ok", true}, {"workflows", std::move(items)}});
         }
 
         if (tool_name == "read_workflow") {
-            const std::string rel = str_arg(args, "relative_path");
-            ResolvedWorkspacePath resolved;
-            WorkflowErrors path_err;
-            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
-            }
-            const auto rd = atomic_read_regular_file(resolved.target_path);
-            if (!rd.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
+            const auto wf_read = read_workspace_workflow(path_policy_, id, str_arg(args, "relative_path"));
+            if (!wf_read.ok) {
+                return wf_read.error_reply;
             }
             OrderedJson parsed = OrderedJson::parse(dispatch_authoring_json_request(
                     OrderedJson{
                         {"op", "parse_workflow"},
-                        {"raw_json", rd.bytes},
+                        {"raw_json", wf_read.file.bytes},
                         {"server", server},
                         {"language", language},
                     }.dump(),
                     baas_cpp_commit_
             ));
-            parsed["relative_path"] = resolved.normalized_relative;
-            parsed["raw_json"] = rd.bytes;
-            return jsonrpc_result(id, wrap_tool_result(std::move(parsed), false)).dump();
+            parsed["relative_path"] = wf_read.resolved.normalized_relative;
+            parsed["raw_json"] = wf_read.file.bytes;
+            return tool_ok(id, std::move(parsed));
         }
 
         if (tool_name == "validate_workflow" || tool_name == "analyze_compatibility") {
             std::string raw_json = str_arg(args, "raw_json");
             const std::string rel = str_arg(args, "relative_path");
             if (raw_json.empty() && !rel.empty()) {
-                ResolvedWorkspacePath resolved;
-                WorkflowErrors path_err;
-                if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                const auto wf_read = read_workspace_workflow(path_policy_, id, rel);
+                if (!wf_read.ok) {
+                    return wf_read.error_reply;
                 }
-                const auto rd = atomic_read_regular_file(resolved.target_path);
-                if (!rd.ok) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
-                }
-                raw_json = rd.bytes;
+                raw_json = wf_read.file.bytes;
             }
             OrderedJson sub_req = {
                 {"op", tool_name == "validate_workflow" ? "parse_workflow" : "analyze_compatibility"},
@@ -1008,7 +633,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             };
             OrderedJson out = OrderedJson::parse(dispatch_authoring_json_request(sub_req.dump(), baas_cpp_commit_));
             const bool is_err = !out.value("ok", false);
-            return jsonrpc_result(id, wrap_tool_result(std::move(out), is_err)).dump();
+            return tool_reply(id, std::move(out), is_err);
         }
 
         if (tool_name == "get_contextual_schema") {
@@ -1018,23 +643,15 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             if (raw_json.empty() && !draft_id.empty()) {
                 const auto snap = draft_store_.get_draft(draft_id);
                 if (!snap.has_value()) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", {{"code", "DRAFT_NOT_FOUND"}, {"message", "Unknown draft_id"}}}}, true)).dump();
+                    return tool_error_code(id, "DRAFT_NOT_FOUND", "Unknown draft_id");
                 }
                 raw_json = snap->raw_json;
             } else if (raw_json.empty() && !rel.empty()) {
-                ResolvedWorkspacePath resolved;
-                WorkflowErrors path_err;
-                if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                const auto wf_read = read_workspace_workflow(path_policy_, id, rel);
+                if (!wf_read.ok) {
+                    return wf_read.error_reply;
                 }
-                const auto rd = atomic_read_regular_file(resolved.target_path);
-                if (!rd.ok) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
-                }
-                raw_json = rd.bytes;
+                raw_json = wf_read.file.bytes;
             }
             SchemaQueryOptions query;
             query.target = str_arg(args, "target", "workflow");
@@ -1044,11 +661,11 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             if (args.contains("partial_input") && args["partial_input"].is_object()) {
                 query.partial_input = args["partial_input"];
             }
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"resource_identity", workflow_resources().identity},
                 {"schema", build_contextual_schema(query)},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "list_rules" || tool_name == "describe_rule") {
@@ -1056,7 +673,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             sub_req["op"] = tool_name;
             OrderedJson out = OrderedJson::parse(dispatch_authoring_json_request(sub_req.dump(), baas_cpp_commit_));
             const bool is_err = !out.value("ok", false);
-            return jsonrpc_result(id, wrap_tool_result(std::move(out), is_err)).dump();
+            return tool_reply(id, std::move(out), is_err);
         }
 
         if (tool_name == "create_workflow") {
@@ -1067,8 +684,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             ResolvedWorkspacePath resolved;
             WorkflowErrors path_err;
             if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                return tool_error_diag(id, path_err);
             }
 
             const WorkflowParseOptions opts{
@@ -1078,22 +694,20 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             };
             const EditableWorkflow wf = EditableWorkflow::create_minimal(start_st, opts);
             if (wf.model().has_errors()) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(wf.model().Errors.front())}}, true)).dump();
+                return tool_error_diag(id, wf.model().Errors.front());
             }
 
             const auto wr = atomic_write_regular_file(resolved.target_path, wf.raw_json(), overwrite);
             if (!wr.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+                return tool_error_code(id, wr.error_code, wr.message);
             }
             report_change(tool_name, resolved.normalized_relative, wr.sha256);
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"relative_path", resolved.normalized_relative},
                 {"sha256", wr.sha256},
                 {"raw_json", wf.raw_json()},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "open_draft") {
@@ -1101,10 +715,9 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             DraftSnapshot snap;
             WorkflowErrors err;
             if (!draft_store_.open_from_file(rel, server, language, snap, err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(err)}}, true)).dump();
+                return tool_error_diag(id, err);
             }
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"draft_id", snap.draft_id},
                 {"relative_path", snap.relative_path},
@@ -1112,22 +725,22 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 {"source_sha256", snap.source_sha256},
                 {"draft_sha256", snap.draft_sha256},
                 {"commit_eligible", snap.commit_eligible},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "apply_draft_operations") {
             const std::string draft_id = str_arg(args, "draft_id");
             if (!args.contains("operations")) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", "MISSING_OPERATIONS"}, {"message", "Missing 'operations' array."}}}}, true)).dump();
+                return tool_error_code(id, "MISSING_OPERATIONS", "Missing 'operations' array.");
             }
             OperationBatch batch;
             std::vector<WorkflowErrors> dec_errs;
             if (!decode_operation_batch(args["operations"], batch, dec_errs)) {
-                OrderedJson errs = OrderedJson::array();
-                for (const auto& e : dec_errs) errs.push_back(serialize_workflow_diagnostic(e));
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+                return tool_reply(
+                        id,
+                        {{"ok", false}, {"applied", false}, {"errors", serialize_diagnostics(dec_errs)}},
+                        true
+                );
             }
             std::optional<std::uint64_t> expected_rev;
             if (args.contains("expected_revision") && args["expected_revision"].is_number_unsigned()) {
@@ -1137,7 +750,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             const auto res = draft_store_.apply_operations(draft_id, batch, preview_only, expected_rev);
             OrderedJson out = serialize_batch_result(res);
             out["draft_id"] = draft_id;
-            return jsonrpc_result(id, wrap_tool_result(std::move(out), res.has_errors)).dump();
+            return tool_reply(id, std::move(out), res.has_errors);
         }
 
         if (tool_name == "commit_draft") {
@@ -1148,54 +761,47 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
 
             const auto commit_res = committer_.commit_draft(draft_id, target_rel, overwrite, expected_sha);
             if (!commit_res.committed) {
-                OrderedJson errs = OrderedJson::array();
-                for (const auto& e : commit_res.errors) errs.push_back(serialize_workflow_diagnostic(e));
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"committed", false}, {"errors", std::move(errs)}}, true)).dump();
+                return tool_reply(
+                        id,
+                        {
+                            {"ok", false},
+                            {"committed", false},
+                            {"errors", serialize_diagnostics(commit_res.errors)},
+                        },
+                        true
+                );
             }
             report_change(tool_name, commit_res.relative_path, commit_res.sha256);
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"committed", true},
                 {"draft_id", draft_id},
                 {"relative_path", commit_res.relative_path},
                 {"sha256", commit_res.sha256},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "apply_file_operations") {
-            const std::string rel = str_arg(args, "relative_path");
             const std::string expected_sha = str_arg(args, "expected_sha256");
             const bool preview_only = bool_arg(args, "preview_only", false);
-            ResolvedWorkspacePath resolved;
-            WorkflowErrors path_err;
-            if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+            const auto wf_read = read_workspace_workflow(path_policy_, id, str_arg(args, "relative_path"));
+            if (!wf_read.ok) {
+                return wf_read.error_reply;
             }
-            const auto rd = atomic_read_regular_file(resolved.target_path);
-            if (!rd.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
-            }
-            if (!expected_sha.empty() && rd.sha256 != expected_sha) {
-                return jsonrpc_result(id, wrap_tool_result({
-                    {"ok", false},
-                    {"applied", false},
-                    {"error", {{"code", "REVISION_CONFLICT"}, {"message", "File SHA-256 mismatch."}}},
-                }, true)).dump();
+            if (!expected_sha.empty() && wf_read.file.sha256 != expected_sha) {
+                return tool_error_applied(id, "REVISION_CONFLICT", "File SHA-256 mismatch.");
             }
             if (!args.contains("operations")) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", "MISSING_OPERATIONS"}, {"message", "Missing 'operations'."}}}}, true)).dump();
+                return tool_error_code(id, "MISSING_OPERATIONS", "Missing 'operations'.");
             }
             OperationBatch batch;
             std::vector<WorkflowErrors> dec_errs;
             if (!decode_operation_batch(args["operations"], batch, dec_errs)) {
-                OrderedJson errs = OrderedJson::array();
-                for (const auto& e : dec_errs) errs.push_back(serialize_workflow_diagnostic(e));
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+                return tool_reply(
+                        id,
+                        {{"ok", false}, {"applied", false}, {"errors", serialize_diagnostics(dec_errs)}},
+                        true
+                );
             }
 
             const WorkflowParseOptions opts{
@@ -1204,29 +810,34 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
                 .error_mode = WorkflowParseErrorMode::ALL,
             };
             std::vector<WorkflowErrors> init_errs;
-            auto editable = EditableWorkflow::from_json_bytes(rd.bytes, opts, 0, init_errs);
+            auto editable = EditableWorkflow::from_json_bytes(wf_read.file.bytes, opts, 0, init_errs);
             if (!editable.has_value()) {
-                OrderedJson errs = OrderedJson::array();
-                for (const auto& e : init_errs) errs.push_back(serialize_workflow_diagnostic(e));
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"applied", false}, {"errors", std::move(errs)}}, true)).dump();
+                return tool_reply(
+                        id,
+                        {{"ok", false}, {"applied", false}, {"errors", serialize_diagnostics(init_errs)}},
+                        true
+                );
             }
 
             const auto exec_res = execute_operation_batch(*editable, batch, preview_only);
             if (exec_res.has_errors) {
-                return jsonrpc_result(id, wrap_tool_result(serialize_batch_result(exec_res), true)).dump();
+                return tool_reply(id, serialize_batch_result(exec_res), true);
             }
             if (!preview_only) {
-                const auto wr = atomic_write_regular_file(resolved.target_path, exec_res.raw_json, true, rd.sha256);
+                const auto wr = atomic_write_regular_file(
+                        wf_read.resolved.target_path,
+                        exec_res.raw_json,
+                        true,
+                        wf_read.file.sha256
+                );
                 if (!wr.ok) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"applied", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+                    return tool_error_applied(id, wr.error_code, wr.message);
                 }
-                report_change(tool_name, resolved.normalized_relative, wr.sha256);
+                report_change(tool_name, wf_read.resolved.normalized_relative, wr.sha256);
             }
             OrderedJson out = serialize_batch_result(exec_res);
-            out["relative_path"] = resolved.normalized_relative;
-            return jsonrpc_result(id, wrap_tool_result(std::move(out), false)).dump();
+            out["relative_path"] = wf_read.resolved.normalized_relative;
+            return tool_ok(id, std::move(out));
         }
 
         if (tool_name == "rename_workflow") {
@@ -1238,50 +849,46 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             WorkflowErrors path_err;
             if (!path_policy_.resolve_json_path(src_rel, src_res, path_err) ||
                 !path_policy_.resolve_json_path(dst_rel, dst_res, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                return tool_error_diag(id, path_err);
             }
             const auto rn = atomic_rename_regular_file(src_res.target_path, dst_res.target_path, overwrite);
             if (!rn.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", rn.error_code}, {"message", rn.message}}}}, true)).dump();
+                return tool_error_code(id, rn.error_code, rn.message);
             }
             report_change(tool_name, dst_res.normalized_relative, rn.sha256, src_res.normalized_relative);
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"source_relative_path", src_res.normalized_relative},
                 {"target_relative_path", dst_res.normalized_relative},
                 {"sha256", rn.sha256},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "delete_workflow") {
             const std::string rel = str_arg(args, "relative_path");
-            const bool confirm_del = bool_arg(args, "confirm_delete", false);
-            if (!confirm_del) {
-                return jsonrpc_result(id, wrap_tool_result({
-                    {"ok", false},
-                    {"error", {{"code", "CONFIRM_DELETE_REQUIRED"}, {"message", "delete_workflow requires confirm_delete=true."}}},
-                }, true)).dump();
+            if (!bool_arg(args, "confirm_delete", false)) {
+                return tool_error_code(
+                        id,
+                        "CONFIRM_DELETE_REQUIRED",
+                        "delete_workflow requires confirm_delete=true."
+                );
             }
             ResolvedWorkspacePath resolved;
             WorkflowErrors path_err;
             if (!path_policy_.resolve_json_path(rel, resolved, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                return tool_error_diag(id, path_err);
             }
             const auto del = atomic_delete_regular_file(resolved.target_path, str_arg(args, "expected_sha256"));
             if (!del.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", del.error_code}, {"message", del.message}}}}, true)).dump();
+                return tool_error_code(id, del.error_code, del.message);
             }
             report_change(tool_name, resolved.normalized_relative, del.sha256);
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"deleted", true},
                 {"relative_path", resolved.normalized_relative},
                 {"deleted_sha256", del.sha256},
-            }, false)).dump();
+            });
         }
 
         if (tool_name == "export_workflow") {
@@ -1290,8 +897,7 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             ResolvedWorkspacePath dst_res;
             WorkflowErrors path_err;
             if (!path_policy_.resolve_json_path(dst_rel, dst_res, path_err)) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                return tool_error_diag(id, path_err);
             }
 
             std::string raw_payload;
@@ -1300,27 +906,17 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             if (!draft_id.empty()) {
                 const auto snap = draft_store_.get_draft(draft_id);
                 if (!snap.has_value()) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", {{"code", "DRAFT_NOT_FOUND"}, {"message", "Unknown draft_id."}}}}, true)).dump();
+                    return tool_error_code(id, "DRAFT_NOT_FOUND", "Unknown draft_id.");
                 }
                 raw_payload = snap->raw_json;
             } else if (!src_rel.empty()) {
-                ResolvedWorkspacePath src_res;
-                if (!path_policy_.resolve_json_path(src_rel, src_res, path_err)) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", serialize_workflow_diagnostic(path_err)}}, true)).dump();
+                const auto wf_read = read_workspace_workflow(path_policy_, id, src_rel);
+                if (!wf_read.ok) {
+                    return wf_read.error_reply;
                 }
-                const auto rd = atomic_read_regular_file(src_res.target_path);
-                if (!rd.ok) {
-                    return jsonrpc_result(id, wrap_tool_result(
-                            {{"ok", false}, {"error", {{"code", rd.error_code}, {"message", rd.message}}}}, true)).dump();
-                }
-                raw_payload = rd.bytes;
+                raw_payload = wf_read.file.bytes;
             } else {
-                return jsonrpc_result(id, wrap_tool_result({
-                    {"ok", false},
-                    {"error", {{"code", "MISSING_SOURCE"}, {"message", "Provide draft_id or source_relative_path."}}},
-                }, true)).dump();
+                return tool_error_code(id, "MISSING_SOURCE", "Provide draft_id or source_relative_path.");
             }
 
             const WorkflowParseOptions opts{
@@ -1330,43 +926,35 @@ std::optional<std::string> McpWorkspaceSession::handle_jsonrpc_line(const std::s
             };
             const WorkflowModel checked = parse_workflow(raw_payload, opts);
             if (checked.has_errors()) {
-                OrderedJson errs = OrderedJson::array();
-                for (const auto& d : checked.Errors) {
-                    if (d.severity == DiagnosticSeverity::ERROR_DIAGNOSTIC) {
-                        errs.push_back(serialize_workflow_diagnostic(d));
-                    }
-                }
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"exported", false}, {"errors", std::move(errs)}}, true)).dump();
+                return tool_reply(
+                        id,
+                        {
+                            {"ok", false},
+                            {"exported", false},
+                            {"errors", serialize_diagnostics(checked.Errors, true)},
+                        },
+                        true
+                );
             }
 
             const auto wr = atomic_write_regular_file(dst_res.target_path, raw_payload, overwrite);
             if (!wr.ok) {
-                return jsonrpc_result(id, wrap_tool_result(
-                        {{"ok", false}, {"error", {{"code", wr.error_code}, {"message", wr.message}}}}, true)).dump();
+                return tool_error_code(id, wr.error_code, wr.message);
             }
             report_change(tool_name, dst_res.normalized_relative, wr.sha256);
-            return jsonrpc_result(id, wrap_tool_result({
+            return tool_ok(id, {
                 {"ok", true},
                 {"exported", true},
                 {"target_relative_path", dst_res.normalized_relative},
                 {"sha256", wr.sha256},
                 {"resource_identity", workflow_resources().identity},
-            }, false)).dump();
+            });
         }
 
         return jsonrpc_error(id, -32601, "Unknown MCP tool: " + tool_name).dump();
     }
 
     return jsonrpc_error(id, -32601, "Method not found: " + method).dump();
-}
-
-int report_mcp_failure(const std::string& message)
-{
-    // parse_cli can fail before the transport is constructed.
-    McpDiagnostics diagnostics;
-    diagnostics.try_write(message);
-    return 1;
 }
 
 int run_auto_fight_mcp_server(
@@ -1463,180 +1051,25 @@ int run_auto_fight_mcp_server(
             session->enable_workspace_events();
         }
         if (opts.transport == "stdio") {
-#ifdef _WIN32
-            (void)_setmode(_fileno(stdin), _O_BINARY);
-            (void)_setmode(_fileno(stdout), _O_BINARY);
-#endif
-            BAAS_LOG_INFO(kLog, "mcp.started", "transport", "stdio", "workspace", workspace_utf8);
-            if (!legacy && !suppress_diagnostics) {
-                diagnostics.try_write_json(session->status_json("stdio", ""));
-            }
-            McpStdioLineReader reader(host.control_token());
-            std::string line;
-            while (reader.next_line(line)) {
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                if (line.empty()) {
-                    continue;
-                }
-                const auto resp = session->handle_jsonrpc_line(line);
-                const std::string event = session->take_workspace_event();
-                if (!event.empty()) {
-                    BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
-                    if (!suppress_diagnostics) {
-                        diagnostics.try_write_json(event);
-                    }
-                }
-                if (resp.has_value()) {
-                    std::cout << *resp << '\n';
-                    if (!std::cout.flush()) {
-                        // The peer cannot receive responses. Do not execute buffered mutations.
-                        return 1;
-                    }
-                }
-            }
-            BAAS_LOG_INFO(kLog, "mcp.stopped", "transport", "stdio");
-            return 0;
+            return run_mcp_stdio_transport(
+                    *session,
+                    host,
+                    diagnostics,
+                    workspace_utf8,
+                    legacy,
+                    suppress_diagnostics
+            );
         }
-
-        int bound_port = opts.port;
-        httplib::Server svr;
-        std::mutex session_mutex;
-        std::string endpoint;
-
-        svr.Get("/healthz", [&](const httplib::Request& req, httplib::Response& res) {
-            if (!local_http_request(req, bound_port)) {
-                res.status = 403;
-                return;
-            }
-            res.set_content("{\"ok\":true}", "application/json; charset=utf-8");
-        });
-
-        if (!legacy && !token.empty()) {
-            svr.Get("/status", [&](const httplib::Request& req, httplib::Response& res) {
-                if (!local_http_request(req, bound_port)) {
-                    res.status = 403;
-                    return;
-                }
-                if (!authenticated_request(req, token)) {
-                    res.status = 401;
-                    return;
-                }
-                std::lock_guard lock(session_mutex);
-                res.set_content(session->status_json("http", endpoint), "application/json");
-            });
-        }
-
-        svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
-            if (!local_http_request(req, bound_port)) {
-                res.status = 403;
-                return;
-            }
-            if (!authenticated_request(req, token)) {
-                res.status = 401;
-                return;
-            }
-            if (req.body.size() > MAX_WORKFLOW_FILE_BYTES * 2) {
-                res.status = 413;
-                res.set_content("{\"error\":\"Payload too large\"}", "application/json; charset=utf-8");
-                return;
-            }
-
-            std::optional<std::string> reply;
-            std::string event;
-            {
-                std::lock_guard<std::mutex> lock(session_mutex);
-                reply = session->handle_jsonrpc_line(req.body);
-                event = session->take_workspace_event();
-            }
-            if (!event.empty()) {
-                BAAS_LOG_INFO(kLog, "mcp.workspace_changed", "event", event);
-                if (!suppress_diagnostics) {
-                    diagnostics.try_write_json(event);
-                }
-            }
-            if (!reply.has_value()) {
-                res.status = 202;
-                return;
-            }
-            res.status = 200;
-            res.set_content(*reply, "application/json; charset=utf-8");
-        });
-
-        const std::string bind_host = opts.host == "localhost" ? "127.0.0.1" :
-                                      opts.host == "[::1]" ? "::1" : opts.host;
-        if (opts.port == 0) {
-            bound_port = svr.bind_to_any_port(bind_host);
-            if (bound_port <= 0) {
-                diagnostics.try_write("Failed to bind loopback MCP HTTP server on " + bind_host);
-                return 1;
-            }
-        } else {
-            if (!svr.bind_to_port(bind_host, opts.port)) {
-                diagnostics.try_write(
-                        "Failed to bind loopback MCP HTTP server on " + bind_host + ":" +
-                        std::to_string(opts.port)
-                );
-                return 1;
-            }
-        }
-
-        const auto display_host = bind_host == "::1" ? "[::1]" : bind_host;
-        endpoint = "http://" + display_host + ":" + std::to_string(bound_port) + "/mcp";
-        // Serialize the workspace before announcing a usable HTTP endpoint.
-        const std::string startup = legacy ? std::string{} : session->status_json("http", endpoint);
-
-        bool supervised = false;
-        std::jthread watcher([&](std::stop_token cancelled) {
-            try {
-                svr.wait_until_ready();
-                if (!svr.is_running()) {
-                    return;
-                }
-                // Ephemeral ports (--port 0) must announce MCP_HTTP_LISTENING so the host can
-                // discover the bound port; fixed ports honor --log-mode file/null suppression.
-                const bool emit_listening = (!suppress_diagnostics) || (opts.port == 0);
-                if (emit_listening && !diagnostics.try_write("MCP_HTTP_LISTENING " + endpoint) &&
-                    opts.port == 0) {
-                    svr.stop();
-                    return;
-                }
-                BAAS_LOG_INFO(
-                        kLog,
-                        "mcp.started",
-                        "transport",
-                        "http",
-                        "endpoint",
-                        endpoint,
-                        "workspace",
-                        workspace_utf8
-                );
-                if (!suppress_diagnostics) {
-                    diagnostics.try_write_json(startup);
-                }
-
-                const auto control_token = host.control_token();
-                const std::stop_callback stop_cb(cancelled, [control_token]() {
-                    control_token->request_cancel("server_exit");
-                });
-                control_token->wait_until_cancelled();
-                if (!cancelled.stop_requested()) {
-                    supervised = true;
-                }
-            } catch (...) {
-                // An unmonitored endpoint must not survive its controller.
-            }
-            if (!cancelled.stop_requested()) {
-                svr.stop();
-            }
-        });
-        const bool ok = svr.listen_after_bind();
-        svr.decommission();
-        watcher.request_stop();
-        watcher.join();
-        BAAS_LOG_INFO(kLog, "mcp.stopped", "transport", "http");
-        return ok && supervised ? 0 : 1;
+        return run_mcp_http_transport(
+                *session,
+                host,
+                diagnostics,
+                opts,
+                token,
+                workspace_utf8,
+                legacy,
+                suppress_diagnostics
+        );
     } catch (const std::exception& error) {
         diagnostics.try_write(error.what());
         return 1;
