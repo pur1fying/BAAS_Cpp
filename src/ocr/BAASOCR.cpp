@@ -1,22 +1,20 @@
 #include "ocr/BAASOCR.h"
 
-#include "utils/BAASImageUtil.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <exception>
 #include <filesystem>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <utility>
 
+#include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
 #include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
+#include "utils/BAASImageUtil.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -49,6 +47,11 @@ bool is_utf8_continuation(unsigned char byte) noexcept
 
 } // namespace
 
+BAASOCR::BAASOCR()
+    : ort_shutdown_guard_(register_ort_shutdown_hook([this]() { shutdown(); }))
+{
+}
+
 BAASOCR& BAASOCR::shared()
 {
     static BAASOCR instance;
@@ -57,6 +60,7 @@ BAASOCR& BAASOCR::shared()
 
 BAASOCR::~BAASOCR()
 {
+    ort_shutdown_guard_.reset();
     shutdown();
 }
 
@@ -64,7 +68,6 @@ void BAASOCR::shutdown()
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     release_all_locked();
-    disable_thread_pool_locked();
     runtime_settings_.reset();
 }
 
@@ -74,38 +77,30 @@ void BAASOCR::set_runtime_settings(const BAASOcrRuntimeSettings& settings)
     runtime_settings_ = settings;
 }
 
-void BAASOCR::enable_thread_pool(unsigned int thread_count)
+BAASOcrInitDefaults BAASOCR::resolved_init_defaults_locked() const
 {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (pool_ != nullptr) {
-        pool_->shutdown();
-        pool_.reset();
+    BAASOcrInitDefaults defaults;
+    if (runtime_settings_.has_value()) {
+        if (runtime_settings_->loaded_from_file) {
+            defaults.gpu_id = runtime_settings_->gpu_id;
+            defaults.num_thread = runtime_settings_->num_thread;
+            defaults.enable_cpu_memory_arena = runtime_settings_->enable_cpu_memory_arena;
+        }
+        return defaults;
     }
-    const int worker_count = thread_count > 0 ? static_cast<int>(thread_count) : 1;
-    pool_ = std::make_unique<ThreadPool>(worker_count);
-    pool_->init();
-    thread_pool_enabled_ = true;
-}
-
-void BAASOCR::disable_thread_pool()
-{
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    disable_thread_pool_locked();
-}
-
-void BAASOCR::disable_thread_pool_locked()
-{
-    thread_pool_enabled_ = false;
-    if (pool_ != nullptr) {
-        pool_->shutdown();
-        pool_.reset();
+    const BAASOcrRuntimeSettings loaded = BAASOcrRuntimeSettings::load_or_default(runtime_paths());
+    if (loaded.loaded_from_file) {
+        defaults.gpu_id = loaded.gpu_id;
+        defaults.num_thread = loaded.num_thread;
+        defaults.enable_cpu_memory_arena = loaded.enable_cpu_memory_arena;
     }
+    return defaults;
 }
 
-bool BAASOCR::is_thread_pool_enabled() const
+BAASOcrInitDefaults BAASOCR::resolved_init_defaults() const
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    return thread_pool_enabled_ && pool_ != nullptr;
+    return resolved_init_defaults_locked();
 }
 
 void BAASOCR::update_valid_languages()
@@ -142,6 +137,20 @@ bool BAASOCR::det_model_loaded(const std::string& language) const
         return false;
     }
     return it->second->is_db_net_loaded();
+}
+
+bool BAASOCR::any_degraded_to_cpu(std::string& reason_out) const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& [lang, ocr_lite] : ocr_map_) {
+        (void)lang;
+        if (ocr_lite != nullptr && ocr_lite->degraded_to_cpu()) {
+            reason_out = ocr_lite->degraded_reason();
+            return true;
+        }
+    }
+    reason_out.clear();
+    return false;
 }
 
 int BAASOCR::init_single_locked(
@@ -184,7 +193,7 @@ int BAASOCR::init_single_locked(
             dict,
             "gpu_id",
             gpu_id,
-            "num_thread",
+            "pool_request",
             num_thread,
             "cpu_arena",
             enable_cpu_memory_arena
@@ -193,8 +202,14 @@ int BAASOCR::init_single_locked(
     std::shared_ptr<DbNet> db_net;
     if (!det.empty()) {
         const std::filesystem::path det_full = BAAS_OCR_MODEL_DIR / det;
+        const std::string det_cache_key = DbNet::model_cache_key(
+                det_full,
+                gpu_id,
+                num_thread,
+                enable_cpu_memory_arena
+        );
         // Register and configure DbNet lazily; the ONNX session loads on first detection call.
-        auto [cached_db, db_created] = db_cache_.get_or_create(path_to_utf8(det_full), [&]() {
+        auto [cached_db, db_created] = db_cache_.get_or_create(det_cache_key, [&]() {
             auto net = std::make_shared<DbNet>();
             net->configure(det_full, gpu_id, num_thread, enable_cpu_memory_arena);
             return net;
@@ -216,9 +231,15 @@ int BAASOCR::init_single_locked(
 
     const std::filesystem::path rec_full = BAAS_OCR_MODEL_DIR / rec;
     const std::filesystem::path dict_full = BAAS_OCR_MODEL_DIR / dict;
-    const std::string rec_joined = CrnnNet::model_key_joined_path(rec_full, dict_full);
+    const std::string rec_cache_key = CrnnNet::model_cache_key(
+            rec_full,
+            dict_full,
+            gpu_id,
+            num_thread,
+            enable_cpu_memory_arena
+    );
 
-    auto [crnn_net, crnn_created] = crnn_cache_.get_or_create(rec_joined, [&]() {
+    auto [crnn_net, crnn_created] = crnn_cache_.get_or_create(rec_cache_key, [&]() {
         auto net = std::make_shared<CrnnNet>();
         net->configure(rec_full, dict_full, gpu_id, num_thread, enable_cpu_memory_arena);
         return net;
@@ -254,9 +275,7 @@ std::vector<int> BAASOCR::init(
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (!gpu_id.has_value() || !num_thread.has_value() || !enable_cpu_memory_arena.has_value()) {
-        const BAASOcrRuntimeSettings defaults = runtime_settings_.has_value()
-                ? *runtime_settings_
-                : BAASOcrRuntimeSettings::load_or_default(runtime_paths());
+        const BAASOcrInitDefaults defaults = resolved_init_defaults_locked();
         if (!gpu_id.has_value()) {
             gpu_id = defaults.gpu_id;
         }
@@ -288,34 +307,8 @@ std::vector<int> BAASOCR::init(
     }
 
     try {
-        if (thread_pool_enabled_ && pool_ != nullptr) {
-            std::vector<std::future<void>> tasks;
-            tasks.reserve(pending.crnn_nets.size());
-            for (const auto& net : pending.crnn_nets) {
-                std::weak_ptr<CrnnNet> weak_net = net;
-                tasks.push_back(pool_->submit([weak_net]() {
-                    if (auto locked = weak_net.lock()) {
-                        locked->initModel();
-                    }
-                }));
-            }
-            std::exception_ptr first_error;
-            for (auto& task : tasks) {
-                try {
-                    task.get();
-                } catch (...) {
-                    if (!first_error) {
-                        first_error = std::current_exception();
-                    }
-                }
-            }
-            if (first_error) {
-                std::rethrow_exception(first_error);
-            }
-        } else {
-            for (const auto& net : pending.crnn_nets) {
-                net->initModel();
-            }
+        for (const auto& net : pending.crnn_nets) {
+            net->initModel();
         }
     } catch (...) {
         for (const auto& lang : newly_added_languages) {
@@ -376,6 +369,7 @@ void BAASOCR::release_all_locked()
 {
     BAAS_LOG_INFO(kLog, "ocr.release_all", "count", ocr_map_.size());
     for (auto& [lang, ocr_lite] : ocr_map_) {
+        (void)lang;
         if (ocr_lite != nullptr) {
             ocr_lite->release_nets();
         }
@@ -401,7 +395,7 @@ void BAASOCR::get_text_boxes(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     res->second->get_text_boxes(img, result);
 }
@@ -417,7 +411,7 @@ void BAASOCR::ocr(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
@@ -428,7 +422,6 @@ void BAASOCR::ocr(
         BAAS_LOG_DEBUG(kLog, "ocr.candidates", "lang", language, "candidates", temp);
     }
 
-    ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
     result = res->second->detect(
             img,
             res->second->padding,
@@ -436,10 +429,7 @@ void BAASOCR::ocr(
             res->second->boxScoreThresh,
             res->second->boxThresh,
             res->second->unClipRatio,
-            res->second->doAngle,
-            res->second->mostAngle,
-            unique_candidates,
-            active_pool
+            unique_candidates
     );
 }
 
@@ -455,7 +445,7 @@ void BAASOCR::ocr_for_single_line(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
@@ -465,8 +455,7 @@ void BAASOCR::ocr_for_single_line(
         BAAS_LOG_DEBUG(kLog, "ocr.candidates", "lang", language, "candidates", temp);
     }
 
-    ThreadPool* active_pool = thread_pool_enabled_ ? pool_.get() : nullptr;
-    res->second->ocr_for_single_line(img, result, unique_candidates, active_pool);
+    res->second->ocr_for_single_line(img, result, unique_candidates);
     if (!log_content.empty()) {
         BAAS_LOG_INFO(
                 kLog,

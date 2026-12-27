@@ -24,12 +24,6 @@ struct TextBox {
     float score = 0.0f;
 };
 
-struct Angle {
-    int index = -1;
-    float score = 0.0f;
-    double time = 0.0;
-};
-
 struct TextLine {
     std::string text;
     std::vector<float> charScores;

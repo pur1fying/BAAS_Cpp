@@ -348,14 +348,43 @@ public:
 };
 
 class BAASScrcpyClient {
+private:
+    struct PassKey {
+        explicit PassKey() = default;
+    };
+
 public:
+    BAASScrcpyClient(
+            PassKey,
+            BAASConnection* connection
+    );
+
+    BAASScrcpyClient(
+            PassKey,
+            BAASSocket_t video_socket,
+            BAASSocket_t control_socket,
+            std::string serial
+    );
+
     static std::shared_ptr<BAASScrcpyClient> get_client(BAASConnection* connection);
+
+    // Attach to an already-connected video socket (for externally managed tunnels and unit tests).
+    static std::shared_ptr<BAASScrcpyClient> create_for_socket(
+            BAASSocket_t video_socket,
+            BAASSocket_t control_socket = INVALID_SOCKET,
+            const std::string& serial = "loopback"
+    );
 
     static void try_release_client(std::shared_ptr<BAASScrcpyClient>& client);
 
     ~BAASScrcpyClient();
 
+    BAASScrcpyClient(const BAASScrcpyClient&) = delete;
+    BAASScrcpyClient& operator=(const BAASScrcpyClient&) = delete;
+
     bool start();
+
+    bool start_from_connected_socket();
 
     bool stop();
 
@@ -429,8 +458,6 @@ public:
     [[nodiscard]] bool get_alive();
 
 private:
-    explicit BAASScrcpyClient(BAASConnection* connection);
-
     bool ffmpeg_init();
 
     bool ffmpeg_release_resource() noexcept;
@@ -450,8 +477,14 @@ private:
 
     void control_socket_send(const std::string& msg);
 
+    void control_socket_send_locked(const std::string& msg);
+
+    static constexpr std::size_t kRecvPayloadCap = 1U << 16U;
+    static constexpr std::size_t kMaxClipboardBytes = 1U << 20U;
+    static constexpr int kClipboardRecvTimeoutMs = 1000;
+
     static std::mutex clients_mutex;
-    static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;
+    static std::map<std::string, std::weak_ptr<BAASScrcpyClient>> clients;
 
     FramePool frame_pool_{4};
     std::shared_ptr<const cv::Mat> latest_frame_owner_;
@@ -459,6 +492,8 @@ private:
     std::condition_variable frame_cv_;
     long long last_frame_arrive_time = LLONG_MIN;
     std::atomic<bool> alive{false};
+    std::atomic<bool> stopping_{false};
+    std::mutex lifecycle_mutex_;
 
     int maxWidth = 0;
     int maxFPS = 0;
@@ -470,13 +505,16 @@ private:
 
     BAASSocket_t videoSocket = INVALID_SOCKET;
     BAASSocket_t controlSocket = INVALID_SOCKET;
+    std::mutex video_socket_mutex_;
     std::mutex control_socket_mutex;
+    std::mutex control_fd_mutex_;
 
     BAASConnection* connection = nullptr;
     std::string client_serial_;
     std::unique_ptr<BAASAdbConnection> serverStream;
     std::unique_ptr<BAASAdbDevice> device;
-    std::vector<char> ret_buffer_ = std::vector<char>(1U << 16U, 0);
+    std::vector<char> ret_buffer_ =
+            std::vector<char>(kRecvPayloadCap + AV_INPUT_BUFFER_PADDING_SIZE, 0);
     std::thread screenshotThread;
 
     const AVCodec* codec = nullptr;

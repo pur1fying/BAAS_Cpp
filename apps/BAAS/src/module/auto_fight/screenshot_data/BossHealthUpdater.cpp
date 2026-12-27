@@ -1,5 +1,6 @@
 #include "module/auto_fight/screenshot_data/BossHealthUpdater.h"
 
+#include <charconv>
 #include <optional>
 #include <string>
 
@@ -11,6 +12,22 @@ BAAS_NAMESPACE_BEGIN
 namespace {
 
 const auto kLog = baas_get_logger("autofight.updater.boss_health");
+
+std::optional<long long> parse_non_negative_ll(const char* begin, const char* end) noexcept
+{
+    if (begin == nullptr || end == nullptr || begin >= end) {
+        return std::nullopt;
+    }
+    if (*begin < '0' || *begin > '9') {
+        return std::nullopt;
+    }
+    long long value = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end || value < 0) {
+        return std::nullopt;
+    }
+    return value;
+}
 
 } // namespace
 
@@ -80,36 +97,44 @@ std::string BossHealthUpdater::data_name() const
 
 std::optional<long long> BossHealthUpdater::_update_current_health(const ScreenshotFrame& frame) const
 {
+    if (frame.empty()) {
+        return std::nullopt;
+    }
     const cv::Mat cropped_image = frame.crop_native_from_1280(current_ocr_region);
-    TextLine ocr_result;
-    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
-    return std::stoll(ocr_result.text);
+    const TextLine ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
+    return parse_non_negative_ll(ocr_result.text.data(), ocr_result.text.data() + ocr_result.text.size());
 }
 
 std::optional<long long> BossHealthUpdater::_update_max_health(const ScreenshotFrame& frame) const
 {
+    if (frame.empty()) {
+        return std::nullopt;
+    }
     const cv::Mat cropped_image = frame.crop_native_from_1280(max_ocr_region);
-    TextLine ocr_result;
-    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
-    return std::stoll(ocr_result.text);
+    const TextLine ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789");
+    return parse_non_negative_ll(ocr_result.text.data(), ocr_result.text.data() + ocr_result.text.size());
 }
 
 void BossHealthUpdater::_update_all(const ScreenshotFrame& frame, BossHealthUpdateResult& out) const
 {
     out.update_current = true;
     out.update_max = true;
-    const cv::Mat cropped_image = frame.crop_native_from_1280(ocr_region);
-    TextLine ocr_result;
-    ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789/");
-    const std::string& text = ocr_result.text;
-    const auto p = text.find('/');
-    if (p == std::string::npos) {
+    if (frame.empty()) {
         out.current_health = std::nullopt;
         out.max_health = std::nullopt;
-    } else {
-        out.current_health = std::stoll(text.substr(0, p));
-        out.max_health = std::stoll(text.substr(p + 1));
+        return;
     }
+    const cv::Mat cropped_image = frame.crop_native_from_1280(ocr_region);
+    const TextLine ocr_result = backend_.ocr_for_single_line(ocr_model_name, cropped_image, "0123456789/");
+    const std::string& text = ocr_result.text;
+    const auto p = text.find('/');
+    if (p == std::string::npos || text.find('/', p + 1) != std::string::npos) {
+        out.current_health = std::nullopt;
+        out.max_health = std::nullopt;
+        return;
+    }
+    out.current_health = parse_non_negative_ll(text.data(), text.data() + p);
+    out.max_health = parse_non_negative_ll(text.data() + p + 1, text.data() + text.size());
 }
 
 BAAS_NAMESPACE_END

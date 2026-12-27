@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
@@ -95,6 +97,13 @@ public:
 
     [[nodiscard]] bool is_loaded(const std::string& key) const;
 
+    [[nodiscard]] bool is_scope_loaded(const std::string& scope) const;
+
+    [[nodiscard]] bool is_scope_loaded(
+            const std::string& server,
+            const std::string& language
+    ) const;
+
     void keys(std::vector<std::string>& out) const;
 
     [[nodiscard]] bool resolve_key(
@@ -161,19 +170,23 @@ public:
     );
 
 private:
-    int load_from_json_root(
+    void load_shared_locked();
+
+    static int load_from_json_root(
             const std::string& key_prefix,
             const std::string& log_scope,
             const std::filesystem::path& base_dir,
-            const std::filesystem::path& json_path
+            const std::filesystem::path& json_path,
+            std::map<std::string, BAASImage>& staged_images
     );
-
-    static BAASImageResource* instance;
 
     BAASImageResource();
 
-    std::map<std::string, BAASImage> images;
+    std::map<std::string, BAASImage> images_;
+    std::unordered_set<std::string> loaded_scopes_;
 
+    // Lock order invariant: always acquire load_mutex_ before resource_mutex.
+    mutable std::mutex load_mutex_;
     mutable std::shared_mutex resource_mutex;
 };
 

@@ -56,9 +56,10 @@ void init_local_ocr(const std::string& project_dir, LocalOcrScopeGuard& ocr_guar
     init_path(resolved);
     ocr_guard.active = true;
     static_config = BAASStaticConfig::getStaticConfig();
-    BAASOCR::shared().set_runtime_settings(
-            BAASOcrRuntimeSettings::load_or_default(runtime_paths())
-    );
+    const auto settings = BAASOcrRuntimeSettings::load_or_default(runtime_paths());
+    if (settings.loaded_from_file) {
+        BAASOCR::shared().set_runtime_settings(settings);
+    }
     BAASOCR::shared().update_valid_languages();
 }
 

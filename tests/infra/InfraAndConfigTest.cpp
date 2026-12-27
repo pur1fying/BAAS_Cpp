@@ -10,6 +10,7 @@
 #error "BAASConfig headers must not transitively include spdlog!"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -20,19 +21,26 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+#include <opencv2/imgcodecs.hpp>
 
 #include "BAASExceptions.h"
 #include "BAASExternalIPC.h"
 #include "BAASGlobals.h"
+#include "BAASImageResource.h"
 #include "RuntimePaths.h"
 #include "ThreadPool.h"
 #include "log/BAASLogSystem.h"
 #include "log/BAASModuleLogger.h"
+#include "utils/BAASChronoUtil.h"
+#include "utils/BAASImageUtil.h"
 #include "utils/BAASRandomUtil.h"
 
 namespace {
@@ -627,6 +635,663 @@ void test_external_ipc_shm_roundtrip_and_error_safety()
     REQUIRE(ipc_failures.load() == 0, "Concurrent Shared_Memory operations must succeed without races");
 }
 
+void test_external_ipc_raii_no_truncate_and_pinning()
+{
+    static_assert(!std::is_copy_constructible_v<baas::shm_core>);
+    static_assert(!std::is_copy_assignable_v<baas::shm_core>);
+    static_assert(std::is_move_constructible_v<baas::shm_core>);
+    static_assert(std::is_move_assignable_v<baas::shm_core>);
+    static_assert(!std::is_copy_constructible_v<baas::ShmMappingHandle>);
+    static_assert(!std::is_copy_assignable_v<baas::ShmMappingHandle>);
+    static_assert(std::is_move_constructible_v<baas::ShmMappingHandle>);
+    static_assert(std::is_move_assignable_v<baas::ShmMappingHandle>);
+
+    const auto make_name = [](const std::string& tag) {
+        const std::string suffix =
+                tag + "_" + std::to_string(baas::BAASRandomUtil::genRandInt(10000, 999999));
+#ifdef _WIN32
+        return "baas_ipc_" + suffix;
+#else
+        return "/baas_ipc_" + suffix;
+#endif
+    };
+
+    // 1. Move-only RAII transfers ownership cleanly and double safe_release() is idempotent.
+    const std::string move_name = make_name("move");
+    std::vector<unsigned char> init_payload(256, 0x5A);
+    init_payload[0] = 0x11;
+    init_payload[255] = 0xEE;
+    {
+        baas::shm_core a(move_name, init_payload.size(), init_payload.data(), true);
+        REQUIRE(a.is_owner(), "Exclusive shm_core creator must be marked owner");
+        REQUIRE(a.get_data() != nullptr && a.size >= init_payload.size(), "Mapped buffer must be valid");
+
+        baas::shm_core b(std::move(a));
+        REQUIRE(a.get_data() == nullptr && a.size == 0 && !a.is_owner(), "Moved-from shm_core must be empty");
+        REQUIRE(b.is_owner() && b.get_data() != nullptr, "Move-constructed shm_core must own mapping");
+        REQUIRE(b.get_data()[0] == 0x11 && b.get_data()[255] == 0xEE, "Payload must survive move construction");
+
+        baas::shm_core c;
+        c = std::move(b);
+        REQUIRE(b.get_data() == nullptr && !b.is_owner(), "Move-assigned-from shm_core must be empty");
+        REQUIRE(c.is_owner() && c.get_data() != nullptr, "Move-assigned shm_core must own mapping");
+        REQUIRE(c.get_data()[0] == 0x11 && c.get_data()[255] == 0xEE, "Payload must survive move assignment");
+
+        // Double safe_release() + destructor must not double-close or double-unlink.
+        c.safe_release();
+        c.safe_release();
+        REQUIRE(!c.is_owner() && c.get_data() == nullptr && c.size == 0, "safe_release must clear shm_core");
+    }
+    REQUIRE(!shared_memory_exists(move_name.c_str()), "Segment must not exist after owner release");
+
+    // 2. Existing SHM must NEVER be truncated or claimed as created_by_self by a second opener.
+    const std::string exist_name = make_name("notrunc");
+    std::vector<unsigned char> large_payload(8192, 0x33);
+    large_payload[0] = 0xDE;
+    large_payload[8000] = 0xAD;
+    large_payload[8191] = 0xBE;
+    {
+        baas::shm_core owner(exist_name, large_payload.size(), large_payload.data(), true);
+        REQUIRE(owner.is_owner(), "First exclusive creator must own segment");
+        REQUIRE(owner.size >= 8192, "Owner mapping size must be >= 8192");
+
+        // Exclusive duplicate creation must fail without harming owner.
+        REQUIRE_THROWS(
+                baas::Shared_Memory_Error,
+                [&]() {
+                    baas::shm_core dup(exist_name, 4096, nullptr, true);
+                    (void)dup;
+                },
+                "exclusive open of existing shm"
+        );
+
+        // Non-exclusive open with smaller requested size must attach without truncating.
+        {
+            baas::shm_core peer(exist_name, 64, nullptr, false);
+            REQUIRE(!peer.is_owner(), "Attaching to existing SHM must NOT set created_by_self");
+            REQUIRE(peer.size >= 8192, "Attaching with smaller requested size must NOT truncate existing SHM");
+            REQUIRE(
+                    peer.get_data()[0] == 0xDE &&
+                    peer.get_data()[8000] == 0xAD &&
+                    peer.get_data()[8191] == 0xBE,
+                    "Existing SHM payload bytes must remain intact"
+            );
+        }
+
+        // Peer teardown must NOT unlink or corrupt the owner's active SHM.
+        REQUIRE(shared_memory_exists(exist_name.c_str()), "Owner SHM must remain alive after peer detaches");
+        REQUIRE(
+                owner.get_data()[0] == 0xDE &&
+                owner.get_data()[8000] == 0xAD &&
+                owner.get_data()[8191] == 0xBE,
+                "Owner SHM bytes must remain intact after peer detaches"
+        );
+    }
+    REQUIRE(!shared_memory_exists(exist_name.c_str()), "SHM must disappear once owner releases");
+
+    // 3. Shared_Memory::get_data_ptr() returns a lifetime-pinned shared_ptr (zero UAF after release).
+    const std::string pin_name = make_name("pin");
+    std::array<unsigned char, 128> pin_payload{};
+    for (std::size_t i = 0; i < pin_payload.size(); ++i) {
+        pin_payload[i] = static_cast<unsigned char>((i * 11 + 5) & 0xFF);
+    }
+    REQUIRE(
+            baas::Shared_Memory::get_shared_memory(pin_name, pin_payload.size(), pin_payload.data()) != nullptr,
+            "get_shared_memory must succeed for pinning test"
+    );
+    std::shared_ptr<unsigned char> pinned = baas::Shared_Memory::get_data_ptr(pin_name);
+    REQUIRE(pinned != nullptr, "get_data_ptr must return valid shared_ptr while registered");
+
+    REQUIRE(
+            baas::Shared_Memory::release_shared_memory(pin_name) == 0,
+            "release_shared_memory must remove registry entry"
+    );
+    REQUIRE(
+            baas::Shared_Memory::get_data_ptr(pin_name) == nullptr,
+            "get_data_ptr must return null after segment is removed from registry"
+    );
+    // Pinned view must remain safely readable with intact payload even after release_shared_memory().
+    for (std::size_t i = 0; i < pin_payload.size(); ++i) {
+        REQUIRE(
+                pinned.get()[i] == pin_payload[i],
+                "Pinned get_data_ptr buffer must remain readable until shared_ptr is released"
+        );
+    }
+    pinned.reset();
+    REQUIRE(
+            !shared_memory_exists(pin_name.c_str()),
+            "OS mapping must release once final pinned get_data_ptr handle drops"
+    );
+
+    // 4. Concurrent open/close contention on the same segment name must not race or crash.
+    const std::string race_name = make_name("race");
+    std::atomic<int> race_errors{0};
+    std::vector<std::thread> racers;
+    racers.reserve(6);
+    for (int t = 0; t < 6; ++t) {
+        racers.emplace_back([&, t]() {
+            for (int iter = 0; iter < 25; ++iter) {
+                try {
+                    baas::shm_core seg(race_name, 512, nullptr, false);
+                    if (seg.get_data() == nullptr || seg.size < 512) {
+                        race_errors.fetch_add(1);
+                    }
+                    seg.get_data()[t % 64] = static_cast<unsigned char>(iter & 0xFF);
+                } catch (const baas::Shared_Memory_Error&) {
+                    // Acceptable transient contention under rapid concurrent create/unlink cycles.
+                } catch (...) {
+                    race_errors.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& th : racers) {
+        th.join();
+    }
+    REQUIRE(race_errors.load() == 0, "Concurrent shm_core open/close must never corrupt or throw unexpected errors");
+    // 5. Embedded NUL in shared memory name must be rejected cleanly.
+    const std::string nul_name("baas_ipc_foo\0bar", 16);
+    REQUIRE_THROWS(
+            baas::Shared_Memory_Error,
+            [&]() {
+                baas::shm_core bad_nul(nul_name, 64, nullptr, true);
+                (void)bad_nul;
+            },
+            "shm_core with embedded NUL must throw Shared_Memory_Error"
+    );
+    REQUIRE(
+            baas::Shared_Memory::get_shared_memory(nul_name, 64, nullptr) == nullptr,
+            "Shared_Memory::get_shared_memory with embedded NUL must return nullptr"
+    );
+
+    // 6. Concurrent multi-segment set/get_shared_memory_data outside global lock.
+    constexpr int kSegCount = 8;
+    constexpr std::size_t kSegBytes = 4096;
+    std::vector<std::string> seg_names;
+    seg_names.reserve(kSegCount);
+    for (int s = 0; s < kSegCount; ++s) {
+        seg_names.push_back(make_name("mt_seg_" + std::to_string(s)));
+        REQUIRE(
+                baas::Shared_Memory::get_shared_memory(seg_names.back(), kSegBytes, nullptr) != nullptr,
+                "Failed to create multi-segment test SHM"
+        );
+    }
+    std::atomic<int> multi_seg_errors{0};
+    std::vector<std::thread> seg_workers;
+    seg_workers.reserve(kSegCount);
+    for (int s = 0; s < kSegCount; ++s) {
+        seg_workers.emplace_back([&, s]() {
+            std::vector<unsigned char> wbuf(kSegBytes);
+            std::vector<unsigned char> rbuf(kSegBytes);
+            for (int iter = 0; iter < 50; ++iter) {
+                const auto fill_val = static_cast<unsigned char>((s * 31 + iter * 7) & 0xFF);
+                std::fill(wbuf.begin(), wbuf.end(), fill_val);
+                if (baas::Shared_Memory::set_shared_memory_data(seg_names[static_cast<std::size_t>(s)], kSegBytes, wbuf.data()) != 0 ||
+                    baas::Shared_Memory::get_shared_memory_data(seg_names[static_cast<std::size_t>(s)], rbuf.data(), kSegBytes) != 0 ||
+                    rbuf != wbuf) {
+                    multi_seg_errors.fetch_add(1);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& th : seg_workers) {
+        th.join();
+    }
+    for (const auto& sname : seg_names) {
+        REQUIRE(
+                baas::Shared_Memory::release_shared_memory(sname) == 0,
+                "Failed to release multi-segment test SHM"
+        );
+    }
+    REQUIRE(multi_seg_errors.load() == 0, "Concurrent multi-segment set/get_shared_memory_data failed");
+}
+
+void test_image_resource_concurrency_non_poisoning_and_clear()
+{
+    ScopedTempDir temp_dir("baas_img_res_test");
+    const auto prev_paths = baas::runtime_paths();
+    baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(temp_dir.path()));
+
+    auto* res = baas::BAASImageResource::get_instance();
+    res->clear();
+
+    const auto write_png = [](const std::filesystem::path& file_path, cv::Scalar bgr) {
+        std::filesystem::create_directories(file_path.parent_path());
+        cv::Mat img(12, 16, CV_8UC3, bgr);
+        std::vector<unsigned char> encoded;
+        REQUIRE(cv::imencode(".png", img, encoded), "imencode png for test resource");
+        std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    };
+
+    // Create valid shared template.
+    const auto shared_root = temp_dir.path() / "resource" / "image" / "shared";
+    write_png(shared_root / "common" / "shared_ok.png", cv::Scalar(10, 20, 30));
+    std::filesystem::create_directories(shared_root / "image_info");
+    {
+        std::ofstream ofs(shared_root / "image_info" / "common.json");
+        ofs << R"({"group":"common","path":"common","image":{"shared_ok":{"region":[0,0,16,12]}}})";
+    }
+
+    // Create CN/zh-cn with one valid JSON and one malformed JSON to test exception non-poisoning.
+    const auto cn_root = temp_dir.path() / "resource" / "image" / "CN" / "zh-cn";
+    write_png(cn_root / "grp" / "good_item.png", cv::Scalar(40, 80, 120));
+    write_png(cn_root / "grp" / "fixed_item.png", cv::Scalar(120, 80, 40));
+    std::filesystem::create_directories(cn_root / "image_info");
+    {
+        std::ofstream ofs(cn_root / "image_info" / "01_good.json");
+        ofs << R"({"group":"grp","path":"grp","image":{"good_item":{"region":[0,0,16,12]}}})";
+    }
+    const auto broken_json = cn_root / "image_info" / "02_broken.json";
+    {
+        std::ofstream ofs(broken_json);
+        ofs << "{ \"group\": \"grp\", \"broken\": [1, 2 ";
+    }
+
+    // 1. Failed load throws and must NOT poison scope or leak partial images or sentinel keys.
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { res->load("CN", "zh-cn"); },
+            "load with malformed JSON must throw ValueError"
+    );
+    REQUIRE(!res->is_scope_loaded("CN", "zh-cn"), "Failed scope load must NOT mark scope loaded");
+    REQUIRE(
+            !res->is_loaded("CN.zh-cn.grp.good_item"),
+            "Failed scope load must NOT commit partial images from earlier files"
+    );
+
+    std::vector<std::string> keys_after_fail;
+    res->keys(keys_after_fail);
+    for (const auto& k : keys_after_fail) {
+        REQUIRE(k != "shared.." && k != "CN.zh-cn..", "Fake sentinel keys must never pollute images_");
+    }
+
+    // 2. After fixing the broken JSON, retry load() must succeed completely.
+    {
+        std::ofstream ofs(broken_json, std::ios::trunc);
+        ofs << R"({"group":"grp","path":"grp","image":{"fixed_item":{"region":[0,0,16,12]}}})";
+    }
+    res->load("CN", "zh-cn");
+    REQUIRE(res->is_scope_loaded("shared"), "shared scope must be recorded loaded");
+    REQUIRE(res->is_scope_loaded("CN", "zh-cn"), "CN.zh-cn scope must be recorded loaded after retry");
+    REQUIRE(res->is_loaded("shared.common.shared_ok"), "shared image must be loaded");
+    REQUIRE(res->is_loaded("CN.zh-cn.grp.good_item"), "good_item must be loaded");
+    REQUIRE(res->is_loaded("CN.zh-cn.grp.fixed_item"), "fixed_item must be loaded");
+
+    std::vector<std::string> loaded_keys;
+    res->keys(loaded_keys);
+    REQUIRE(loaded_keys.size() == 3, "Only real image keys (no fake sentinels) should be present");
+
+    // 3. clear() must clear both images_ and loaded_scopes_ so reload works.
+    res->clear();
+    res->keys(loaded_keys);
+    REQUIRE(loaded_keys.empty(), "clear() must empty images_");
+    REQUIRE(!res->is_scope_loaded("shared"), "clear() must clear shared from loaded_scopes_");
+    REQUIRE(!res->is_scope_loaded("CN", "zh-cn"), "clear() must clear CN.zh-cn from loaded_scopes_");
+
+    // 4. Concurrent load() + concurrent readers: every loader must see complete scope immediately upon return.
+    std::atomic<int> mt_failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&]() {
+            try {
+                res->load("CN", "zh-cn");
+                cv::Mat m1;
+                cv::Mat m2;
+                res->get("CN.zh-cn.grp.good_item", m1);
+                res->get("CN.zh-cn.grp.fixed_item", m2);
+                if (m1.empty() || m2.empty()) {
+                    mt_failures.fetch_add(1);
+                }
+            } catch (...) {
+                mt_failures.fetch_add(1);
+            }
+        });
+    }
+    for (int r = 0; r < 4; ++r) {
+        threads.emplace_back([&]() {
+            std::vector<std::string> local_keys;
+            std::string resolved;
+            for (int i = 0; i < 40; ++i) {
+                res->keys(local_keys);
+                (void)res->is_loaded("CN.zh-cn.grp.good_item");
+                (void)res->resolve_key("CN.zh-cn.", "common.shared_ok", resolved);
+                for (const auto& k : local_keys) {
+                    if (k == "shared.." || k == "CN.zh-cn..") {
+                        mt_failures.fetch_add(1);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    REQUIRE(mt_failures.load() == 0, "Concurrent load() and readers must see atomic scope visibility without races");
+
+    // 5. Concurrent load() + load_from_json() + clear() stress test:
+    //    invariant: is_scope_loaded("CN", "zh-cn") => is_scope_loaded("shared") must ALWAYS hold.
+    const auto good_json = cn_root / "image_info" / "01_good.json";
+    for (int round = 0; round < 20; ++round) {
+        res->clear();
+        std::atomic<int> round_errors{0};
+        std::vector<std::thread> stress_threads;
+        stress_threads.reserve(6);
+        for (int i = 0; i < 3; ++i) {
+            stress_threads.emplace_back([&]() {
+                try {
+                    for (int iter = 0; iter < 10; ++iter) {
+                        res->load("CN", "zh-cn");
+                    }
+                } catch (...) {
+                    round_errors.fetch_add(1);
+                }
+            });
+        }
+        stress_threads.emplace_back([&]() {
+            try {
+                for (int iter = 0; iter < 10; ++iter) {
+                    (void)res->load_from_json("CN", "zh-cn", good_json);
+                }
+            } catch (...) {
+                round_errors.fetch_add(1);
+            }
+        });
+        for (int i = 0; i < 2; ++i) {
+            stress_threads.emplace_back([&]() {
+                try {
+                    for (int iter = 0; iter < 10; ++iter) {
+                        res->clear();
+                        std::this_thread::yield();
+                    }
+                } catch (...) {
+                    round_errors.fetch_add(1);
+                }
+            });
+        }
+        for (auto& th : stress_threads) {
+            th.join();
+        }
+        REQUIRE(round_errors.load() == 0, "Concurrent load/load_from_json/clear must not throw");
+        if (res->is_scope_loaded("CN", "zh-cn")) {
+            REQUIRE(
+                    res->is_scope_loaded("shared"),
+                    "Invariant violated: CN.zh-cn scope loaded while shared scope is missing"
+            );
+            REQUIRE(
+                    res->is_loaded("shared.common.shared_ok"),
+                    "Invariant violated: CN.zh-cn scope loaded while shared image is missing"
+            );
+        }
+    }
+
+    res->clear();
+    baas::apply_runtime_paths(prev_paths);
+}
+
+void test_chrono_util_monotonic_and_y2038()
+{
+    static_assert(std::is_same_v<decltype(baas::BAASChronoUtil::monotonic_ms()), std::int64_t>);
+    static_assert(std::is_same_v<decltype(baas::BAASChronoUtil::epoch_sec()), std::int64_t>);
+    static_assert(std::is_same_v<decltype(baas::BAASChronoUtil::getCurrentTimeStamp()), std::int64_t>);
+
+    const std::int64_t m0 = baas::BAASChronoUtil::monotonic_ms();
+    std::int64_t prev = m0;
+    for (int i = 0; i < 100; ++i) {
+        const std::int64_t cur = baas::BAASChronoUtil::monotonic_ms();
+        REQUIRE(cur >= prev, "monotonic_ms() must be non-decreasing");
+        prev = cur;
+    }
+    baas::BAASChronoUtil::sleepMS(25);
+    const std::int64_t m1 = baas::BAASChronoUtil::monotonic_ms();
+    REQUIRE(m1 - m0 >= 15, "monotonic_ms() must advance across sleepMS");
+
+    const std::int64_t sec_a = baas::BAASChronoUtil::epoch_sec();
+    const std::int64_t sec_b = baas::BAASChronoUtil::getCurrentTimeStamp();
+    const long long ms_now = baas::BAASChronoUtil::getCurrentTimeMS();
+    REQUIRE(sec_a > 1700000000LL, "epoch_sec() must be a valid 64-bit Unix timestamp");
+    REQUIRE(std::abs(sec_a - sec_b) <= 1, "getCurrentTimeStamp() must match epoch_sec()");
+    REQUIRE(std::abs(sec_a - (ms_now / 1000LL)) <= 2, "epoch_sec() must align with getCurrentTimeMS()");
+}
+
+void test_image_util_bounds_validation()
+{
+    const cv::Mat empty_img;
+    cv::Mat sample(10, 20, CV_8UC3, cv::Scalar(30, 60, 90)); // BGR=(30,60,90) -> RGB=(90,60,30)
+    sample.at<cv::Vec3b>(0, 0) = cv::Vec3b(10, 20, 200);     // RGB=(200,20,10) at top-left
+    sample.at<cv::Vec3b>(9, 19) = cv::Vec3b(250, 150, 50);   // RGB=(50,150,250) at bottom-right
+
+    // 1. crop() strict bounds validation (must throw ValueError instead of asserting/crashing).
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(empty_img, 0, 0, 1, 1); },
+            "crop empty Mat"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, -1, 0, 5, 5); },
+            "crop negative x1"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, 0, -1, 5, 5); },
+            "crop negative y1"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, 5, 5, 5, 8); },
+            "crop zero width"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, 8, 2, 4, 6); },
+            "crop inverted x"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, baas::BAASRectangle{0, 0, 21, 10}); },
+            "crop x2 beyond cols"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::crop(sample, baas::BAASRectangle{0, 0, 20, 11}); },
+            "crop y2 beyond rows"
+    );
+    const cv::Mat ok_crop = baas::BAASImageUtil::crop(sample, baas::BAASRectangle{0, 0, 4, 3});
+    REQUIRE(ok_crop.cols == 4 && ok_crop.rows == 3, "Valid crop must return expected dimensions");
+    REQUIRE(ok_crop.at<cv::Vec3b>(0, 0) == cv::Vec3b(10, 20, 200), "Valid crop pixel mismatch");
+
+    // 2. judge_rgb_range() strict bounds & empty/type validation (must return false, never crash).
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(empty_img, {0, 0}, {0, 0, 0}, {255, 255, 255}),
+            "judge_rgb_range on empty Mat must return false"
+    );
+    const cv::Mat gray_img(10, 20, CV_8UC1, cv::Scalar(128));
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(gray_img, {0, 0}, {0, 0, 0}, {255, 255, 255}),
+            "judge_rgb_range on non-CV_8UC3 Mat must return false"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(sample, {-1, 0}, {0, 0, 0}, {255, 255, 255}),
+            "judge_rgb_range negative x must return false"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(sample, {20, 9}, {0, 0, 0}, {255, 255, 255}),
+            "judge_rgb_range x == cols must return false"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(sample, {0, 10}, {0, 0, 0}, {255, 255, 255}),
+            "judge_rgb_range y == rows must return false"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(
+                    sample,
+                    {1, 1},
+                    {0, 0, 0},
+                    {255, 255, 255},
+                    std::numeric_limits<double>::quiet_NaN()
+            ),
+            "judge_rgb_range with NaN ratio must return false"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(sample, {1, 1}, {0, 0, 0}, {255, 255, 255}, -1.0),
+            "judge_rgb_range with negative ratio must return false"
+    );
+    // Border checkAround must clamp safely without crashing and find the corner pixel.
+    REQUIRE(
+            baas::BAASImageUtil::judge_rgb_range(sample, {0, 0}, {195, 15, 5}, {205, 25, 15}, true, 2),
+            "judge_rgb_range checkAround at top-left border must clamp and match"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::judge_rgb_range(sample, {19, 9}, {45, 145, 245}, {55, 155, 255}, true, 3),
+            "judge_rgb_range checkAround at bottom-right border must clamp and match"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::judge_rgb_range(sample, {0, 0}, {195, 15, 5}, {205, 25, 15}, true, -1),
+            "judge_rgb_range with negative aroundRange must clamp to 0 and test center pixel"
+    );
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(sample, {100, 100}, {0, 0, 0}, {255, 255, 255}, true, 2),
+            "judge_rgb_range checkAround completely outside image must return false"
+    );
+
+    // 3. Mean helpers safe on empty / invalid regions.
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(empty_img) == cv::Vec3b(0, 0, 0),
+            "get_mean_rgb on empty Mat must return zero"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::get_region_not_black_mean_rgb(empty_img) == cv::Vec3b(0, 0, 0),
+            "get_region_not_black_mean_rgb on empty Mat must return zero"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { (void)baas::BAASImageUtil::get_region_mean_rgb(sample, cv::Rect(15, 0, 10, 5)); },
+            "get_region_mean_rgb out-of-bounds rect"
+    );
+
+    // 4. Signed int overflow rejection in get_region_mean_rgb(cv::Rect).
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() {
+                (void)baas::BAASImageUtil::get_region_mean_rgb(
+                        sample,
+                        cv::Rect(10, 0, (std::numeric_limits<int>::max)(), 5)
+                );
+            },
+            "get_region_mean_rgb INT_MAX width overflow"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() {
+                (void)baas::BAASImageUtil::get_region_mean_rgb(
+                        sample,
+                        cv::Rect(-100, 0, (std::numeric_limits<int>::min)(), 5)
+                );
+            },
+            "get_region_mean_rgb INT_MIN width underflow"
+    );
+
+    // 5. CV_8UC1 grayscale, CV_16UC3 / CV_32FC3 clamping, and CV_8UC4 alpha handling.
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(gray_img) == cv::Vec3b(128, 128, 128),
+            "get_mean_rgb on CV_8UC1 must return {v, v, v}"
+    );
+    const cv::Mat u16_img(4, 4, CV_16UC3, cv::Scalar(1000, 50, 65535));
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(u16_img) == cv::Vec3b(255, 50, 255),
+            "get_mean_rgb on CV_16UC3 must clamp channels to [0, 255]"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::get_region_not_black_mean_rgb(u16_img) == cv::Vec3b(255, 50, 255),
+            "get_region_not_black_mean_rgb on CV_16UC3 must clamp channels to [0, 255]"
+    );
+    const cv::Mat f32_img(4, 4, CV_32FC3, cv::Scalar(-10.0f, 123.0f, 500.0f));
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(f32_img) == cv::Vec3b(255, 123, 0),
+            "get_mean_rgb on CV_32FC3 must clamp negative and >255 channels to [0, 255]"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::get_region_not_black_mean_rgb(f32_img) == cv::Vec3b(255, 123, 0),
+            "get_region_not_black_mean_rgb on CV_32FC3 must clamp channels to [0, 255]"
+    );
+
+    cv::Mat bgra_img(2, 2, CV_8UC4, cv::Scalar(0, 0, 0, 255));
+    bgra_img.at<cv::Vec4b>(0, 1) = cv::Vec4b(30, 60, 90, 255); // RGB=(90, 60, 30), A=255
+    cv::Mat bgra_mask;
+    baas::BAASImageUtil::gen_not_black_region_mask(bgra_img, bgra_mask);
+    REQUIRE(
+            bgra_mask.at<unsigned char>(0, 0) == 0 && bgra_mask.at<unsigned char>(0, 1) == 255,
+            "gen_not_black_region_mask on CV_8UC4 must treat opaque black as black and keep non-black"
+    );
+    cv::Mat bgra_filtered = bgra_img.clone();
+    baas::BAASImageUtil::filter_rgb(bgra_filtered, cv::Scalar(80, 50, 20), cv::Scalar(100, 70, 40));
+    REQUIRE(
+            bgra_filtered.at<cv::Vec4b>(0, 1) == cv::Vec4b(30, 60, 90, 255) &&
+            bgra_filtered.at<cv::Vec4b>(0, 0) == cv::Vec4b(0, 0, 0, 0),
+            "filter_rgb on CV_8UC4 must filter BGR channels regardless of alpha"
+    );
+
+    // 6. resize() rejects 3D Mats, unsupported depths (CV_8S), and oversized target dimensions with ValueError.
+    cv::Mat resized;
+    const int dims_3d[3] = {2, 2, 2};
+    const cv::Mat mat_3d(3, dims_3d, CV_8UC1, cv::Scalar(1));
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(mat_3d, resized, 4, 4); },
+            "resize on 3D Mat must throw ValueError"
+    );
+    const cv::Mat mat_s8(4, 4, CV_8SC3, cv::Scalar(1, 2, 3));
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(mat_s8, resized, 8, 8); },
+            "resize on CV_8S Mat must throw ValueError"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(sample, resized, 100000, 100000); },
+            "resize with huge dimensions must throw ValueError"
+    );
+    baas::BAASImageUtil::resize(sample, resized, 40, 20);
+    REQUIRE(resized.cols == 40 && resized.rows == 20, "Valid resize must produce expected dimensions");
+
+    // 7. judge_rgb_range(..., checkAround=true) row-major scan parity vs reference brute-force check.
+    cv::Mat grid(32, 48, CV_8UC3, cv::Scalar(20, 40, 60)); // RGB=(60, 40, 20)
+    grid.at<cv::Vec3b>(13, 17) = cv::Vec3b(12, 200, 240); // RGB=(240, 200, 12)
+    grid.at<cv::Vec3b>(31, 47) = cv::Vec3b(90, 180, 15);  // RGB=(15, 180, 90)
+    const auto ref_around = [](const cv::Mat& img, baas::BAASPoint pos, cv::Vec3b lo, cv::Vec3b hi, int r) {
+        const int radius = (std::max)(0, r);
+        for (int y = (std::max)(0, pos.y - radius); y <= (std::min)(img.rows - 1, pos.y + radius); ++y) {
+            for (int x = (std::max)(0, pos.x - radius); x <= (std::min)(img.cols - 1, pos.x + radius); ++x) {
+                if (baas::BAASImageUtil::judge_rgb_range(img, {x, y}, lo, hi)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const std::vector<baas::BAASPoint> probe_pts = {
+            {17, 13}, {15, 11}, {19, 15}, {14, 13}, {47, 31}, {45, 29}, {0, 0}, {46, 30}
+    };
+    const std::vector<int> radii = {-1, 0, 1, 2, 3, 5};
+    for (const auto& pt : probe_pts) {
+        for (int r : radii) {
+            const bool got1 = baas::BAASImageUtil::judge_rgb_range(grid, pt, {235, 195, 10}, {245, 205, 15}, true, r);
+            const bool exp1 = ref_around(grid, pt, {235, 195, 10}, {245, 205, 15}, r);
+            REQUIRE(got1 == exp1, "judge_rgb_range checkAround row-major parity mismatch (target 1)");
+
+            const bool got2 = baas::BAASImageUtil::judge_rgb_range(grid, pt, {10, 175, 85}, {20, 185, 95}, true, r);
+            const bool exp2 = ref_around(grid, pt, {10, 175, 85}, {20, 185, 95}, r);
+            REQUIRE(got2 == exp2, "judge_rgb_range checkAround row-major parity mismatch (target 2)");
+        }
+    }
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(grid, {17, 13}, {250, 195, 10}, {240, 205, 15}, true, 2),
+            "judge_rgb_range checkAround with inverted min > max must return false"
+    );
+}
+
 } // namespace
 
 int main()
@@ -638,6 +1303,10 @@ int main()
         test_concurrent_config_update();
         test_thread_pool_rapid_submit_and_shutdown();
         test_external_ipc_shm_roundtrip_and_error_safety();
+        test_external_ipc_raii_no_truncate_and_pinning();
+        test_image_resource_concurrency_non_poisoning_and_clear();
+        test_chrono_util_monotonic_and_y2038();
+        test_image_util_bounds_validation();
         baas::BAASLogSystem::shutdown();
         std::cout << "InfraAndConfigTest PASSED all checks.\n";
         return 0;

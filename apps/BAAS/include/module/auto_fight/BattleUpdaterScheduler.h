@@ -10,7 +10,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,9 +26,10 @@ public:
     using ErrorFn = std::function<void(std::uint8_t, const std::string&)>;
 
     explicit BattleUpdaterScheduler(int max_threads)
-        : max_threads_(std::max(1, max_threads)),
+        : max_threads_((std::max)(1, max_threads)),
           pool_(std::make_unique<ThreadPool>(max_threads_))
     {
+        completed_.reserve(in_flight_.size());
         pool_->init();
     }
 
@@ -47,9 +47,7 @@ public:
         cv_.wait(lock, [&]() {
             return running_count_ == 0;
         });
-        while (!completed_.empty()) {
-            completed_.pop();
-        }
+        completed_.clear();
     }
 
     void shutdown()
@@ -78,12 +76,13 @@ public:
             const ErrorFn& on_error = {}
     )
     {
+        if (!request || !pool_) {
+            return false;
+        }
         const std::uint64_t round_id = request->round_id;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            while (!completed_.empty()) {
-                completed_.pop();
-            }
+            completed_.clear();
         }
 
         int pending_this_round = 0;
@@ -95,9 +94,12 @@ public:
                 bool skip_busy_updater = false;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    while (!completed_.empty()) {
-                        ready.push_back(std::move(completed_.front()));
-                        completed_.pop();
+                    if (!completed_.empty()) {
+                        ready.reserve(completed_.size());
+                        for (auto& item : completed_) {
+                            ready.push_back(std::move(item));
+                        }
+                        completed_.clear();
                     }
                     if (ready.empty()) {
                         if (idx >= in_flight_.size() || in_flight_[idx]) {
@@ -130,23 +132,63 @@ public:
                     break;
                 }
                 if (should_submit) {
-                    pool_->submit([this, idx, request, run_updater, on_error]() {
-                        UpdaterResult output;
-                        try {
-                            output = run_updater(idx, *request);
-                        } catch (const std::exception& e) {
-                            if (on_error) {
-                                on_error(idx, e.what());
+                    try {
+                        pool_->submit([this, idx, request, run_updater, on_error]() {
+                            struct CompletionGuard {
+                                BattleUpdaterScheduler* self;
+                                std::uint8_t updater_idx;
+                                std::uint64_t req_round_id;
+                                UpdaterResult* result;
+
+                                ~CompletionGuard() noexcept
+                                {
+                                    {
+                                        std::lock_guard<std::mutex> lock(self->mutex_);
+                                        try {
+                                            self->completed_.push_back(CompletedUpdate{
+                                                updater_idx,
+                                                req_round_id,
+                                                std::move(*result)
+                                            });
+                                        } catch (...) {
+                                        }
+                                        self->in_flight_[updater_idx] = false;
+                                        --self->running_count_;
+                                    }
+                                    self->cv_.notify_all();
+                                }
+                            };
+
+                            UpdaterResult output;
+                            CompletionGuard guard{this, idx, request->round_id, &output};
+                            try {
+                                output = run_updater(idx, *request);
+                            } catch (const std::exception& e) {
+                                if (on_error) {
+                                    try {
+                                        on_error(idx, e.what());
+                                    } catch (...) {
+                                    }
+                                }
+                            } catch (...) {
+                                if (on_error) {
+                                    try {
+                                        on_error(idx, "Unknown non-std::exception updater error");
+                                    } catch (...) {
+                                    }
+                                }
                             }
-                        }
+                        });
+                    } catch (...) {
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
-                            completed_.push(CompletedUpdate{idx, request->round_id, std::move(output)});
                             in_flight_[idx] = false;
                             --running_count_;
                         }
+                        --pending_this_round;
                         cv_.notify_all();
-                    });
+                        throw;
+                    }
                     break;
                 }
             }
@@ -154,15 +196,20 @@ public:
 
         while (pending_this_round > 0) {
             std::vector<CompletedUpdate> batch;
+            bool no_running_tasks = false;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [&]() {
-                    return !completed_.empty();
+                    return !completed_.empty() || running_count_ == 0;
                 });
-                while (!completed_.empty()) {
-                    batch.push_back(std::move(completed_.front()));
-                    completed_.pop();
+                if (!completed_.empty()) {
+                    batch.reserve(completed_.size());
+                    for (auto& item : completed_) {
+                        batch.push_back(std::move(item));
+                    }
+                    completed_.clear();
                 }
+                no_running_tasks = (running_count_ == 0);
             }
             for (const auto& item : batch) {
                 if (item.round_id != round_id) {
@@ -172,6 +219,9 @@ public:
                 if (on_current_round_complete && on_current_round_complete(item)) {
                     return true;
                 }
+            }
+            if (batch.empty() && no_running_tasks) {
+                break;
             }
         }
 
@@ -185,7 +235,7 @@ private:
     std::condition_variable cv_;
     int running_count_ = 0;
     std::array<bool, 64> in_flight_{};
-    std::queue<CompletedUpdate> completed_;
+    std::vector<CompletedUpdate> completed_;
 };
 
 BAAS_NAMESPACE_END

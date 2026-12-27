@@ -23,8 +23,8 @@
     "d_update_max_thread": 4,
     "yolo": {
       "gpu_id": -1,
-      "num_thread": 4,
-      "enable_cpu_memory_arena": false,
+      "num_thread": 6,
+      "enable_cpu_memory_arena": true,
       "rect_threshold": 0.6,
       "iou_threshold": 0.5,
       "nms_t": "group"

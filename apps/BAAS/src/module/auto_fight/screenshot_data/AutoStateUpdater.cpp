@@ -39,6 +39,9 @@ AutoStateUpdater::AutoStateUpdater(const FeatureContext& cost_ctx)
 
 UpdaterResult AutoStateUpdater::update(const UpdaterRoundRequest& req)
 {
+    if (req.frame.empty()) {
+        return AutoStateUpdateResult{std::nullopt};
+    }
     const FeatureContext ctx = req.make_feature_context();
     FeatureMatchResult match_output;
     for (std::size_t i = 0; i < auto_features.size(); ++i) {

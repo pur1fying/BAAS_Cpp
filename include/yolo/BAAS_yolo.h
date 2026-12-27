@@ -15,6 +15,20 @@
 
 BAAS_NAMESPACE_BEGIN
 
+void fill_yolo_blob(const cv::Mat& rgb, std::vector<float>& blob);
+
+void fill_yolo_blob(const cv::Mat& rgb, std::vector<Ort::Float16_t>& blob);
+
+void decode_yolo_output(
+        const cv::Mat& output,
+        std::size_t class_count,
+        float scale,
+        float confidence_threshold,
+        float iou_threshold,
+        NMS_option mode,
+        std::vector<yolo_single_res>& results
+);
+
 class BAAS_Yolo_v8 {
 public:
     BAAS_Yolo_v8() = default;
@@ -26,7 +40,12 @@ public:
     void preprocess_input_image(
             const cv::Mat& In,
             cv::Mat& Out
-    );
+    ) const;
+
+    [[nodiscard]] float preprocess_input_image_with_scale(
+            const cv::Mat& In,
+            cv::Mat& Out
+    ) const;
 
     void init_model(const yolo_d& d);
 
@@ -39,45 +58,28 @@ public:
             const cv::Mat& In,
             yolo_res& Out,
             NMS_option nms_op = NO_NMS
-    );
+    ) const;
 
-    void warm_up();
+    void warm_up() const;
 
     [[nodiscard]] const std::vector<std::string>& get_classes() const noexcept
     {
         return classes;
     }
 
+    [[nodiscard]] std::pair<int, int> get_img_size() const noexcept
+    {
+        return img_size;
+    }
+
 private:
-    void _init_yaml();
-
-    void _get_group_num_Out(
-            int strideNum,
-            int signalResultNum,
-            const float* data,
-            yolo_res& Out
-    ) const;
-
-    void _get_whole_nms_Out(
-            int strideNum,
-            int signalResultNum,
-            const float* data,
-            yolo_res& Out
-    ) const;
-
-    void _get_no_nms_Out(
-            int strideNum,
-            int signalResultNum,
-            const float* data,
-            yolo_res& Out
-    ) const;
-
     template <typename Scalar>
     void _tensor_process(
             std::vector<Scalar>& blob,
+            float resize_scale,
             yolo_res& Out,
             NMS_option nms_op
-    );
+    ) const;
 
     std::vector<std::string> classes;
     std::filesystem::path model_path;
@@ -87,18 +89,11 @@ private:
     OrtSessionRunner runner_;
     Ort::MemoryInfo memory_info_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeCPU);
 
-    std::vector<float> fp32_blob_;
-    std::vector<Ort::Float16_t> fp16_blob_;
-
-    int num_thread = 4;
-    int gpu_id = -1;
-
     std::pair<int, int> img_size = {640, 640};
     std::vector<std::int64_t> inputNodeDims = {1, 3, 640, 640};
     std::size_t tensor_size = 0;
     float rect_confidence_threshold = 0.6f;
     float iou_threshold = 0.5f;
-    float resize_scales = 1.0f;
 };
 
 BAAS_NAMESPACE_END

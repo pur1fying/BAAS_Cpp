@@ -32,8 +32,8 @@ struct yolo_d {
     float iou_threshold = 0.5f;
 
     int gpu_id = -1;
-    int num_thread = 4;
-    bool enable_cpu_memory_arena = false;
+    int num_thread = 6;
+    bool enable_cpu_memory_arena = true;
 };
 
 struct yolo_single_res {

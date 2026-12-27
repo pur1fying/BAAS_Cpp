@@ -1,0 +1,56 @@
+{
+  "id": "g2-ocr-2.0.0-cpu-v1",
+  "suite_id": "ocr-models-v2.0.0-five-v1",
+  "budget_kind": "predeclared CI acceptance limits, not per-runner measurements",
+  "metric": "total_ms",
+  "tolerance_ms": 0,
+  "desktop": "CPU, one new BAAS_APP ocr test --json process, setup through fifth comparison, 5 x 200 ms pooled",
+  "android": "CPU, native host over loopback HTTP, five model initializations and recognitions, excluding separate DET, 5 x 500 ms pooled",
+  "platforms": {
+    "windows-x86_64": {
+      "cpu": 1000
+    },
+    "windows-x86_64-cuda": {
+      "cpu": 1000
+    },
+    "windows-aarch64": {
+      "cpu": 1000
+    },
+    "linux-x86_64": {
+      "cpu": 1000
+    },
+    "linux-aarch64": {
+      "cpu": 1000
+    },
+    "darwin-x86_64": {
+      "cpu": 1000
+    },
+    "darwin-aarch64": {
+      "cpu": 1000
+    },
+    "android-x86_64": {
+      "cpu": 2500
+    },
+    "android-arm64-v8a": {
+      "cpu": 2500
+    }
+  },
+  "models": {
+    "archive": "ocr_models-v2.0.0.zip",
+    "sha256": "7a4bb7293028b4f8e92cde31e3db8da029f113ee6739f8ed4ee6113dc6fb8e45"
+  },
+  "oracle": {
+    "file": "scripts/release/ocr_samples.json",
+    "git_commit": "10f01685dea0bd7a261b187ac449cdfe21765556",
+    "sha256_lf": "2d5143264fa431746778da309836ec34176a5c34e706d635bd18dacd87ae3aae"
+  },
+  "regression": {
+    "reference": "ba3233fe893136ee1383ef6a959eca9b74551f54",
+    "public_per_language": 400,
+    "auto_fight_digits": 200,
+    "negatives": 180,
+    "slot_score_threshold": 0.95,
+    "inventory_sha256": "f21a78f977193053aa7174d02965ed97233fa5deecfe1901e318f58ca553c216"
+  },
+  "review": "CONTRACT-G2-OCR-BASELINE-v1"
+}

@@ -17,6 +17,8 @@
 
 BAAS_NAMESPACE_BEGIN
 
+class BAASWaitTimer;
+
 struct PacedFrameStreamConfig {
     // Target FPS (e.g., 10.0, 20.0, 30.0). Non-positive values capture unthrottled.
     double target_fps = 30.0;
@@ -89,7 +91,7 @@ private:
 
     void sleep_interruptible(
             std::chrono::steady_clock::time_point deadline,
-            class BAASWaitTimer& timer
+            BAASWaitTimer& timer
     ) const;
 
     BAASScreenshot& screenshot_;
@@ -102,6 +104,7 @@ private:
     std::atomic<std::uint64_t> queue_overflow_drops_{0};
     std::atomic<std::uint64_t> duplicate_frames_{0};
 
+    std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<PacedFrame> queue_;

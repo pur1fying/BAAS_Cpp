@@ -183,6 +183,7 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/SkillNameBenchmark.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/NemuConvertBenchmark.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/InferenceBenchmark.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/BattleTools.cmake")
 
 if(BUILD_APP_BAAS OR BAAS_BUILD_WASM)

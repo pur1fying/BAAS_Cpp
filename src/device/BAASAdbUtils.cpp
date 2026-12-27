@@ -1,12 +1,23 @@
 #include "device/BAASAdbUtils.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
+#include <string_view>
 #include <thread>
+
+#if UNIX_LIKE_PLATFORM
+#include <netdb.h>
+#endif
 
 #include "device/BAASConnectionAttr.h"
 #include "device/utils.h"
@@ -25,6 +36,150 @@ const auto kLog = baas_get_logger("device.adb");
 constexpr const char* kAdbOkay = "OKAY";
 constexpr const char* kAdbFail = "FAIL";
 constexpr const char* kAdbStat = "STAT";
+constexpr const char* kDefaultAdbHost = "127.0.0.1";
+constexpr const char* kDefaultAdbPort = "5037";
+
+[[nodiscard]] std::string read_env_nonempty(const char* name)
+{
+#ifdef _WIN32
+    char* raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) != 0 || raw == nullptr) {
+        return {};
+    }
+    std::string value(raw);
+    std::free(raw);
+    return value;
+#else
+    const char* raw = std::getenv(name);
+    return raw != nullptr ? std::string(raw) : std::string();
+#endif
+}
+
+[[nodiscard]] bool parse_port_u16(
+        const std::string& port_str,
+        std::uint16_t& out_port
+) noexcept
+{
+    if (port_str.empty()) {
+        return false;
+    }
+    int parsed = 0;
+    const char* begin = port_str.data();
+    const char* end = begin + port_str.size();
+    const auto res = std::from_chars(begin, end, parsed);
+    if (res.ec != std::errc{} || res.ptr != end || parsed <= 0 || parsed > 65535) {
+        return false;
+    }
+    out_port = static_cast<std::uint16_t>(parsed);
+    return true;
+}
+
+[[nodiscard]] std::string strip_ipv6_brackets(const std::string& host)
+{
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+[[nodiscard]] std::string format_host_port_serial(
+        const std::string& host,
+        const std::string& port
+)
+{
+    const std::string normalized = strip_ipv6_brackets(host);
+    if (normalized.find(':') != std::string::npos) {
+        return "[" + normalized + "]:" + port;
+    }
+    return normalized + ":" + port;
+}
+
+[[nodiscard]] bool parse_host_port_serial(
+        const std::string& serial,
+        std::string& out_host,
+        std::string& out_port
+)
+{
+    if (serial.empty()) {
+        return false;
+    }
+    std::string host_part;
+    std::string port_part;
+    if (serial.front() == '[') {
+        const std::size_t close_pos = serial.find(']');
+        if (close_pos == std::string::npos || close_pos <= 1 ||
+            close_pos + 1 >= serial.size() || serial[close_pos + 1] != ':') {
+            return false;
+        }
+        host_part = serial.substr(1, close_pos - 1);
+        port_part = serial.substr(close_pos + 2);
+    } else {
+        const std::size_t colon_pos = serial.find(':');
+        if (colon_pos == std::string::npos || colon_pos == 0 ||
+            serial.find(':', colon_pos + 1) != std::string::npos) {
+            return false;
+        }
+        host_part = serial.substr(0, colon_pos);
+        port_part = serial.substr(colon_pos + 1);
+    }
+    std::uint16_t parsed_port = 0;
+    if (host_part.empty() || !parse_port_u16(port_part, parsed_port)) {
+        return false;
+    }
+    out_host = std::move(host_part);
+    out_port = std::move(port_part);
+    return true;
+}
+
+[[nodiscard]] bool is_loopback_host(const std::string& host) noexcept
+{
+    std::string_view sv(host);
+    if (sv.size() >= 2 && sv.front() == '[' && sv.back() == ']') {
+        sv.remove_prefix(1);
+        sv.remove_suffix(1);
+    }
+    return sv == "127.0.0.1" || sv == "localhost" || sv == "::1";
+}
+
+[[nodiscard]] bool is_eintr_error() noexcept
+{
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEINTR;
+#elif UNIX_LIKE_PLATFORM
+    return errno == EINTR;
+#else
+    return false;
+#endif
+}
+
+[[nodiscard]] bool send_all(
+        BAASSocket_t sock,
+        const char* data,
+        std::size_t length
+) noexcept
+{
+    if (sock == INVALID_SOCKET) {
+        return false;
+    }
+    constexpr std::size_t kMaxChunk = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    std::size_t sent_total = 0;
+    while (sent_total < length) {
+        const int chunk = static_cast<int>((std::min)(length - sent_total, kMaxChunk));
+        const int sent = send(sock, data + sent_total, chunk, 0);
+        if (sent < 0) {
+            if (is_eintr_error()) {
+                continue;
+            }
+            return false;
+        }
+        if (sent == 0) {
+            return false;
+        }
+        sent_total += static_cast<std::size_t>(sent);
+    }
+    return true;
+}
 
 std::uint32_t read_le32(
         const std::string& data,
@@ -66,14 +221,90 @@ struct ScopedSocket {
     }
 };
 
+struct AddrInfoDeleter {
+    void operator()(addrinfo* ptr) const noexcept
+    {
+        if (ptr != nullptr) {
+            freeaddrinfo(ptr);
+        }
+    }
+};
+
+enum class ConnectStatus {
+    OK,
+    INVALID_ENDPOINT,
+    REFUSED_OR_FAILED
+};
+
+ConnectStatus connect_tcp_host_port(
+        const std::string& raw_host,
+        const std::string& port,
+        BAASSocket_t& out_sock,
+        sockaddr_in* out_ipv4_addr = nullptr
+)
+{
+    out_sock = INVALID_SOCKET;
+    std::uint16_t parsed_port = 0;
+    if (!parse_port_u16(port, parsed_port)) {
+        return ConnectStatus::INVALID_ENDPOINT;
+    }
+    const std::string host = strip_ipv6_brackets(raw_host);
+    if (host.empty()) {
+        return ConnectStatus::INVALID_ENDPOINT;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* raw_result = nullptr;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &raw_result) != 0 || raw_result == nullptr) {
+        return ConnectStatus::INVALID_ENDPOINT;
+    }
+    std::unique_ptr<addrinfo, AddrInfoDeleter> result(raw_result);
+
+    for (const addrinfo* ai = result.get(); ai != nullptr; ai = ai->ai_next) {
+        ScopedSocket sock(socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        if (sock.fd == INVALID_SOCKET) {
+            continue;
+        }
+#ifdef _WIN32
+        const int addr_len = static_cast<int>(ai->ai_addrlen);
+#else
+        const socklen_t addr_len = ai->ai_addrlen;
+#endif
+        if (connect(sock.fd, ai->ai_addr, addr_len) != SOCKET_ERROR) {
+            if (out_ipv4_addr != nullptr) {
+                *out_ipv4_addr = sockaddr_in{};
+                if (ai->ai_family == AF_INET &&
+                    ai->ai_addrlen >= static_cast<decltype(ai->ai_addrlen)>(sizeof(sockaddr_in))) {
+                    std::memcpy(out_ipv4_addr, ai->ai_addr, sizeof(sockaddr_in));
+                }
+            }
+            out_sock = sock.release();
+            return ConnectStatus::OK;
+        }
+    }
+    return ConnectStatus::REFUSED_OR_FAILED;
+}
+
 void apply_recv_timeout(
         BAASSocket_t sock,
         double timeout_ms
 ) noexcept
 {
+    if (sock == INVALID_SOCKET || !std::isfinite(timeout_ms) || timeout_ms <= 0.0) {
+        return;
+    }
+    constexpr double kMaxTimeoutMs = 3600000.0;
+    const double clamped_ms = (std::min)(timeout_ms, kMaxTimeoutMs);
 #ifdef _WIN32
-    const DWORD win_timeout = timeout_ms > 0.0 ? static_cast<DWORD>(timeout_ms) : 0;
-    setsockopt(
+    // Clamp sub-millisecond positive timeouts to 1 ms so Winsock never interprets 0 as infinite.
+    const DWORD win_timeout = (clamped_ms < 1.0)
+            ? static_cast<DWORD>(1)
+            : static_cast<DWORD>(std::llround(clamped_ms));
+    (void)setsockopt(
             sock,
             SOL_SOCKET,
             SO_RCVTIMEO,
@@ -82,10 +313,10 @@ void apply_recv_timeout(
     );
 #elif UNIX_LIKE_PLATFORM
     struct timeval tv{};
-    const long long total_us = timeout_ms > 0.0 ? static_cast<long long>(timeout_ms * 1000.0) : 0;
+    const long long total_us = (std::max)(1LL, static_cast<long long>(std::llround(clamped_ms * 1000.0)));
     tv.tv_sec = static_cast<decltype(tv.tv_sec)>(total_us / 1000000LL);
     tv.tv_usec = static_cast<decltype(tv.tv_usec)>(total_us % 1000000LL);
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 }
 
@@ -104,15 +335,12 @@ bool BAASAdbConnection::checkServer(
         const std::string& port
 )
 {
-    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (sock.fd == INVALID_SOCKET) {
+    BAASSocket_t sock = INVALID_SOCKET;
+    if (connect_tcp_host_port(host, port, sock) != ConnectStatus::OK) {
         return false;
     }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<unsigned short>(std::atoi(port.c_str())));
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-    return connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR;
+    close_socket(sock);
+    return true;
 }
 
 BAASAdbConnection::BAASAdbConnection(
@@ -120,9 +348,9 @@ BAASAdbConnection::BAASAdbConnection(
         const std::string& port,
         double socket_timeout
 )
-    : host(host),
+    : host(strip_ipv6_brackets(host)),
       port(port),
-      serial(host + ":" + port),
+      serial(format_host_port_serial(this->host, port)),
       socket_timeout(socket_timeout)
 {
     connection = safeCreateSocket();
@@ -135,12 +363,9 @@ BAASAdbConnection::BAASAdbConnection(
     : serial(serial),
       socket_timeout(socket_timeout)
 {
-    const auto hostPort = serialToHostPort(serial);
-    if (hostPort.first.empty() || hostPort.second.empty()) {
+    if (!parse_host_port_serial(serial, host, port)) {
         throw ValueError("Invalid serial : " + serial);
     }
-    host = hostPort.first;
-    port = hostPort.second;
     connection = safeCreateSocket();
 }
 
@@ -196,7 +421,13 @@ std::string BAASAdbConnection::readFully(int length) const
     while (remaining > 0) {
         const int chunk = remaining < 1024 ? remaining : 1024;
         const int oneTimeLen = recv(connection, buffer, chunk, 0);
-        if (oneTimeLen <= 0) {
+        if (oneTimeLen < 0) {
+            if (is_eintr_error()) {
+                continue;
+            }
+            break;
+        }
+        if (oneTimeLen == 0) {
             break;
         }
         res.append(buffer, static_cast<std::size_t>(oneTimeLen));
@@ -208,20 +439,30 @@ std::string BAASAdbConnection::readFully(int length) const
 bool BAASAdbConnection::readUntilClose(std::string& res) const
 {
     res.clear();
-    while (true) {
-        std::string temp = readFully(4096);
-        if (temp.empty()) {
-            break;
-        }
-        res += temp;
+    if (connection == INVALID_SOCKET) {
+        return false;
     }
-    return true;
+    char buffer[4096];
+    while (true) {
+        const int received = recv(connection, buffer, sizeof(buffer), 0);
+        if (received > 0) {
+            res.append(buffer, static_cast<std::size_t>(received));
+            continue;
+        }
+        if (received == 0) {
+            return true;
+        }
+        if (is_eintr_error()) {
+            continue;
+        }
+        return false;
+    }
 }
 
 bool BAASAdbConnection::sendMessage(const std::string& data) const
 {
     const std::string payload = BAASStringUtil::int2hex(static_cast<int>(data.length())) + data;
-    return send(connection, payload.c_str(), static_cast<int>(payload.length()), 0) != SOCKET_ERROR;
+    return send_all(connection, payload.data(), payload.size());
 }
 
 bool BAASAdbConnection::checkOKAY() const
@@ -260,23 +501,24 @@ std::string BAASAdbConnection::readAdbReturnMessage() const
 
 BAASSocket_t BAASAdbConnection::createSocket()
 {
-    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (sock.fd == INVALID_SOCKET) {
-        throw ConnectionError("Failed to allocate TCP socket for ADB connection.");
+    std::uint16_t parsed_port = 0;
+    if (!parse_port_u16(port, parsed_port)) {
+        throw ValueError("Invalid ADB server port: " + port);
     }
-    serverAddr = sockaddr_in{};
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(static_cast<unsigned short>(std::atoi(port.c_str())));
-    inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr);
-    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
+    BAASSocket_t connected_sock = INVALID_SOCKET;
+    const ConnectStatus status = connect_tcp_host_port(host, port, connected_sock, &serverAddr);
+    if (status == ConnectStatus::INVALID_ENDPOINT) {
+        throw ValueError("Invalid ADB server host: " + host);
+    }
+    if (status != ConnectStatus::OK || connected_sock == INVALID_SOCKET) {
         throw ConnectionRefusedError();
     }
-    apply_recv_timeout(sock.fd, socket_timeout);
+    apply_recv_timeout(connected_sock, socket_timeout);
 
     if (closeSocketWhenDestruct && connection != INVALID_SOCKET) {
         close_socket(connection);
     }
-    connection = sock.release();
+    connection = connected_sock;
     return connection;
 }
 
@@ -285,16 +527,31 @@ BAASSocket_t BAASAdbConnection::safeCreateSocket()
     try {
         return createSocket();
     } catch (const ConnectionRefusedError&) {
+        if (!is_loopback_host(host)) {
+            throw;
+        }
         const std::string adb_bin = BAASConnectionAttr::adb_binary();
         std::filesystem::path adb_exe;
         if (!BAASTextUtil::try_utf8_to_path(adb_bin, adb_exe)) {
-            adb_exe = std::filesystem::path(adb_bin);
+            adb_exe = BAASTextUtil::utf8_to_path(adb_bin);
         }
-        // Keep timeout_ms=0 and streams uncaptured so the spawned adb daemon survives return.
+        std::vector<std::string> start_args;
+        if (!port.empty() && port != kDefaultAdbPort) {
+            start_args.push_back("-P");
+            start_args.push_back(port);
+        }
+        start_args.push_back("start-server");
+
         BAASProcessOptions options;
         options.capture_stdout = false;
         options.capture_stderr = false;
-        const BAASProcessResult res = BAASSystemUtil::run_process(adb_exe, {"start-server"}, options);
+#ifndef _WIN32
+        options.timeout_ms = 15000;
+#else
+        // Keep timeout_ms=0 on Windows so JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE does not terminate the forked adb daemon.
+        options.timeout_ms = 0;
+#endif
+        const BAASProcessResult res = BAASSystemUtil::run_process(adb_exe, start_args, options);
         if (!res.ok()) {
             throw RuntimeError(
                     "Failed to execute ADB start-server (" + adb_bin + "): " + res.error_message
@@ -331,7 +588,28 @@ bool BAASAdbConnection::setCloseSocketWhenDestruct(bool state) noexcept
     return true;
 }
 
-BAASAdbBaseClient::BAASAdbBaseClient() = default;
+std::string BAASAdbBaseClient::default_host()
+{
+    const std::string env_host = read_env_nonempty("ANDROID_ADB_SERVER_HOST");
+    return env_host.empty() ? std::string(kDefaultAdbHost) : env_host;
+}
+
+std::string BAASAdbBaseClient::default_port()
+{
+    const std::string env_port = read_env_nonempty("ANDROID_ADB_SERVER_PORT");
+    std::uint16_t parsed = 0;
+    if (!env_port.empty() && parse_port_u16(env_port, parsed)) {
+        return env_port;
+    }
+    return std::string(kDefaultAdbPort);
+}
+
+BAASAdbBaseClient::BAASAdbBaseClient()
+    : host(strip_ipv6_brackets(default_host())),
+      port(default_port()),
+      serial(format_host_port_serial(host, port))
+{
+}
 
 BAASAdbBaseClient::BAASAdbBaseClient(
         const std::string& serial,
@@ -340,12 +618,9 @@ BAASAdbBaseClient::BAASAdbBaseClient(
     : serial(serial),
       socketTimeout(socketTimeout)
 {
-    const auto pos = serial.find(':');
-    if (pos == std::string::npos) {
+    if (!parse_host_port_serial(serial, host, port)) {
         throw ValueError("Invalid serial : " + serial);
     }
-    host = serial.substr(0, pos);
-    port = serial.substr(pos + 1);
 }
 
 BAASAdbBaseClient::BAASAdbBaseClient(
@@ -353,9 +628,9 @@ BAASAdbBaseClient::BAASAdbBaseClient(
         const std::string& port,
         double socketTimeout
 )
-    : host(host),
+    : host(strip_ipv6_brackets(host)),
       port(port),
-      serial(host + ":" + port),
+      serial(format_host_port_serial(this->host, port)),
       socketTimeout(socketTimeout)
 {
 }
@@ -426,6 +701,11 @@ const std::string& BAASAdbBaseClient::getSerial() const noexcept
     return serial;
 }
 
+double BAASAdbBaseClient::getSocketTimeout() const noexcept
+{
+    return socketTimeout;
+}
+
 BAASAdbBaseDevice::BAASAdbBaseDevice(
         BAASAdbBaseClient* client,
         const std::string& serial,
@@ -444,6 +724,9 @@ std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::openTransport(
         double socketTimeout
 )
 {
+    if (client == nullptr) {
+        throw ConnectionError("ADB device has null client.");
+    }
     auto conn = client->makeConnection(socketTimeout);
     if (!command.empty()) {
         if (transportId != 0) {
@@ -468,8 +751,11 @@ std::string BAASAdbBaseDevice::getCommandResult(
         double socketTimeout
 )
 {
+    if (command.empty()) {
+        throw ValueError("ADB command must not be empty.");
+    }
+    // openTransport(command) already sends host-serial:<serial>:<command> and validates OKAY.
     auto conn = openTransport(command, socketTimeout);
-    conn->sendMessage(command);
     return conn->readAdbReturnMessage();
 }
 
@@ -544,8 +830,7 @@ bool BAASAdbBaseDevice::shellBytes(
 )
 {
     auto conn = shellStream(command, socketTimeout);
-    conn->readUntilClose(out);
-    return true;
+    return conn->readUntilClose(out);
 }
 
 bool BAASAdbBaseDevice::shellBytes(
@@ -564,13 +849,14 @@ std::unique_ptr<BAASAdbConnection> BAASAdbBaseDevice::prepareSync(
         const std::string& cmd
 )
 {
-    auto conn = std::make_unique<BAASAdbConnection>("127.0.0.1", "5037");
-    conn->sendMessage("host:transport:" + serial);
-    conn->checkOKAY();
+    // Reuse openTransport() so custom ADB host/port and transportId are respected.
+    auto conn = openTransport();
     conn->sendMessage("sync:");
     conn->checkOKAY();
     const std::string msg = cmd + BAASStringUtil::changeEndian(static_cast<int>(path.length())) + path;
-    send(conn->getConnection(), msg.c_str(), static_cast<int>(msg.length()), 0);
+    if (!send_all(conn->getConnection(), msg.data(), msg.size())) {
+        throw AdbError("Failed to send ADB sync command.");
+    }
     return conn;
 }
 
@@ -589,13 +875,17 @@ int BAASAdbBaseDevice::push(
         bool check
 )
 {
-    if (!(std::filesystem::exists(src) && std::filesystem::is_regular_file(src))) {
+    const std::filesystem::path src_path = BAASTextUtil::utf8_to_path(src);
+    if (!(std::filesystem::exists(src_path) && std::filesystem::is_regular_file(src_path))) {
         throw PathError("File " + src + " not exists or not a regular file.");
     }
     const std::string dstPath = dst + "," + std::to_string(32768 | mode);
     auto conn = prepareSync(dstPath, "SEND");
-    std::ifstream file(src, std::ios::binary);
-    const int fileSize = static_cast<int>(std::filesystem::file_size(src));
+    std::ifstream file(src_path, std::ios::binary);
+    if (!file.is_open()) {
+        throw PathError("Failed to open file for ADB push: " + src);
+    }
+    const int fileSize = static_cast<int>(std::filesystem::file_size(src_path));
     char buffer[4096];
 
     try {
@@ -604,14 +894,21 @@ int BAASAdbBaseDevice::push(
             file.read(buffer, sizeof(buffer));
             const int readSize = static_cast<int>(file.gcount());
             if (readSize == 0) {
-                const std::string done_head =
-                        "DONE" + BAASStringUtil::changeEndian(BAASChronoUtil::getCurrentTimeStamp());
-                send(sock, done_head.c_str(), static_cast<int>(done_head.length()), 0);
+                // ADB SYNC DONE protocol field is a 32-bit little-endian Unix mtime.
+                const auto mtime_le32 = static_cast<int>(
+                        static_cast<std::uint32_t>(BAASChronoUtil::getCurrentTimeStamp())
+                );
+                const std::string done_head = "DONE" + BAASStringUtil::changeEndian(mtime_le32);
+                if (!send_all(sock, done_head.data(), done_head.size())) {
+                    throw AdbError("Failed to send ADB SYNC DONE header.");
+                }
                 break;
             }
             const std::string data_head = "DATA" + BAASStringUtil::changeEndian(readSize);
-            send(sock, data_head.c_str(), static_cast<int>(data_head.length()), 0);
-            send(sock, buffer, readSize, 0);
+            if (!send_all(sock, data_head.data(), data_head.size()) ||
+                !send_all(sock, buffer, static_cast<std::size_t>(readSize))) {
+                throw AdbError("Failed to send ADB SYNC DATA chunk.");
+            }
         }
         conn->checkOKAY();
         file.close();
@@ -660,7 +957,7 @@ BAASAdbDevice::BAASAdbDevice(
 BAASAdbDevice::~BAASAdbDevice() = default;
 
 BAASAdbClient::BAASAdbClient()
-    : BAASAdbBaseClient("127.0.0.1:5037", 3000.0)
+    : BAASAdbBaseClient()
 {
 }
 
@@ -683,8 +980,18 @@ BAASAdbClient::BAASAdbClient(
 
 void BAASAdbClient::list_device(std::vector<std::pair<std::string, int>>& devices)
 {
+    list_device(devices, adb.getHost(), adb.getPort(), adb.getSocketTimeout());
+}
+
+void BAASAdbClient::list_device(
+        std::vector<std::pair<std::string, int>>& devices,
+        const std::string& host,
+        const std::string& port,
+        double socketTimeout
+)
+{
     devices.clear();
-    BAASAdbConnection conn("127.0.0.1", "5037", 3000.0);
+    BAASAdbConnection conn(host, port, socketTimeout);
     conn.sendMessage("host:devices");
     conn.checkOKAY();
     const std::string data = conn.readAdbReturnMessage();
@@ -730,7 +1037,7 @@ std::vector<std::unique_ptr<BAASAdbDevice>> BAASAdbClient::iter_device()
 {
     std::vector<std::unique_ptr<BAASAdbDevice>> devices;
     std::vector<std::pair<std::string, int>> dList;
-    list_device(dList);
+    list_device(dList, host, port, socketTimeout);
     for (const auto& entry : dList) {
         if (entry.second == 1) {
             devices.push_back(std::make_unique<BAASAdbDevice>(this, entry.first));

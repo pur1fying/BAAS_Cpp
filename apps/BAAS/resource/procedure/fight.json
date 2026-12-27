@@ -141,7 +141,7 @@
   "fight_confirm_skip_animation": {
     "procedure_type": 0,
     "max_execute_time": 5,
-    "ends": "fight_skip_animation_confirmed",
+    "ends": "fight_pause-button_appear",
     "possibles": [
       ["common_skip-animation-notice_appear", 762, 507, 0.3]
     ]
