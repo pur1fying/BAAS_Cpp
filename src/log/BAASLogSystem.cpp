@@ -2,42 +2,49 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
-#include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-
-#include <spdlog/async_logger.h>
-#include <spdlog/details/os.h>
-#include <spdlog/details/thread_pool.h>
-#ifdef __ANDROID__
-#include <spdlog/sinks/android_sink.h>
-#endif
 
 #include "BAASExceptions.h"
 #include "BAASLogInternal.h"
 
 BAAS_NAMESPACE_BEGIN
 
-struct BAASLogTargetNode {
-    std::atomic<std::uint8_t> level{static_cast<std::uint8_t>(BAASLogLevel::OFF)};
-    std::string target;
-};
-
 struct BAASLogOwnedField {
     std::string key;
-    BAASLogFieldKind kind = BAASLogFieldKind::STRING;
     std::string str_val;
-    std::int64_t i64_val = 0;
-    std::uint64_t u64_val = 0;
-    double dbl_val = 0.0;
-    bool bool_val = false;
+    union {
+        std::int64_t i64_val = 0;
+        std::uint64_t u64_val;
+        double dbl_val;
+        bool bool_val;
+    };
+    BAASLogFieldKind kind = BAASLogFieldKind::STRING;
+
+    [[nodiscard]] BAASLogFieldView as_view() const noexcept
+    {
+        BAASLogFieldView out{};
+        out.key = key;
+        out.kind = kind;
+        switch (kind) {
+            case BAASLogFieldKind::STRING: out.str_val = str_val; break;
+            case BAASLogFieldKind::INT64: out.i64_val = i64_val; break;
+            case BAASLogFieldKind::UINT64: out.u64_val = u64_val; break;
+            case BAASLogFieldKind::DOUBLE: out.dbl_val = dbl_val; break;
+            case BAASLogFieldKind::BOOL: out.bool_val = bool_val; break;
+        }
+        return out;
+    }
 };
 
 struct BAASLogBoundContext {
@@ -47,97 +54,504 @@ struct BAASLogBoundContext {
 namespace {
 
 constexpr std::uint8_t kLevelOff = static_cast<std::uint8_t>(BAASLogLevel::OFF);
+constexpr std::size_t kWorkerBatchSize = 256U;
+constexpr std::size_t kInlineBuildLimit = 2048U;
 
-std::atomic<bool> g_registry_destroyed{false};
+void lower_atomic_floor(std::atomic<std::uint8_t>& floor_atom, BAASLogLevel level) noexcept
+{
+    if (level == BAASLogLevel::OFF) {
+        return;
+    }
+    const auto target = static_cast<std::uint8_t>(level);
+    std::uint8_t cur = floor_atom.load(std::memory_order_relaxed);
+    while (target < cur &&
+           !floor_atom.compare_exchange_weak(cur, target, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
 
-struct LogRuntimeState {
-    std::shared_ptr<spdlog::details::thread_pool> thread_pool;
-    std::shared_ptr<spdlog::async_logger> async_logger;
+void append_field_to_record(BAASLogRecord& dst, const BAASLogFieldView& fv)
+{
+    BAASLogRecordField out{};
+    out.key_offset = dst.text_blob.size();
+    out.key_len = fv.key.size();
+    dst.text_blob.append(fv.key.data(), fv.key.size());
+    out.kind = fv.kind;
+    switch (fv.kind) {
+        case BAASLogFieldKind::STRING:
+            out.str_ref = BAASLogStrSpan{dst.text_blob.size(), fv.str_val.size()};
+            dst.text_blob.append(fv.str_val.data(), fv.str_val.size());
+            break;
+        case BAASLogFieldKind::INT64: out.i64_val = fv.i64_val; break;
+        case BAASLogFieldKind::UINT64: out.u64_val = fv.u64_val; break;
+        case BAASLogFieldKind::DOUBLE: out.dbl_val = fv.dbl_val; break;
+        case BAASLogFieldKind::BOOL: out.bool_val = fv.bool_val; break;
+    }
+    dst.fields.push_back(out);
+}
+
+void populate_record(
+        BAASLogRecord& dst,
+        std::chrono::system_clock::time_point timestamp,
+        BAASLogLevel level,
+        std::string_view target,
+        std::string_view event,
+        const std::shared_ptr<const BAASLogBoundContext>& bound,
+        std::span<const BAASLogFieldView> fields,
+        std::size_t text_hint
+)
+{
+    dst.clamp_buffers();
+    dst.timestamp = timestamp;
+    dst.level = level;
+    dst.target_len = target.size();
+    dst.event_len = event.size();
+    dst.text_blob.clear();
+    if (dst.text_blob.capacity() < text_hint) {
+        dst.text_blob.reserve(text_hint);
+    }
+    dst.text_blob.append(target.data(), target.size());
+    dst.text_blob.append(event.data(), event.size());
+
+    dst.fields.clear();
+    dst.fields.reserve((bound ? bound->fields.size() : 0U) + fields.size());
+    if (bound) {
+        for (const BAASLogOwnedField& bf : bound->fields) {
+            const bool overridden = std::any_of(fields.begin(), fields.end(), [&](const BAASLogFieldView& fv) {
+                return fv.key == bf.key;
+            });
+            if (!overridden) {
+                append_field_to_record(dst, bf.as_view());
+            }
+        }
+    }
+    const bool dedup = fields.size() > 1 && fields.size() <= 32;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (dedup) {
+            bool shadowed = false;
+            for (std::size_t j = i + 1; j < fields.size(); ++j) {
+                if (fields[j].key == fields[i].key) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) {
+                continue;
+            }
+        }
+        append_field_to_record(dst, fields[i]);
+    }
+}
+
+struct BAASLogDispatchConfig {
+    std::shared_ptr<const BAASLogFormatContext> fmt_ctx;
     std::shared_ptr<BAASDailyRotatingFileSink> file_sink;
     std::shared_ptr<BAASNonBlockingStderrSink> stderr_sink;
     std::shared_ptr<BAASRingBufferSink> ring_sink;
-    std::shared_ptr<BAASFlushFenceSink> fence_sink;
+    BAASLogFormat file_format = BAASLogFormat::JSONL;
+    BAASLogFormat stderr_format = BAASLogFormat::JSONL;
+    BAASLogLevel initial_file_level = BAASLogLevel::TRACE;
+    BAASLogLevel initial_stderr_level = BAASLogLevel::TRACE;
+    bool android_logcat = false;
+};
+
+class BAASAsyncLogQueue final {
+public:
+    BAASAsyncLogQueue(std::size_t capacity, BAASLogOverflowPolicy overflow_policy, BAASLogDispatchConfig dispatch)
+        : capacity_(std::max<std::size_t>(capacity, 64U)),
+          overflow_policy_(overflow_policy),
+          dispatch_(std::move(dispatch)),
+          file_level_(static_cast<std::uint8_t>(dispatch_.initial_file_level)),
+          stderr_level_(static_cast<std::uint8_t>(dispatch_.initial_stderr_level))
+    {
+        ring_.resize(capacity_);
+        batch_.resize(kWorkerBatchSize);
+        jsonl_buf_.reserve(1024);
+        text_buf_.reserve(512);
+        worker_ = std::thread([this]() { worker_loop(); });
+    }
+
+    ~BAASAsyncLogQueue() noexcept { stop_and_join(); }
+    BAASAsyncLogQueue(const BAASAsyncLogQueue&) = delete;
+    BAASAsyncLogQueue& operator=(const BAASAsyncLogQueue&) = delete;
+
+    void lower_sink_floors(BAASLogLevel level) noexcept
+    {
+        lower_atomic_floor(file_level_, level);
+        lower_atomic_floor(stderr_level_, level);
+    }
+
+    void enqueue(
+            std::chrono::system_clock::time_point timestamp,
+            BAASLogLevel level,
+            std::string_view target,
+            std::string_view event,
+            const std::shared_ptr<const BAASLogBoundContext>& bound,
+            std::span<const BAASLogFieldView> fields
+    )
+    {
+        std::size_t text_hint = target.size() + event.size();
+        if (bound) {
+            for (const BAASLogOwnedField& bf : bound->fields) {
+                text_hint += bf.key.size() + (bf.kind == BAASLogFieldKind::STRING ? bf.str_val.size() : 0U);
+            }
+        }
+        for (const BAASLogFieldView& fv : fields) {
+            text_hint += fv.key.size() + (fv.kind == BAASLogFieldKind::STRING ? fv.str_val.size() : 0U);
+        }
+
+        BAASLogRecord staged;
+        const bool build_outside = text_hint > kInlineBuildLimit;
+        if (build_outside) {
+            populate_record(staged, timestamp, level, target, event, bound, fields, text_hint);
+        }
+
+        bool notify_worker = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (accepting_stopped_) {
+                return;
+            }
+            if (count_ == capacity_) {
+                if (overflow_policy_ == BAASLogOverflowPolicy::BLOCK) {
+                    ++block_waiters_;
+                    not_full_cv_.wait(lock, [this]() { return accepting_stopped_ || count_ < capacity_; });
+                    --block_waiters_;
+                    if (accepting_stopped_) {
+                        return;
+                    }
+                } else {
+                    head_ = (head_ + 1) % capacity_;
+                    --count_;
+                    overrun_count_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            notify_worker = (count_ == 0);
+            BAASLogRecord& slot = ring_[(head_ + count_) % capacity_];
+            if (build_outside) {
+                slot = std::move(staged);
+            } else {
+                populate_record(slot, timestamp, level, target, event, bound, fields, text_hint);
+            }
+            slot.seq = ++next_enqueue_seq_;
+            ++count_;
+        }
+        if (notify_worker) {
+            not_empty_cv_.notify_one();
+        }
+    }
+
+    void flush() noexcept
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (worker_stopped_) {
+            return;
+        }
+        const std::uint64_t my_epoch = ++flush_requested_epoch_;
+        pending_flushes_.emplace_back(next_enqueue_seq_, my_epoch);
+        not_empty_cv_.notify_one();
+        flush_cv_.wait(lock, [this, my_epoch]() { return worker_stopped_ || flush_completed_epoch_ >= my_epoch; });
+    }
+
+    void request_stop_accepting() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            accepting_stopped_ = true;
+        }
+        not_full_cv_.notify_all();
+    }
+
+    void stop_and_join() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            accepting_stopped_ = true;
+            stopping_ = true;
+        }
+        not_full_cv_.notify_all();
+        not_empty_cv_.notify_one();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    [[nodiscard]] std::size_t overrun_count() const noexcept { return overrun_count_.load(std::memory_order_relaxed); }
+
+    void try_snapshot_pending_after(
+            std::uint64_t last_ring_seq,
+            std::vector<BAASLogRecord>& out_records,
+            std::size_t max_total
+    ) noexcept
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || count_ == 0) {
+            return;
+        }
+        try {
+            for (std::size_t i = 0; i < count_; ++i) {
+                const BAASLogRecord& rec = ring_[(head_ + i) % capacity_];
+                if (rec.seq > last_ring_seq) {
+                    out_records.push_back(rec);
+                }
+            }
+            if (out_records.size() > max_total) {
+                out_records.erase(
+                        out_records.begin(),
+                        out_records.begin() + static_cast<std::ptrdiff_t>(out_records.size() - max_total));
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    void flush_sinks() noexcept
+    {
+        if (dispatch_.file_sink) {
+            dispatch_.file_sink->flush();
+        }
+        if (dispatch_.stderr_sink) {
+            dispatch_.stderr_sink->flush();
+        }
+    }
+
+    void dispatch_record(const BAASLogRecord& rec, bool& batch_needs_file_flush) noexcept
+    {
+        try {
+            if (dispatch_.ring_sink) {
+                dispatch_.ring_sink->push(rec);
+            }
+            const auto rec_lvl = static_cast<std::uint8_t>(rec.level);
+            const bool send_file = dispatch_.file_sink && rec_lvl >= file_level_.load(std::memory_order_relaxed);
+            const bool send_stderr = (dispatch_.stderr_sink || dispatch_.android_logcat) &&
+                                     rec_lvl >= stderr_level_.load(std::memory_order_relaxed);
+            if (!send_file && !send_stderr) {
+                return;
+            }
+
+            bool has_jsonl = false;
+            bool has_text = false;
+            auto get_fmt = [&](BAASLogFormat fmt) -> std::string_view {
+                std::string& dst = (fmt == BAASLogFormat::JSONL) ? jsonl_buf_ : text_buf_;
+                bool& ready = (fmt == BAASLogFormat::JSONL) ? has_jsonl : has_text;
+                if (!ready) {
+                    dst.clear();
+                    baas_format_log_record(rec, *dispatch_.fmt_ctx, fmt, ts_cache_, scratch_, dst);
+                    ready = true;
+                }
+                return dst;
+            };
+
+            if (send_file) {
+                dispatch_.file_sink->write_line(rec.timestamp, get_fmt(dispatch_.file_format));
+                if (rec.level >= BAASLogLevel::WARN) {
+                    batch_needs_file_flush = true;
+                }
+            }
+            if (send_stderr) {
+                const std::string_view line = get_fmt(dispatch_.stderr_format);
+#ifdef __ANDROID__
+                baas_write_android_logcat(rec.level, line);
+#else
+                dispatch_.stderr_sink->write_line(line);
+#endif
+            }
+        } catch (...) {
+        }
+    }
+
+    void worker_loop() noexcept
+    {
+        for (;;) {
+            std::size_t popped = 0;
+            bool queue_now_empty = false;
+            bool stopping_now = false;
+            bool need_flush = false;
+            std::uint64_t drained_up_to = 0;
+            std::uint64_t max_flush_epoch = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                not_empty_cv_.wait(lock, [this]() { return count_ > 0 || stopping_ || !pending_flushes_.empty(); });
+                const std::uint64_t observed_enqueued = next_enqueue_seq_;
+                while (popped < kWorkerBatchSize && count_ > 0) {
+                    std::swap(batch_[popped++], ring_[head_]);
+                    head_ = (head_ + 1) % capacity_;
+                    --count_;
+                }
+                queue_now_empty = (count_ == 0);
+                stopping_now = stopping_;
+                if (popped == 0 && stopping_now && pending_flushes_.empty()) {
+                    flush_sinks();
+                    worker_stopped_ = true;
+                    flush_cv_.notify_all();
+                    return;
+                }
+                drained_up_to = queue_now_empty ? observed_enqueued : batch_[popped - 1].seq;
+                if (!pending_flushes_.empty() && (queue_now_empty || drained_up_to >= pending_flushes_.front().first)) {
+                    need_flush = true;
+                    max_flush_epoch = pending_flushes_.back().second;
+                }
+                if (popped > 0 && block_waiters_ > 0) {
+                    not_full_cv_.notify_all();
+                }
+            }
+
+            bool batch_needs_file_flush = false;
+            for (std::size_t i = 0; i < popped; ++i) {
+                dispatch_record(batch_[i], batch_needs_file_flush);
+            }
+            if (need_flush || (stopping_now && queue_now_empty)) {
+                flush_sinks();
+            } else if (batch_needs_file_flush && dispatch_.file_sink) {
+                dispatch_.file_sink->flush();
+            }
+            if (need_flush) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                while (!pending_flushes_.empty() &&
+                       pending_flushes_.front().first <= drained_up_to &&
+                       pending_flushes_.front().second <= max_flush_epoch) {
+                    flush_completed_epoch_ = std::max(flush_completed_epoch_, pending_flushes_.front().second);
+                    pending_flushes_.pop_front();
+                }
+                flush_cv_.notify_all();
+            }
+        }
+    }
+
+    std::size_t capacity_ = 8192;
+    BAASLogOverflowPolicy overflow_policy_ = BAASLogOverflowPolicy::OVERRUN_OLDEST;
+    BAASLogDispatchConfig dispatch_;
+    std::atomic<std::uint8_t> file_level_{static_cast<std::uint8_t>(BAASLogLevel::TRACE)};
+    std::atomic<std::uint8_t> stderr_level_{static_cast<std::uint8_t>(BAASLogLevel::TRACE)};
+
+    std::mutex mutex_;
+    std::condition_variable not_empty_cv_;
+    std::condition_variable not_full_cv_;
+    std::condition_variable flush_cv_;
+    std::vector<BAASLogRecord> ring_;
+    std::size_t head_ = 0;
+    std::size_t count_ = 0;
+    std::size_t block_waiters_ = 0;
+    std::uint64_t next_enqueue_seq_ = 0;
+    std::uint64_t flush_requested_epoch_ = 0;
+    std::uint64_t flush_completed_epoch_ = 0;
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> pending_flushes_;
+    bool accepting_stopped_ = false;
+    bool stopping_ = false;
+    bool worker_stopped_ = false;
+    std::atomic<std::size_t> overrun_count_{0};
+
+    std::vector<BAASLogRecord> batch_;
+    BAASUtcTimestampCache ts_cache_;
+    std::string scratch_;
+    std::string jsonl_buf_;
+    std::string text_buf_;
+    std::thread worker_;
+};
+
+struct LogRuntimeState {
+    std::shared_ptr<const BAASLogFormatContext> fmt_ctx;
+    std::shared_ptr<BAASDailyRotatingFileSink> file_sink;
+    std::shared_ptr<BAASNonBlockingStderrSink> stderr_sink;
+    std::shared_ptr<BAASRingBufferSink> ring_sink;
+    std::unique_ptr<BAASAsyncLogQueue> queue;
     BAASLogClockFn clock_fn;
     BAASLogLevel default_level = BAASLogLevel::INFO;
     bool initialized = false;
 
-    ~LogRuntimeState() noexcept
+    std::mutex use_mutex;
+    std::condition_variable use_done_cv;
+    std::size_t active_users = 0;
+    bool closing = false;
+    bool stopped = false;
+
+    [[nodiscard]] bool try_begin_use() noexcept
     {
-        try {
-            if (fence_sink) {
-                fence_sink->mark_shutdown();
-            }
-            if (async_logger) {
-                async_logger->flush();
-            }
-            // Destroy thread pool first so the single worker drains and joins before sinks close.
-            thread_pool.reset();
-            async_logger.reset();
-            file_sink.reset();
-            stderr_sink.reset();
-            ring_sink.reset();
-            fence_sink.reset();
-        } catch (...) {
+        std::lock_guard<std::mutex> lock(use_mutex);
+        if (closing) {
+            return false;
+        }
+        ++active_users;
+        return true;
+    }
+
+    void end_use() noexcept
+    {
+        std::lock_guard<std::mutex> lock(use_mutex);
+        if (active_users > 0 && --active_users == 0 && closing) {
+            use_done_cv.notify_all();
         }
     }
+
+    void stop_and_join() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(use_mutex);
+            if (stopped) {
+                return;
+            }
+            closing = true;
+        }
+        if (queue) {
+            queue->request_stop_accepting();
+        }
+        {
+            std::unique_lock<std::mutex> lock(use_mutex);
+            use_done_cv.wait(lock, [this]() { return active_users == 0; });
+            stopped = true;
+        }
+        if (queue) {
+            queue->stop_and_join();
+            queue.reset();
+        }
+        file_sink.reset();
+        stderr_sink.reset();
+        ring_sink.reset();
+    }
+
+    ~LogRuntimeState() noexcept { stop_and_join(); }
+};
+
+struct ScopedRuntimeUser {
+    std::shared_ptr<LogRuntimeState> state;
+    explicit ScopedRuntimeUser(std::shared_ptr<LogRuntimeState> s) noexcept : state(std::move(s)) {}
+    ~ScopedRuntimeUser() noexcept { if (state) { state->end_use(); } }
+    ScopedRuntimeUser(const ScopedRuntimeUser&) = delete;
+    ScopedRuntimeUser& operator=(const ScopedRuntimeUser&) = delete;
 };
 
 struct LogRegistry {
-    // Nodes are shared_ptr-owned so static BAASModuleLogger handles never dangle during teardown.
+    // Lock hierarchy: lifecycle_mutex -> mutex -> runtime_mutex.
+    std::mutex lifecycle_mutex;
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<BAASLogTargetNode>> by_target;
     std::map<std::string, BAASLogLevel> filters;
-
     std::shared_mutex runtime_mutex;
     std::shared_ptr<LogRuntimeState> runtime;
-
-    ~LogRegistry() noexcept
-    {
-        g_registry_destroyed.store(true, std::memory_order_release);
-        std::shared_ptr<LogRuntimeState> old_state;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            filters.clear();
-            for (auto& [name, node] : by_target) {
-                if (node) {
-                    node->level.store(kLevelOff, std::memory_order_relaxed);
-                }
-            }
-            std::unique_lock<std::shared_mutex> wlock(runtime_mutex);
-            old_state = std::move(runtime);
-        }
-        if (old_state && old_state->fence_sink) {
-            old_state->fence_sink->mark_shutdown();
-        }
-        old_state.reset();
-    }
 };
 
+// Immortal singleton avoids static-teardown races on registry mutexes during process exit.
 LogRegistry& log_registry()
 {
-    static LogRegistry instance;
-    return instance;
+    static LogRegistry* instance = []() {
+        auto* reg = new LogRegistry();
+        (void)std::atexit([]() noexcept { BAASLogSystem::shutdown(); });
+        return reg;
+    }();
+    return *instance;
 }
 
-bool target_matches_prefix(
-        std::string_view target,
-        std::string_view prefix
-) noexcept
+bool target_matches_prefix(std::string_view target, std::string_view prefix) noexcept
 {
     if (prefix.empty()) {
         return true;
     }
-    if (target.size() < prefix.size() || target.substr(0, prefix.size()) != prefix) {
-        return false;
-    }
-    return target.size() == prefix.size() || target[prefix.size()] == '.';
+    return target.size() >= prefix.size() &&
+           target.substr(0, prefix.size()) == prefix &&
+           (target.size() == prefix.size() || target[prefix.size()] == '.');
 }
 
 BAASLogLevel resolve_target_level_locked(
-        const LogRegistry& reg,
-        std::string_view target,
-        bool initialized,
-        BAASLogLevel default_level
+        const LogRegistry& reg, std::string_view target, bool initialized, BAASLogLevel default_level
 ) noexcept
 {
     if (!initialized) {
@@ -147,10 +561,7 @@ BAASLogLevel resolve_target_level_locked(
     bool found = false;
     std::size_t best_len = 0;
     for (const auto& [prefix, lvl] : reg.filters) {
-        if (!target_matches_prefix(target, prefix)) {
-            continue;
-        }
-        if (!found || prefix.size() >= best_len) {
+        if (target_matches_prefix(target, prefix) && (!found || prefix.size() >= best_len)) {
             found = true;
             best_len = prefix.size();
             matched = lvl;
@@ -159,19 +570,13 @@ BAASLogLevel resolve_target_level_locked(
     return matched;
 }
 
-void refresh_all_target_levels_locked(
-        LogRegistry& reg,
-        bool initialized,
-        BAASLogLevel default_level
-) noexcept
+void refresh_all_target_levels_locked(LogRegistry& reg, bool initialized, BAASLogLevel default_level) noexcept
 {
     for (auto& [name, node] : reg.by_target) {
-        if (!node) {
-            continue;
+        if (node) {
+            const BAASLogLevel lvl = resolve_target_level_locked(reg, node->target, initialized, default_level);
+            node->level.store(static_cast<std::uint8_t>(lvl), std::memory_order_relaxed);
         }
-        const BAASLogLevel lvl =
-                resolve_target_level_locked(reg, node->target, initialized, default_level);
-        node->level.store(static_cast<std::uint8_t>(lvl), std::memory_order_relaxed);
     }
 }
 
@@ -202,127 +607,36 @@ std::vector<std::string> collect_redaction_secrets(const BAASLogConfig& config)
         }
     }
     if (config.redact_env_ipc_token) {
-        std::string token = read_env_var("BAAS_IPC_TOKEN");
-        if (!token.empty()) {
+        if (std::string token = read_env_var("BAAS_IPC_TOKEN"); !token.empty()) {
             secrets.push_back(std::move(token));
         }
     }
-    std::sort(
-            secrets.begin(),
-            secrets.end(),
-            [](const std::string& a, const std::string& b) {
-                if (a.size() != b.size()) {
-                    return a.size() > b.size();
-                }
-                return a < b;
-            }
-    );
+    std::sort(secrets.begin(), secrets.end(), [](const std::string& a, const std::string& b) {
+        return a.size() != b.size() ? a.size() > b.size() : a < b;
+    });
     secrets.erase(std::unique(secrets.begin(), secrets.end()), secrets.end());
     return secrets;
 }
 
-class BinaryRecordWriter {
-public:
-    BinaryRecordWriter(
-            char* stack_buf,
-            std::size_t stack_cap
-    ) noexcept
-        : stack_buf_(stack_buf),
-          stack_cap_(stack_cap)
-    {
-    }
-
-    void write_bytes(
-            const void* src,
-            std::size_t len
-    )
-    {
-        if (len == 0) {
-            return;
-        }
-        if (!use_heap_ && size_ + len <= stack_cap_) {
-            std::memcpy(stack_buf_ + size_, src, len);
-            size_ += len;
-            return;
-        }
-        if (!use_heap_) {
-            heap_buf_.reserve(std::max<std::size_t>(size_ + len, stack_cap_ * 2));
-            heap_buf_.append(stack_buf_, size_);
-            use_heap_ = true;
-        }
-        heap_buf_.append(static_cast<const char*>(src), len);
-        size_ += len;
-    }
-
-    template <typename T>
-    void write_pod(T value)
-    {
-        write_bytes(&value, sizeof(T));
-    }
-
-    [[nodiscard]] std::string_view view() const noexcept
-    {
-        return use_heap_ ? std::string_view(heap_buf_.data(), heap_buf_.size())
-                         : std::string_view(stack_buf_, size_);
-    }
-
-private:
-    char* stack_buf_ = nullptr;
-    std::size_t stack_cap_ = 0;
-    std::size_t size_ = 0;
-    bool use_heap_ = false;
-    std::string heap_buf_;
-};
-
-void write_field_binary(
-        BinaryRecordWriter& writer,
-        const BAASLogFieldView& field
-)
+void detach_and_stop_runtime_locked(LogRegistry& reg, bool clear_filters) noexcept
 {
-    const auto key_len = static_cast<std::uint16_t>(
-            std::min<std::size_t>(field.key.size(), std::numeric_limits<std::uint16_t>::max())
-    );
-    writer.write_pod(key_len);
-    writer.write_bytes(field.key.data(), key_len);
-    writer.write_pod(static_cast<std::uint8_t>(field.kind));
-    switch (field.kind) {
-        case BAASLogFieldKind::STRING: {
-            const auto str_len = static_cast<std::uint32_t>(
-                    std::min<std::size_t>(field.str_val.size(), std::numeric_limits<std::uint32_t>::max())
-            );
-            writer.write_pod(str_len);
-            writer.write_bytes(field.str_val.data(), str_len);
-            break;
+    std::shared_ptr<LogRuntimeState> old_state;
+    {
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        if (clear_filters) {
+            reg.filters.clear();
         }
-        case BAASLogFieldKind::INT64:
-            writer.write_pod(field.i64_val);
-            break;
-        case BAASLogFieldKind::UINT64:
-            writer.write_pod(field.u64_val);
-            break;
-        case BAASLogFieldKind::DOUBLE:
-            writer.write_pod(field.dbl_val);
-            break;
-        case BAASLogFieldKind::BOOL:
-            writer.write_pod(static_cast<std::uint8_t>(field.bool_val ? 1u : 0u));
-            break;
+        for (auto& [name, node] : reg.by_target) {
+            if (node) {
+                node->level.store(kLevelOff, std::memory_order_relaxed);
+            }
+        }
+        std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
+        old_state = std::move(reg.runtime);
     }
-}
-
-void write_owned_field_binary(
-        BinaryRecordWriter& writer,
-        const BAASLogOwnedField& field
-)
-{
-    BAASLogFieldView view;
-    view.key = field.key;
-    view.kind = field.kind;
-    view.str_val = field.str_val;
-    view.i64_val = field.i64_val;
-    view.u64_val = field.u64_val;
-    view.dbl_val = field.dbl_val;
-    view.bool_val = field.bool_val;
-    write_field_binary(writer, view);
+    if (old_state) {
+        old_state->stop_and_join();
+    }
 }
 
 } // namespace
@@ -330,75 +644,43 @@ void write_owned_field_binary(
 std::string_view baas_log_level_name(BAASLogLevel level) noexcept
 {
     switch (level) {
-        case BAASLogLevel::TRACE:
-            return "trace";
-        case BAASLogLevel::DEBUG:
-            return "debug";
-        case BAASLogLevel::INFO:
-            return "info";
-        case BAASLogLevel::WARN:
-            return "warn";
-        case BAASLogLevel::ERR:
-            return "error";
-        case BAASLogLevel::CRIT:
-            return "critical";
+        case BAASLogLevel::TRACE: return "trace";
+        case BAASLogLevel::DEBUG: return "debug";
+        case BAASLogLevel::INFO: return "info";
+        case BAASLogLevel::WARN: return "warn";
+        case BAASLogLevel::ERR: return "error";
+        case BAASLogLevel::CRIT: return "critical";
         case BAASLogLevel::OFF:
-        default:
-            return "off";
+        default: return "off";
     }
 }
 
-bool baas_try_parse_log_level(
-        std::string_view text,
-        BAASLogLevel& out
-) noexcept
+bool baas_try_parse_log_level(std::string_view text, BAASLogLevel& out) noexcept
 {
-    std::string lower;
-    lower.reserve(text.size());
-    for (const char ch : text) {
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (text.empty() || text.size() > 8) {
+        return false;
     }
-    if (lower == "trace") {
-        out = BAASLogLevel::TRACE;
-        return true;
+    std::array<char, 8> buf{};
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(text[i]);
+        buf[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch);
     }
-    if (lower == "debug") {
-        out = BAASLogLevel::DEBUG;
-        return true;
-    }
-    if (lower == "info") {
-        out = BAASLogLevel::INFO;
-        return true;
-    }
-    if (lower == "warn" || lower == "warning") {
-        out = BAASLogLevel::WARN;
-        return true;
-    }
-    if (lower == "err" || lower == "error") {
-        out = BAASLogLevel::ERR;
-        return true;
-    }
-    if (lower == "crit" || lower == "critical" || lower == "fatal") {
-        out = BAASLogLevel::CRIT;
-        return true;
-    }
-    if (lower == "off" || lower == "none") {
-        out = BAASLogLevel::OFF;
-        return true;
-    }
+    const std::string_view lower(buf.data(), text.size());
+    if (lower == "trace") { out = BAASLogLevel::TRACE; return true; }
+    if (lower == "debug") { out = BAASLogLevel::DEBUG; return true; }
+    if (lower == "info") { out = BAASLogLevel::INFO; return true; }
+    if (lower == "warn" || lower == "warning") { out = BAASLogLevel::WARN; return true; }
+    if (lower == "err" || lower == "error") { out = BAASLogLevel::ERR; return true; }
+    if (lower == "crit" || lower == "critical" || lower == "fatal") { out = BAASLogLevel::CRIT; return true; }
+    if (lower == "off" || lower == "none") { out = BAASLogLevel::OFF; return true; }
     return false;
 }
 
-bool BAASLogThrottleState::try_acquire(
-        std::int64_t interval_ms,
-        std::uint64_t& suppressed_out
-) noexcept
+bool BAASLogThrottleState::try_acquire(std::int64_t interval_ms, std::uint64_t& suppressed_out) noexcept
 {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()
-    ).count();
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     const std::int64_t min_interval = interval_ms < 0 ? 0 : interval_ms;
-
     std::int64_t prev = last_emit_ms.load(std::memory_order_relaxed);
     for (;;) {
         const bool first_emit = (prev == (std::numeric_limits<std::int64_t>::min)());
@@ -408,11 +690,7 @@ bool BAASLogThrottleState::try_acquire(
             return false;
         }
         if (last_emit_ms.compare_exchange_weak(
-                    prev,
-                    now_ms,
-                    std::memory_order_acq_rel,
-                    std::memory_order_relaxed
-            )) {
+                    prev, now_ms, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             suppressed_out = suppressed.exchange(0, std::memory_order_acq_rel);
             return true;
         }
@@ -423,354 +701,49 @@ BAASModuleLogger::BAASModuleLogger(
         std::shared_ptr<const BAASLogTargetNode> node,
         std::shared_ptr<const BAASLogBoundContext> bound
 ) noexcept
-    : level_ptr_(node ? &node->level : nullptr),
-      node_(std::move(node)),
+    : node_(std::move(node)),
       bound_(std::move(bound))
 {
 }
 
-std::string_view BAASModuleLogger::target() const noexcept
+BAASModuleLogger BAASModuleLogger::with_raw(std::span<const BAASLogFieldView> fields) const
 {
-    return node_ != nullptr ? std::string_view(node_->target) : std::string_view{};
-}
-
-BAASModuleLogger BAASModuleLogger::with_raw(
-        const BAASLogFieldView* fields,
-        std::size_t field_count
-) const
-{
-    if (field_count == 0 || fields == nullptr) {
+    if (fields.empty()) {
         return *this;
     }
     auto next = std::make_shared<BAASLogBoundContext>();
-    const std::size_t base_count = bound_ ? bound_->fields.size() : 0U;
-    next->fields.reserve(base_count + field_count);
+    next->fields.reserve((bound_ ? bound_->fields.size() : 0U) + fields.size());
     if (bound_) {
         next->fields.insert(next->fields.end(), bound_->fields.begin(), bound_->fields.end());
     }
-    for (std::size_t i = 0; i < field_count; ++i) {
-        BAASLogOwnedField owned;
-        owned.key.assign(fields[i].key.data(), fields[i].key.size());
-        owned.kind = fields[i].kind;
-        if (owned.kind == BAASLogFieldKind::STRING) {
-            owned.str_val.assign(fields[i].str_val.data(), fields[i].str_val.size());
+    for (const BAASLogFieldView& fv : fields) {
+        BAASLogOwnedField owned{};
+        owned.key.assign(fv.key.data(), fv.key.size());
+        owned.kind = fv.kind;
+        switch (fv.kind) {
+            case BAASLogFieldKind::STRING: owned.str_val.assign(fv.str_val.data(), fv.str_val.size()); break;
+            case BAASLogFieldKind::INT64: owned.i64_val = fv.i64_val; break;
+            case BAASLogFieldKind::UINT64: owned.u64_val = fv.u64_val; break;
+            case BAASLogFieldKind::DOUBLE: owned.dbl_val = fv.dbl_val; break;
+            case BAASLogFieldKind::BOOL: owned.bool_val = fv.bool_val; break;
         }
-        owned.i64_val = fields[i].i64_val;
-        owned.u64_val = fields[i].u64_val;
-        owned.dbl_val = fields[i].dbl_val;
-        owned.bool_val = fields[i].bool_val;
-        next->fields.push_back(std::move(owned));
+        auto it = std::find_if(next->fields.begin(), next->fields.end(), [&](const BAASLogOwnedField& e) {
+            return e.key == owned.key;
+        });
+        if (it != next->fields.end()) {
+            *it = std::move(owned);
+        } else {
+            next->fields.push_back(std::move(owned));
+        }
     }
     return BAASModuleLogger(node_, std::move(next));
 }
 
 void BAASModuleLogger::emit_raw(
-        BAASLogLevel level,
-        std::string_view event,
-        const BAASLogFieldView* fields,
-        std::size_t field_count
+        BAASLogLevel level, std::string_view event, std::span<const BAASLogFieldView> fields
 ) const noexcept
 {
-    if (!should_log(level) || g_registry_destroyed.load(std::memory_order_acquire)) {
-        return;
-    }
-    try {
-        LogRegistry& reg = log_registry();
-        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-        const auto& state = reg.runtime;
-        if (!state || !state->initialized || !state->async_logger) {
-            return;
-        }
-
-        std::array<char, 512> stack_buf{};
-        BinaryRecordWriter writer(stack_buf.data(), stack_buf.size());
-        writer.write_bytes(kBAASLogBinaryMagic.data(), kBAASLogBinaryMagic.size());
-
-        const std::string_view target_sv = target();
-        const auto target_len = static_cast<std::uint16_t>(
-                std::min<std::size_t>(target_sv.size(), (std::numeric_limits<std::uint16_t>::max)())
-        );
-        writer.write_pod(target_len);
-        writer.write_bytes(target_sv.data(), target_len);
-
-        const auto event_len = static_cast<std::uint16_t>(
-                std::min<std::size_t>(event.size(), (std::numeric_limits<std::uint16_t>::max)())
-        );
-        writer.write_pod(event_len);
-        writer.write_bytes(event.data(), event_len);
-
-        const std::size_t bound_count = bound_ ? bound_->fields.size() : 0U;
-        const std::size_t max_fields = (std::numeric_limits<std::uint16_t>::max)();
-        const std::size_t total_fields = std::min<std::size_t>(bound_count + field_count, max_fields);
-        writer.write_pod(static_cast<std::uint16_t>(total_fields));
-
-        std::size_t emitted = 0;
-        if (bound_) {
-            for (const BAASLogOwnedField& bf : bound_->fields) {
-                if (emitted >= total_fields) {
-                    break;
-                }
-                write_owned_field_binary(writer, bf);
-                ++emitted;
-            }
-        }
-        if (fields != nullptr) {
-            for (std::size_t i = 0; i < field_count && emitted < total_fields; ++i) {
-                write_field_binary(writer, fields[i]);
-                ++emitted;
-            }
-        }
-
-        const auto now = state->clock_fn ? state->clock_fn() : std::chrono::system_clock::now();
-        const std::string_view payload = writer.view();
-        state->async_logger->log(
-                now,
-                spdlog::source_loc{},
-                baas_to_spdlog_level(level),
-                spdlog::string_view_t(payload.data(), payload.size())
-        );
-    } catch (...) {
-    }
-}
-
-BAASModuleLogger baas_get_logger(std::string_view target)
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return BAASModuleLogger{};
-    }
-    LogRegistry& reg = log_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    const std::string key(target);
-    auto it = reg.by_target.find(key);
-    if (it != reg.by_target.end() && it->second) {
-        return BAASModuleLogger(it->second, nullptr);
-    }
-
-    auto node = std::make_shared<BAASLogTargetNode>();
-    node->target = key;
-
-    bool initialized = false;
-    BAASLogLevel default_level = BAASLogLevel::OFF;
-    {
-        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-        if (reg.runtime && reg.runtime->initialized) {
-            initialized = true;
-            default_level = reg.runtime->default_level;
-        }
-    }
-    const BAASLogLevel eff = resolve_target_level_locked(reg, node->target, initialized, default_level);
-    node->level.store(static_cast<std::uint8_t>(eff), std::memory_order_relaxed);
-    reg.by_target.emplace(node->target, node);
-    return BAASModuleLogger(std::move(node), nullptr);
-}
-
-void BAASLogSystem::init(const BAASLogConfig& config)
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return;
-    }
-    shutdown();
-
-    const bool wants_file =
-            (config.mode == BAASLogMode::FILE_ONLY || config.mode == BAASLogMode::STDERR_AND_FILE);
-    const bool wants_stderr =
-            (config.mode == BAASLogMode::STDERR_ONLY || config.mode == BAASLogMode::STDERR_AND_FILE);
-
-    if (wants_file && config.log_dir.empty()) {
-        throw ValueError("BAASLogConfig::log_dir must be set when file logging is enabled");
-    }
-
-    auto fmt_ctx = std::make_shared<BAASLogFormatContext>();
-    fmt_ctx->pid = static_cast<std::int64_t>(spdlog::details::os::pid());
-    fmt_ctx->role = config.role;
-    fmt_ctx->config_id = config.config_id;
-    fmt_ctx->run_id = config.run_id;
-    fmt_ctx->redact_secrets = collect_redaction_secrets(config);
-
-    auto state = std::make_shared<LogRuntimeState>();
-    state->clock_fn = config.clock_fn;
-    state->default_level = config.default_level;
-
-    std::vector<spdlog::sink_ptr> sinks;
-
-    if (wants_file) {
-        state->file_sink = std::make_shared<BAASDailyRotatingFileSink>(
-                config.log_dir,
-                config.role,
-                config.config_id,
-                fmt_ctx->pid,
-                config.file_format,
-                config.max_file_size_bytes,
-                config.max_rotated_files,
-                config.clock_fn
-        );
-        state->file_sink->set_formatter(std::make_unique<BAASLogFormatter>(fmt_ctx, config.file_format));
-        state->file_sink->set_level(baas_to_spdlog_level(config.file_level));
-        sinks.push_back(state->file_sink);
-
-        if (config.sweep_on_init) {
-            (void)baas_sweep_log_retention(
-                    config.log_dir,
-                    config.retention,
-                    config.clock_fn,
-                    state->file_sink->current_file_path()
-            );
-        }
-    }
-
-#ifdef __ANDROID__
-    if (wants_stderr) {
-        auto android_sink = std::make_shared<spdlog::sinks::android_sink_mt>("BAAS");
-        android_sink->set_formatter(std::make_unique<BAASLogFormatter>(fmt_ctx, config.stderr_format));
-        android_sink->set_level(baas_to_spdlog_level(config.stderr_level));
-        sinks.push_back(std::move(android_sink));
-    }
-#else
-    if (wants_stderr) {
-        state->stderr_sink = std::make_shared<BAASNonBlockingStderrSink>(
-                fmt_ctx,
-                config.stderr_format,
-                config.clock_fn
-        );
-        state->stderr_sink->set_formatter(std::make_unique<BAASLogFormatter>(fmt_ctx, config.stderr_format));
-        state->stderr_sink->set_level(baas_to_spdlog_level(config.stderr_level));
-        sinks.push_back(state->stderr_sink);
-    }
-#endif
-
-    if (config.ringbuffer_capacity > 0) {
-        state->ring_sink = std::make_shared<BAASRingBufferSink>(config.ringbuffer_capacity);
-        state->ring_sink->set_formatter(std::make_unique<BAASLogFormatter>(fmt_ctx, BAASLogFormat::JSONL));
-        state->ring_sink->set_level(spdlog::level::trace);
-        sinks.push_back(state->ring_sink);
-    }
-
-    std::weak_ptr<BAASDailyRotatingFileSink> weak_file = state->file_sink;
-    std::weak_ptr<BAASNonBlockingStderrSink> weak_stderr = state->stderr_sink;
-    state->fence_sink = std::make_shared<BAASFlushFenceSink>([weak_file, weak_stderr]() {
-        if (auto fs = weak_file.lock()) {
-            fs->flush();
-        }
-        if (auto ss = weak_stderr.lock()) {
-            ss->flush();
-        }
-    });
-    state->fence_sink->set_level(spdlog::level::trace);
-    sinks.push_back(state->fence_sink);
-
-    const std::size_t q_size = std::max<std::size_t>(config.async_queue_size, 64U);
-    state->thread_pool = std::make_shared<spdlog::details::thread_pool>(q_size, 1U);
-    const auto overflow = (config.overflow_policy == BAASLogOverflowPolicy::BLOCK)
-                                  ? spdlog::async_overflow_policy::block
-                                  : spdlog::async_overflow_policy::overrun_oldest;
-
-    state->async_logger = std::make_shared<spdlog::async_logger>(
-            "baas",
-            sinks.begin(),
-            sinks.end(),
-            state->thread_pool,
-            overflow
-    );
-    state->async_logger->set_level(spdlog::level::trace);
-    state->initialized = true;
-
-    LogRegistry& reg = log_registry();
-    {
-        std::lock_guard<std::mutex> lock(reg.mutex);
-        {
-            std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
-            reg.runtime = state;
-        }
-        refresh_all_target_levels_locked(reg, true, state->default_level);
-    }
-}
-
-void BAASLogSystem::shutdown() noexcept
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return;
-    }
-    try {
-        LogRegistry& reg = log_registry();
-        std::shared_ptr<LogRuntimeState> old_state;
-        {
-            std::lock_guard<std::mutex> lock(reg.mutex);
-            reg.filters.clear();
-            for (auto& [name, node] : reg.by_target) {
-                if (node) {
-                    node->level.store(kLevelOff, std::memory_order_relaxed);
-                }
-            }
-            std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
-            old_state = std::move(reg.runtime);
-        }
-        if (old_state && old_state->fence_sink) {
-            old_state->fence_sink->mark_shutdown();
-        }
-        // Resetting old_state runs ~LogRuntimeState() once no flush() waiter holds it.
-        old_state.reset();
-    } catch (...) {
-    }
-}
-
-bool BAASLogSystem::is_initialized() noexcept
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return false;
-    }
-    LogRegistry& reg = log_registry();
-    std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-    return reg.runtime && reg.runtime->initialized;
-}
-
-void BAASLogSystem::set_level_filter(
-        std::string_view target_prefix,
-        BAASLogLevel level
-)
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return;
-    }
-    LogRegistry& reg = log_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    reg.filters[std::string(target_prefix)] = level;
-
-    bool initialized = false;
-    BAASLogLevel default_level = BAASLogLevel::OFF;
-    {
-        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-        if (reg.runtime && reg.runtime->initialized) {
-            initialized = true;
-            default_level = reg.runtime->default_level;
-        }
-    }
-    refresh_all_target_levels_locked(reg, initialized, default_level);
-}
-
-void BAASLogSystem::clear_level_filters()
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return;
-    }
-    LogRegistry& reg = log_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    reg.filters.clear();
-
-    bool initialized = false;
-    BAASLogLevel default_level = BAASLogLevel::OFF;
-    {
-        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-        if (reg.runtime && reg.runtime->initialized) {
-            initialized = true;
-            default_level = reg.runtime->default_level;
-        }
-    }
-    refresh_all_target_levels_locked(reg, initialized, default_level);
-}
-
-void BAASLogSystem::flush() noexcept
-{
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+    if (!should_log(level)) {
         return;
     }
     try {
@@ -779,47 +752,209 @@ void BAASLogSystem::flush() noexcept
         {
             std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
             state = reg.runtime;
+            if (!state || !state->initialized || !state->queue || !state->try_begin_use()) {
+                return;
+            }
         }
-        if (!state || !state->initialized || !state->async_logger || !state->fence_sink) {
-            return;
+        ScopedRuntimeUser guard(state);
+        const auto now = state->clock_fn ? state->clock_fn() : std::chrono::system_clock::now();
+        state->queue->enqueue(now, level, node_->target, event, bound_, fields);
+    } catch (...) {
+    }
+}
+
+BAASModuleLogger baas_get_logger(std::string_view target)
+{
+    LogRegistry& reg = log_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const std::string key(target);
+    if (auto it = reg.by_target.find(key); it != reg.by_target.end() && it->second) {
+        return BAASModuleLogger(it->second, nullptr);
+    }
+    auto node = std::make_shared<BAASLogTargetNode>();
+    node->target = key;
+    bool initialized = false;
+    BAASLogLevel default_level = BAASLogLevel::OFF;
+    {
+        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+        if (reg.runtime && reg.runtime->initialized) {
+            initialized = true;
+            default_level = reg.runtime->default_level;
         }
-        const auto logger = state->async_logger;
-        const auto fence = state->fence_sink;
-        std::uint64_t target_epoch = 0;
+    }
+    node->level.store(
+            static_cast<std::uint8_t>(resolve_target_level_locked(reg, node->target, initialized, default_level)),
+            std::memory_order_relaxed);
+    reg.by_target.emplace(node->target, node);
+    return BAASModuleLogger(std::move(node), nullptr);
+}
+
+void BAASLogSystem::init(const BAASLogConfig& config)
+{
+    LogRegistry& reg = log_registry();
+    std::lock_guard<std::mutex> life_lock(reg.lifecycle_mutex);
+
+    const bool wants_file = config.mode == BAASLogMode::FILE_ONLY || config.mode == BAASLogMode::STDERR_AND_FILE;
+    const bool wants_stderr = config.mode == BAASLogMode::STDERR_ONLY || config.mode == BAASLogMode::STDERR_AND_FILE;
+    if (wants_file && config.log_dir.empty()) {
+        throw ValueError("BAASLogConfig::log_dir must be set when file logging is enabled");
+    }
+
+    bool had_active = false;
+    {
+        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+        had_active = static_cast<bool>(reg.runtime);
+    }
+    if (had_active) {
+        detach_and_stop_runtime_locked(reg, true);
+    }
+
+    auto fmt_ctx = std::make_shared<BAASLogFormatContext>();
+    fmt_ctx->pid = baas_current_pid();
+    fmt_ctx->role = config.role;
+    fmt_ctx->config_id = config.config_id;
+    fmt_ctx->run_id = config.run_id;
+    fmt_ctx->redact_secrets = collect_redaction_secrets(config);
+    baas_prepare_format_context(*fmt_ctx);
+
+    auto state = std::make_shared<LogRuntimeState>();
+    state->fmt_ctx = fmt_ctx;
+    state->clock_fn = config.clock_fn;
+    state->default_level = config.default_level;
+
+    if (wants_file) {
+        state->file_sink = std::make_shared<BAASDailyRotatingFileSink>(
+                config.log_dir, config.role, config.config_id, fmt_ctx->pid, config.file_format,
+                config.max_file_size_bytes, config.max_rotated_files, config.retention,
+                config.sweep_on_init, config.clock_fn);
+        if (config.sweep_on_init) {
+            (void)baas_sweep_log_retention(
+                    config.log_dir, config.retention, config.clock_fn, state->file_sink->current_file_path());
+        }
+    }
+#ifndef __ANDROID__
+    if (wants_stderr) {
+        state->stderr_sink = std::make_shared<BAASNonBlockingStderrSink>(fmt_ctx, config.stderr_format, config.clock_fn);
+    }
+#endif
+    if (config.ringbuffer_capacity > 0) {
+        state->ring_sink = std::make_shared<BAASRingBufferSink>(config.ringbuffer_capacity);
+    }
+
+    // NULL_SINK with ringbuffer_capacity == 0 needs zero queue memory and zero worker thread.
+    if (wants_file || wants_stderr || state->ring_sink != nullptr) {
+        BAASLogDispatchConfig dispatch{
+                fmt_ctx, state->file_sink, state->stderr_sink, state->ring_sink,
+                config.file_format, config.stderr_format, config.file_level, config.stderr_level, false
+        };
+#ifdef __ANDROID__
+        dispatch.android_logcat = wants_stderr;
+#endif
+        state->queue = std::make_unique<BAASAsyncLogQueue>(
+                config.async_queue_size, config.overflow_policy, std::move(dispatch));
+    }
+    state->initialized = true;
+
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (state->queue) {
+        for (const auto& [prefix, lvl] : reg.filters) {
+            state->queue->lower_sink_floors(lvl);
+        }
+    }
+    {
+        std::unique_lock<std::shared_mutex> wlock(reg.runtime_mutex);
+        reg.runtime = state;
+    }
+    refresh_all_target_levels_locked(reg, true, state->default_level);
+}
+
+void BAASLogSystem::shutdown() noexcept
+{
+    try {
+        LogRegistry& reg = log_registry();
+        std::lock_guard<std::mutex> life_lock(reg.lifecycle_mutex);
+        detach_and_stop_runtime_locked(reg, true);
+    } catch (...) {
+    }
+}
+
+bool BAASLogSystem::is_initialized() noexcept
+{
+    LogRegistry& reg = log_registry();
+    std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+    return reg.runtime && reg.runtime->initialized;
+}
+
+void BAASLogSystem::set_level_filter(std::string_view target_prefix, BAASLogLevel level)
+{
+    LogRegistry& reg = log_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.filters[std::string(target_prefix)] = level;
+    bool initialized = false;
+    BAASLogLevel default_level = BAASLogLevel::OFF;
+    {
+        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+        if (reg.runtime && reg.runtime->initialized) {
+            initialized = true;
+            default_level = reg.runtime->default_level;
+            if (reg.runtime->queue) {
+                reg.runtime->queue->lower_sink_floors(level);
+            }
+        }
+    }
+    refresh_all_target_levels_locked(reg, initialized, default_level);
+}
+
+void BAASLogSystem::flush() noexcept
+{
+    try {
+        LogRegistry& reg = log_registry();
+        std::shared_ptr<LogRuntimeState> state;
         {
-            std::lock_guard<std::mutex> post_lock(fence->post_mutex());
-            if (fence->is_shutdown()) {
+            std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
+            state = reg.runtime;
+            if (!state || !state->initialized || !state->queue || !state->try_begin_use()) {
                 return;
             }
-            target_epoch = fence->allocate_epoch();
-            logger->flush();
         }
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            if (fence->wait_for_epoch(target_epoch, std::chrono::milliseconds(5))) {
-                return;
-            }
-            if (fence->is_shutdown()) {
-                return;
-            }
-            fence->request_inline_flush(target_epoch);
-            logger->flush();
-        }
+        ScopedRuntimeUser guard(state);
+        state->queue->flush();
     } catch (...) {
     }
 }
 
 bool BAASLogSystem::emergency_flush_to(const std::filesystem::path& output_path) noexcept
 {
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
+    if (output_path.empty()) {
         return false;
     }
     try {
-        LogRegistry& reg = log_registry();
-        std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex, std::try_to_lock);
-        if (!rlock.owns_lock() || !reg.runtime || !reg.runtime->ring_sink) {
-            return false;
+        std::vector<BAASLogRecord> snapshot;
+        std::shared_ptr<const BAASLogFormatContext> fmt_ctx;
+        {
+            LogRegistry& reg = log_registry();
+            std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex, std::try_to_lock);
+            if (!rlock.owns_lock() || !reg.runtime || !reg.runtime->ring_sink || !reg.runtime->fmt_ctx) {
+                return false;
+            }
+            std::uint64_t last_ring_seq = 0;
+            if (!reg.runtime->ring_sink->try_snapshot(snapshot, last_ring_seq)) {
+                return false;
+            }
+            if (reg.runtime->queue) {
+                reg.runtime->queue->try_snapshot_pending_after(
+                        last_ring_seq, snapshot, reg.runtime->ring_sink->capacity());
+            }
+            fmt_ctx = reg.runtime->fmt_ctx;
         }
-        return reg.runtime->ring_sink->try_emergency_flush_to(output_path);
+        BAASUtcTimestampCache ts_cache;
+        std::string scratch;
+        std::string output;
+        output.reserve(snapshot.size() * 256U);
+        for (const BAASLogRecord& rec : snapshot) {
+            baas_format_log_record(rec, *fmt_ctx, BAASLogFormat::JSONL, ts_cache, scratch, output);
+        }
+        return baas_write_emergency_file(output_path, output);
     } catch (...) {
         return false;
     }
@@ -827,9 +962,6 @@ bool BAASLogSystem::emergency_flush_to(const std::filesystem::path& output_path)
 
 std::filesystem::path BAASLogSystem::current_log_file()
 {
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return {};
-    }
     LogRegistry& reg = log_registry();
     std::shared_ptr<BAASDailyRotatingFileSink> sink;
     {
@@ -843,28 +975,16 @@ std::filesystem::path BAASLogSystem::current_log_file()
 
 std::uint64_t BAASLogSystem::stderr_dropped_count() noexcept
 {
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return 0;
-    }
     LogRegistry& reg = log_registry();
     std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-    if (!reg.runtime || !reg.runtime->stderr_sink) {
-        return 0;
-    }
-    return reg.runtime->stderr_sink->dropped_count();
+    return (reg.runtime && reg.runtime->stderr_sink) ? reg.runtime->stderr_sink->dropped_count() : 0;
 }
 
 std::size_t BAASLogSystem::queue_overrun_count() noexcept
 {
-    if (g_registry_destroyed.load(std::memory_order_acquire)) {
-        return 0;
-    }
     LogRegistry& reg = log_registry();
     std::shared_lock<std::shared_mutex> rlock(reg.runtime_mutex);
-    if (!reg.runtime || !reg.runtime->thread_pool) {
-        return 0;
-    }
-    return reg.runtime->thread_pool->overrun_counter();
+    return (reg.runtime && reg.runtime->queue) ? reg.runtime->queue->overrun_count() : 0;
 }
 
 std::size_t BAASLogSystem::sweep_retention(
