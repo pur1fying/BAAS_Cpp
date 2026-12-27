@@ -47,7 +47,6 @@ public:
     explicit AutoFight(BAAS* baas);
 
     AutoFight(
-            BAASLogger* logger,
             std::unique_ptr<BattleActionContext> action_context,
             HeadlessHooks hooks,
             int max_threads = 2
@@ -115,7 +114,6 @@ private:
     std::vector<std::uint8_t> _collect_sorted_updater_indices(const UpdaterScheduleFlags& flags) const;
 
     BAAS* baas = nullptr;
-    BAASLogger* logger = nullptr;
     BAASUserConfig* config = nullptr;
     HeadlessHooks headless_hooks_;
     std::filesystem::path workflow_path;
@@ -207,15 +205,7 @@ private:
 
     void _start_state_transition_loop();
 
-    inline void _execute_state_transition()
-    {
-        if (logger) {
-            logger->sub_title("State Transition");
-            logger->BAASInfo("[ " + all_states[_curr_state_idx].name + " ] --> "
-                             "[ " + all_states[_state_trans_next_state_idx.value()].name + " ]");
-        }
-        _curr_state_idx = _state_trans_next_state_idx.value();
-    }
+    void _execute_state_transition();
 
     inline bool _cond_is_pending(std::uint64_t cond_idx) const
     {

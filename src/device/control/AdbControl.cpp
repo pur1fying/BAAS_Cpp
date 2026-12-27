@@ -4,9 +4,17 @@
 
 #include "device/control/AdbControl.h"
 
+#include "log/BAASModuleLogger.h"
+
 using namespace std;
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.control.adb");
+
+} // namespace
 
 AdbControl::AdbControl(BAASConnection* connection) : BaseControl(connection)
 {
@@ -15,7 +23,7 @@ AdbControl::AdbControl(BAASConnection* connection) : BaseControl(connection)
 
 void AdbControl::init()
 {
-    logger->hr("Control Method AdbControl");
+    BAAS_LOG_INFO(kLog, "control.adb.init");
     string res = connection->adb_shell_bytes("echo 000");
     assert(res == "000");
 }
@@ -53,7 +61,7 @@ void AdbControl::long_click(
         double duration
 )
 {
-    logger->BAASInfo("Adb Control Swipe to stimulate long_click");
+    BAAS_LOG_DEBUG(kLog, "control.adb.long_click_via_swipe", "x", x, "y", y, "duration_sec", duration);
     swipe(x, y, x, y, duration);
 }
 

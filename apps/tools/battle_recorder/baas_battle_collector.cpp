@@ -26,7 +26,6 @@
 #include <nlohmann/json.hpp>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "BAAS_version.h"
 #include "BattleFrameRecorder.h"
 #ifdef BAAS_ENABLE_MCAP_RECORDER
@@ -36,6 +35,7 @@
 #include "config/GameServer.h"
 #include "device/BAASConnection.h"
 #include "device/screenshot/BAASScreenshot.h"
+#include "log/BAASLogSystem.h"
 #include "utils/BAASSystemUtil.h"
 
 namespace {
@@ -575,13 +575,16 @@ int main(int argc, char** argv)
         std::signal(SIGINT, posix_signal_handler);
         std::signal(SIGTERM, posix_signal_handler);
 
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+        baas::BAASLogConfig log_cfg;
+        log_cfg.mode = baas::BAASLogMode::STDERR_ONLY;
+        log_cfg.stderr_format = baas::BAASLogFormat::TEXT;
+        log_cfg.role = "battle_collector";
+        baas::BAASLogSystemGuard log_guard(log_cfg);
+
         baas::BAASSystemUtil::initWinsock();
         baas::init_path(opts.resource_root);
         baas::static_config = baas::BAASStaticConfig::getStaticConfig();
         baas::GameServer::init();
-
-        baas::BAASLogger collector_logger(baas::LoggerMode::STDERR_ONLY, "battle_collector");
 
         baas::DeviceConnectConfig conn_cfg;
         conn_cfg.serial = opts.serial;
@@ -590,7 +593,7 @@ int main(int argc, char** argv)
         conn_cfg.language = opts.record_cfg.language == "unknown" ? "auto" : opts.record_cfg.language;
         conn_cfg.emulator_folder_path = opts.emulator_dir;
 
-        baas::BAASConnection conn(conn_cfg, &collector_logger);
+        baas::BAASConnection conn(conn_cfg);
         if (opts.record_cfg.server == "unknown" || opts.record_cfg.server == "auto") {
             opts.record_cfg.server = conn.get_server();
         }

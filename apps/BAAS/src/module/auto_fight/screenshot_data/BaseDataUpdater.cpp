@@ -7,11 +7,6 @@
 
 BAAS_NAMESPACE_BEGIN
 
-BaseDataUpdater::BaseDataUpdater(BAASLogger* logger)
-    : logger(logger)
-{
-}
-
 bool BaseDataUpdater::at_fight_page(const FeatureContext& ctx)
 {
     FeatureCache local_cache(ctx);

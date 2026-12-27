@@ -1,57 +1,46 @@
 #include "config/BAASConfig.h"
 
 #include <fstream>
-#include <iostream>
 #include <vector>
 
 #include "BAASGlobals.h"
+#include "log/BAASModuleLogger.h"
+#include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
-BAASConfig::BAASConfig(
-        const nlohmann::json& j,
-        BAASLogger* in_logger
-)
-    : logger(in_logger != nullptr ? in_logger : BAASGlobalLogger),
-      config(j)
+namespace {
+
+const auto kLog = baas_get_logger("config");
+
+} // namespace
+
+BAASConfig::BAASConfig(const nlohmann::json& j)
+    : config(j)
 {
 }
 
 BAASConfig::BAASConfig(
         const std::filesystem::path& file_path,
-        BAASLogger* in_logger,
         bool create
 )
-    : logger(in_logger != nullptr ? in_logger : BAASGlobalLogger),
-      path(file_path)
+    : path(file_path)
 {
     if (std::filesystem::exists(path)) {
         try {
             std::ifstream file(path);
             config = nlohmann::json::parse(file);
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->sub_title("Config Load");
-                BAASGlobalLogger->Path(path);
-            }
+            BAAS_LOG_DEBUG(kLog, "config.loaded", "path", path);
         } catch (const nlohmann::json::parse_error& e) {
-            if (logger != nullptr) {
-                logger->BAASError("Config");
-                logger->Path(path, 3);
-                logger->BAASError("parse error : " + std::string(e.what()));
-            }
+            BAAS_LOG_ERROR(kLog, "config.parse_error", "path", path, "error", e.what());
             throw ValueError(
-                    "Config parse error in [ " + path.string() + " ] : " + std::string(e.what())
+                    "Config parse error in [ " + BAASTextUtil::path_to_utf8(path) + " ] : " + std::string(e.what())
             );
         }
     } else {
-        if (logger != nullptr) {
-            logger->sub_title("Config Not Exist");
-            logger->Path(path);
-        }
+        BAAS_LOG_WARN(kLog, "config.not_exist", "path", path, "create", create);
         if (create) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Creating new config file.");
-            }
+            BAAS_LOG_INFO(kLog, "config.creating", "path", path);
             if (path.has_parent_path()) {
                 std::filesystem::create_directories(path.parent_path());
             }
@@ -60,12 +49,11 @@ BAASConfig::BAASConfig(
             ofs << "{}";
             return;
         }
-        throw PathError("Config file not exist : [ " + path.string() + " ]");
+        throw PathError("Config file not exist : [ " + BAASTextUtil::path_to_utf8(path) + " ]");
     }
 }
 
 BAASConfig::BAASConfig(int type_id)
-    : logger(BAASGlobalLogger)
 {
     path = BAAS_PROJECT_DIR / "resource";
     switch (type_id) {
@@ -88,26 +76,16 @@ BAASConfig::BAASConfig(int type_id)
         try {
             std::ifstream file(path);
             config = nlohmann::json::parse(file);
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->sub_title("Config Load");
-                BAASGlobalLogger->Path(path);
-            }
+            BAAS_LOG_DEBUG(kLog, "config.loaded", "path", path, "type_id", type_id);
         } catch (const nlohmann::json::parse_error& e) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("Config");
-                BAASGlobalLogger->Path(path, 4);
-                BAASGlobalLogger->BAASError("parse error : " + std::string(e.what()));
-            }
+            BAAS_LOG_ERROR(kLog, "config.parse_error", "path", path, "type_id", type_id, "error", e.what());
             throw ValueError(
-                    "Config parse error in [ " + path.string() + " ] : " + std::string(e.what())
+                    "Config parse error in [ " + BAASTextUtil::path_to_utf8(path) + " ] : " + std::string(e.what())
             );
         }
     } else {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->sub_title("Config Not Exist");
-            BAASGlobalLogger->Path(path);
-        }
-        throw PathError("Config file not exist : [ " + path.string() + " ]");
+        BAAS_LOG_WARN(kLog, "config.not_exist", "path", path, "type_id", type_id);
+        throw PathError("Config file not exist : [ " + BAASTextUtil::path_to_utf8(path) + " ]");
     }
 }
 
@@ -246,14 +224,6 @@ void BAASConfig::my_unflatten()
     config = unflatten_json(config);
 }
 
-void BAASConfig::show(
-        int indent,
-        bool ensure_ascii
-) const
-{
-    std::cout << config.dump(indent, ' ', ensure_ascii) << std::endl;
-}
-
 void BAASConfig::diff(
         const nlohmann::json& j,
         nlohmann::json& result
@@ -272,27 +242,27 @@ void BAASConfig::replace_all(const nlohmann::json& new_config)
     config = new_config;
 }
 
-void BAASConfig::_get_logger()
+void BAASConfig::log_key_created(const std::string& key) const
 {
-    logger = BAASLogger::get(config_name);
+    if (path.empty()) {
+        BAAS_LOG_INFO(kLog, "config.key_created", "key", key);
+    } else {
+        BAAS_LOG_INFO(kLog, "config.key_created", "key", key, "path", path);
+    }
 }
 
 void BAASConfig::_check_p(const std::filesystem::path& rel_path)
 {
-    config_name = rel_path.parent_path().string();
-    _get_logger();
-    config_type = rel_path.filename().string();
+    config_name = BAASTextUtil::path_to_utf8(rel_path.parent_path());
+    config_type = BAASTextUtil::path_to_utf8(rel_path.filename());
 
     if (rel_path.filename().extension() != ".json") {
-        throw ValueError("Config file must be a json file : [ " + rel_path.string() + " ]");
+        throw ValueError("Config file must be a json file : [ " + BAASTextUtil::path_to_utf8(rel_path) + " ]");
     }
     this->path = BAAS_CONFIG_DIR.empty() ? rel_path : (BAAS_CONFIG_DIR / rel_path);
     if (!std::filesystem::exists(this->path)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->sub_title("Config Not Exist");
-            BAASGlobalLogger->Path(this->path);
-        }
-        throw PathError("Config file not exist : [ " + this->path.string() + " ]");
+        BAAS_LOG_WARN(kLog, "config.not_exist", "path", this->path);
+        throw PathError("Config file not exist : [ " + BAASTextUtil::path_to_utf8(this->path) + " ]");
     }
 }
 
@@ -301,18 +271,11 @@ void BAASConfig::_init_config()
     try {
         std::ifstream file(this->path);
         config = nlohmann::json::parse(file);
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->sub_title("Config Load");
-            BAASGlobalLogger->Path(this->path);
-        }
+        BAAS_LOG_DEBUG(kLog, "config.loaded", "path", this->path);
     } catch (const nlohmann::json::parse_error& e) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Config");
-            BAASGlobalLogger->Path(path, 3);
-            BAASGlobalLogger->BAASError("parse error : " + std::string(e.what()));
-        }
+        BAAS_LOG_ERROR(kLog, "config.parse_error", "path", path, "error", e.what());
         throw ValueError(
-                "Config Parse Error in [ " + path.string() + " ] : " + std::string(e.what())
+                "Config Parse Error in [ " + BAASTextUtil::path_to_utf8(path) + " ] : " + std::string(e.what())
         );
     }
 }

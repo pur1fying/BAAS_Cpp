@@ -7,13 +7,19 @@
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "BAASTypes.h"
+#include "log/BAASModuleLogger.h"
 
 using namespace std;
 using namespace cv;
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("util.image");
+
+} // namespace
 
 cv::Mat read_bgr_image(const std::filesystem::path& file)
 {
@@ -41,9 +47,7 @@ bool BAASImageUtil::checkImageBroken(const std::string &path)
     }
     cv::Mat image = cv::imread(path);
     if (image.empty()) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Broken Image Path : " + path);
-        }
+        BAAS_LOG_ERROR(kLog, "image.broken", "path", path);
         return false;
     }
     return true;
@@ -240,14 +244,10 @@ bool BAASImageUtil::save(
     imwrite(savePath, image);
     if (check) {
         if (!filesystem::exists(path)) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("FAIL Save image : [ " + savePath + " ]");
-            }
+            BAAS_LOG_ERROR(kLog, "image.save_failed", "path", savePath);
             return false;
         }
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo("SUCCESS Save image : [ " + savePath + " ]");
-        }
+        BAAS_LOG_INFO(kLog, "image.saved", "path", savePath);
         return true;
     } else return true;
 }

@@ -9,12 +9,14 @@
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("yolo");
 
 double current_time_ms() noexcept
 {
@@ -95,15 +97,11 @@ void BAAS_Yolo_v8::init_model(
     try {
         if (d.modelType == YOLO_DETECT_V8_HALF) {
             if (d.gpu_id < 0) {
-                if (BAASGlobalLogger != nullptr) {
-                    BAASGlobalLogger->BAASError("Fp16 model must use GPU Infer");
-                }
+                BAAS_LOG_ERROR(kLog, "yolo.fp16_requires_gpu", "gpu_id", d.gpu_id);
                 throw RuntimeError("Fp16 model must use GPU Infer");
             }
 #ifndef __CUDA__
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("FP16 YOLO model requires a CUDA-enabled build.");
-            }
+            BAAS_LOG_ERROR(kLog, "yolo.fp16_requires_cuda");
             throw RuntimeError("FP16 YOLO model requires a CUDA-enabled build.");
 #endif
         }
@@ -147,16 +145,10 @@ void BAAS_Yolo_v8::init_model(
                 break;
         }
     } catch (const BAASException& e) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Failed to Init YOLO Model.");
-            BAASGlobalLogger->BAASError(e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "yolo.init_failed", "error", e.what());
         throw RuntimeError(std::string("Failed to Init YOLO Model: ") + e.what());
     } catch (const std::exception& e) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Failed to Init YOLO Model.");
-            BAASGlobalLogger->BAASError(e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "yolo.init_failed", "error", e.what());
         throw RuntimeError(std::string("Failed to Init YOLO Model: ") + e.what());
     }
 }

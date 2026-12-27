@@ -8,9 +8,9 @@
 #include <fstream>
 #include <thread>
 
-#include "BAASLogger.h"
 #include "device/BAASConnectionAttr.h"
 #include "device/utils.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASStringUtil.h"
 #include "utils/BAASSystemUtil.h"
@@ -18,6 +18,8 @@
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("device.adb");
 
 constexpr const char* kAdbOkay = "OKAY";
 constexpr const char* kAdbFail = "FAIL";
@@ -588,9 +590,7 @@ int BAASAdbBaseDevice::push(
         conn->checkOKAY();
         file.close();
     } catch (const AdbError& e) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError(e.what());
-        }
+        BAAS_LOG_ERROR(kLog, "adb.push_failed", "src", src, "dst", dst, "error", e.what());
         throw AdbError("Push file failed.");
     }
 
@@ -600,15 +600,20 @@ int BAASAdbBaseDevice::push(
         if (remoteSize != fileSize) {
             const std::string msg =
                     std::format("Push FAILED. Remote size: {0}, local size: {1}", remoteSize, fileSize);
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("Push file failed.");
-            }
+            BAAS_LOG_ERROR(
+                    kLog,
+                    "adb.push_size_mismatch",
+                    "dst",
+                    dst,
+                    "remote_size",
+                    remoteSize,
+                    "local_size",
+                    fileSize
+            );
             throw AdbError(msg);
         }
     }
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Push SUCCEEDED.");
-    }
+    BAAS_LOG_INFO(kLog, "adb.push_succeeded", "src", src, "dst", dst, "bytes", fileSize);
     return fileSize;
 }
 

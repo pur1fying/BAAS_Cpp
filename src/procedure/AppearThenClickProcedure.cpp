@@ -7,10 +7,14 @@
 #include <utility>
 
 #include "BAASExceptions.h"
+#include "log/BAASModuleLogger.h"
+#include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("procedure.appear_then_click");
 
 struct ExecutionState {
     std::string last_clicked_feature_name;
@@ -45,8 +49,7 @@ void pop_last_clicked_queue(
 void insert_last_clicked_queue(
         ExecutionState& state,
         const std::string& feature_name,
-        int max_click,
-        BAASLogger* log
+        int max_click
 )
 {
     state.last_clicked.push(feature_name);
@@ -77,12 +80,16 @@ void insert_last_clicked_queue(
     }
 
     if (first_slot.second + second_slot.second >= max_click) {
-        if (log != nullptr) {
-            log->BAASInfo(
-                    std::to_string(max_click) + " Clicks Between : " +
-                    first_slot.first + " and " + second_slot.first
-            );
-        }
+        BAAS_LOG_WARN(
+                kLog,
+                "procedure.too_many_clicks",
+                "max_click",
+                max_click,
+                "first_feature",
+                first_slot.first,
+                "second_feature",
+                second_slot.first
+        );
         throw TooManyClicksBetweenTwoClicksError("Too Many clicks between two features.");
     }
 }
@@ -107,7 +114,7 @@ AppearThenClickProcedure::AppearThenClickProcedure(std::unique_ptr<BAASConfig> i
     if (possible_list.is_array()) {
         for (const auto& entry : possible_list) {
             if (entry.is_array() && entry.size() >= 3) {
-                possibles.push_back(_get_click_param(BAASConfig(entry, BAASGlobalLogger)));
+                possibles.push_back(_get_click_param(BAASConfig(entry)));
                 possibles_feature_names.push_back(possibles.back().description);
             }
         }
@@ -153,7 +160,6 @@ void AppearThenClickProcedure::implement(
                 static_cast<long long>(patch->tentative_click->interval_sec * 1000.0);
     }
 
-    BAASLogger* log = context.logger();
     const bool show_log = context.show_compare_log();
 
     ExecutionState state;
@@ -173,26 +179,41 @@ void AppearThenClickProcedure::implement(
 
         const long long this_round_start_time = context.now_ms();
         if (this_round_start_time - state.start_time >= effective_max_execute_time) {
-            if (log != nullptr) {
-                log->hr("Max execute time " + std::to_string(effective_max_execute_time) + "ms reached.");
-                log->BAASError("Looking for End features : ");
-                log->BAASError(end_feature_names);
-                log->BAASError("Looking for Possible features : ");
-                log->BAASError(possibles_feature_names);
+            if (kLog.should_log(BAASLogLevel::ERR)) {
+                std::string ends_joined;
+                std::string possibles_joined;
+                BAASStringUtil::stringJoin(end_feature_names, ", ", ends_joined);
+                BAASStringUtil::stringJoin(possibles_feature_names, ", ", possibles_joined);
+                BAAS_LOG_ERROR(
+                        kLog,
+                        "procedure.max_execute_time_reached",
+                        "max_execute_ms",
+                        effective_max_execute_time,
+                        "ends",
+                        ends_joined,
+                        "possibles",
+                        possibles_joined
+                );
             }
             throw GameStuckError("Max execute time reached.");
         }
 
         if (this_round_start_time - state.last_appeared_time >= max_stuck_time) {
-            if (log != nullptr) {
-                log->hr(
-                        std::to_string(max_stuck_time) +
-                        "ms didn't find any feature, assume game stuck."
+            if (kLog.should_log(BAASLogLevel::ERR)) {
+                std::string ends_joined;
+                std::string possibles_joined;
+                BAASStringUtil::stringJoin(end_feature_names, ", ", ends_joined);
+                BAASStringUtil::stringJoin(possibles_feature_names, ", ", possibles_joined);
+                BAAS_LOG_ERROR(
+                        kLog,
+                        "procedure.game_stuck",
+                        "max_stuck_ms",
+                        max_stuck_time,
+                        "ends",
+                        ends_joined,
+                        "possibles",
+                        possibles_joined
                 );
-                log->BAASError("Looking for End features : ");
-                log->BAASError(end_feature_names);
-                log->BAASError("Looking for Possible features : ");
-                log->BAASError(possibles_feature_names);
             }
             throw GameStuckError("Game stuck.");
         }
@@ -215,9 +236,7 @@ void AppearThenClickProcedure::implement(
 
         for (const auto& end_feature_name : end_feature_names) {
             if (context.feature_appear(end_feature_name, match_output, show_log)) {
-                if (log != nullptr) {
-                    log->BAASInfo("End [ " + end_feature_name + " ]. ");
-                }
+                BAAS_LOG_INFO(kLog, "procedure.end_matched", "feature", end_feature_name);
                 result.matched_end_feature = end_feature_name;
                 return;
             }
@@ -226,9 +245,7 @@ void AppearThenClickProcedure::implement(
         for (std::size_t i = 0; i < possibles.size(); ++i) {
             const std::string& candidate_name = possibles_feature_names[i];
             if (context.feature_appear(candidate_name, match_output, show_log)) {
-                if (log != nullptr) {
-                    log->BAASInfo("Feature [ " + candidate_name + " ] appeared. ");
-                }
+                BAAS_LOG_INFO(kLog, "procedure.possible_appeared", "feature", candidate_name);
                 const long long appeared_now = context.now_ms();
                 state.last_appeared_time = appeared_now;
                 state.last_tentative_click_time = appeared_now;
@@ -258,7 +275,7 @@ void AppearThenClickProcedure::implement(
                                 param.description
                         );
 
-                        insert_last_clicked_queue(state, candidate_name, max_click, log);
+                        insert_last_clicked_queue(state, candidate_name, max_click);
                         pop_last_clicked_queue(state, max_click);
 
                         state.last_clicked_time = context.now_ms();

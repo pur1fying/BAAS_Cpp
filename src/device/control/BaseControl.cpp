@@ -6,8 +6,7 @@
 BAAS_NAMESPACE_BEGIN
 
 BaseControl::BaseControl(BAASConnection* conn)
-    : connection(conn),
-      logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger)
+    : connection(conn)
 {
 }
 

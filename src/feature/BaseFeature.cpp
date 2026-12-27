@@ -4,10 +4,16 @@
 #include <cstddef>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "feature/BAASFeature.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("feature");
+
+} // namespace
 
 BaseFeature::BaseFeature(std::unique_ptr<BAASConfig> in_config)
     : config(std::move(in_config))
@@ -83,20 +89,23 @@ bool BaseFeature::has_or_feature() const
 
 void BaseFeature::_display_basic_info() const
 {
-    if (BAASGlobalLogger == nullptr) {
-        return;
-    }
-    BAASGlobalLogger->BAASInfo("is_primitive        : [ " + std::to_string(is_primitive()) + " ]");
-    BAASGlobalLogger->BAASInfo("and_feature_count   : [ " + std::to_string(and_features.size()) + " ]");
-    BAASGlobalLogger->BAASInfo("or_feature_count    : [ " + std::to_string(or_features.size()) + " ]");
+    BAAS_LOG_DEBUG(
+            kLog,
+            "feature.basic_info",
+            "name",
+            name,
+            "is_primitive",
+            is_primitive(),
+            "and_count",
+            and_features.size(),
+            "or_count",
+            or_features.size()
+    );
 }
 
 void BaseFeature::show() const
 {
-    if (BAASGlobalLogger == nullptr) {
-        return;
-    }
-    BAASGlobalLogger->sub_title("BaseFeature");
+    BAAS_LOG_DEBUG(kLog, "feature.base.show", "name", name);
     _display_basic_info();
 }
 

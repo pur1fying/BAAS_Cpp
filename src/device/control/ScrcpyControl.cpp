@@ -4,9 +4,17 @@
 
 #include "device/control/ScrcpyControl.h"
 
+#include "log/BAASModuleLogger.h"
+
 using namespace std;
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.control.scrcpy");
+
+} // namespace
 
 ScrcpyControl::ScrcpyControl(BAASConnection *connection) : BaseControl(connection)
 {
@@ -15,10 +23,11 @@ ScrcpyControl::ScrcpyControl(BAASConnection *connection) : BaseControl(connectio
 
 void ScrcpyControl::init()
 {
-    logger->hr("Control Method ScrcpyControl Method init.");
-    if (client->get_alive()) logger->BAASInfo("Scrcpy loop already started.");
-    else {
-        logger->BAASInfo("Start Scrcpy loop.");
+    BAAS_LOG_INFO(kLog, "control.scrcpy.init");
+    if (client->get_alive()) {
+        BAAS_LOG_INFO(kLog, "control.scrcpy.already_running");
+    } else {
+        BAAS_LOG_INFO(kLog, "control.scrcpy.starting");
         client->start();
     }
 }

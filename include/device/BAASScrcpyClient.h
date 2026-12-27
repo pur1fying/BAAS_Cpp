@@ -453,7 +453,6 @@ private:
     static std::mutex clients_mutex;
     static std::map<std::string, std::shared_ptr<BAASScrcpyClient>> clients;
 
-    BAASLogger* logger = nullptr;
     FramePool frame_pool_{4};
     std::shared_ptr<const cv::Mat> latest_frame_owner_;
     std::mutex frame_mutex;

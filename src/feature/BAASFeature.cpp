@@ -5,12 +5,18 @@
 #include <functional>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "feature/FilterRGBMatchTemplateFeature.h"
 #include "feature/JudgePointRGBRangeFeature.h"
 #include "feature/MatchTemplateFeature.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("feature");
+
+} // namespace
 
 std::map<std::string, std::unique_ptr<BaseFeature>> BAASFeature::features;
 
@@ -23,11 +29,7 @@ void BAASFeature::load()
 {
     features.clear();
     if (!std::filesystem::exists(BAAS_FEATURE_DIR)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Feature Dir :");
-            BAASGlobalLogger->Path(BAAS_FEATURE_DIR);
-            BAASGlobalLogger->BAASError("Not Exists");
-        }
+        BAAS_LOG_ERROR(kLog, "feature.dir_missing", "path", BAAS_FEATURE_DIR);
         return;
     }
 
@@ -38,23 +40,19 @@ void BAASFeature::load()
         }
     }
     validate_references();
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Totally loaded [ " + std::to_string(total_loaded) + " ] features");
-    }
+    BAAS_LOG_INFO(kLog, "feature.loaded", "count", total_loaded);
 }
 
 int BAASFeature::load_from_json(const std::filesystem::path& path)
 {
-    BAASConfig feature_file(path, BAASGlobalLogger);
+    BAASConfig feature_file(path, false);
     const nlohmann::json& j = feature_file.get_config();
     assert(j.is_object());
     int loaded = 0;
     for (const auto& item : j.items()) {
-        auto temp = std::make_unique<BAASConfig>(item.value(), BAASGlobalLogger);
+        auto temp = std::make_unique<BAASConfig>(item.value());
         if (features.find(item.key()) != features.end()) {
-            if (BAASGlobalLogger != nullptr) {
-                BAASGlobalLogger->BAASError("Feature [ " + item.key() + " ] already exists");
-            }
+            BAAS_LOG_ERROR(kLog, "feature.duplicate", "name", item.key(), "path", path);
             continue;
         }
         int tp = temp->getInt("feature_type", -1);
@@ -73,9 +71,7 @@ int BAASFeature::load_from_json(const std::filesystem::path& path)
                 feature = std::make_unique<JudgePointRGBRangeFeature>(std::move(temp));
                 break;
             default:
-                if (BAASGlobalLogger != nullptr) {
-                    BAASGlobalLogger->BAASError("Feature Type [ " + std::to_string(tp) + " ] not found");
-                }
+                BAAS_LOG_ERROR(kLog, "feature.unknown_type", "name", item.key(), "type", tp);
                 break;
         }
         if (feature) {
@@ -90,12 +86,12 @@ int BAASFeature::load_from_json(const std::filesystem::path& path)
 
 void BAASFeature::show()
 {
-    if (BAASGlobalLogger == nullptr) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    BAASGlobalLogger->hr("Show All Feature Param.");
+    BAAS_LOG_DEBUG(kLog, "feature.list_start", "count", features.size());
     for (const auto& [name, feature] : features) {
-        BAASGlobalLogger->BAASInfo("[ " + name + " ]");
+        BAAS_LOG_DEBUG(kLog, "feature.entry", "name", name);
         feature->show();
     }
 }
@@ -127,9 +123,7 @@ void BAASFeature::validate_references()
                 if (contains(reference)) {
                     return false;
                 }
-                if (BAASGlobalLogger != nullptr) {
-                    BAASGlobalLogger->BAASError("[ " + name + " ] Feature [ " + reference + " ] not found");
-                }
+                BAAS_LOG_ERROR(kLog, "feature.missing_reference", "feature", name, "reference", reference);
                 return true;
             });
         }

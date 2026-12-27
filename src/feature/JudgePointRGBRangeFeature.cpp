@@ -2,10 +2,16 @@
 
 #include <cstddef>
 
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("feature.rgb_range");
+
+} // namespace
 
 const std::map<int, JudgePointRGBRangeFeature::Op> JudgePointRGBRangeFeature::op_map = {
     {0, Op::ALL},
@@ -153,17 +159,23 @@ double JudgePointRGBRangeFeature::self_average_cost(const FeatureContext& contex
 
 void JudgePointRGBRangeFeature::show() const
 {
-    if (BAASGlobalLogger == nullptr) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    BAASGlobalLogger->sub_title("JudgePointRGBRangeFeature");
     _display_basic_info();
-    BAASGlobalLogger->BAASInfo("Op : " + std::to_string(_op));
+    BAAS_LOG_DEBUG(kLog, "feature.rgb_range.show", "op", static_cast<int>(_op), "profiles", rgb_info.size());
     for (const auto& [key, vec] : rgb_info) {
-        BAASGlobalLogger->BAASInfo("Server Language : " + key);
         for (const auto& info : vec) {
-            BAASGlobalLogger->BAASInfo("Position            : " + info.get_position());
-            BAASGlobalLogger->BAASInfo("RGB Range           : " + info.get_rgb_range());
+            BAAS_LOG_DEBUG(
+                    kLog,
+                    "feature.rgb_range.point",
+                    "profile",
+                    key,
+                    "position",
+                    info.get_position(),
+                    "rgb_range",
+                    info.get_rgb_range()
+            );
         }
     }
 }

@@ -17,6 +17,7 @@
 #include "BAASGlobals.h"
 #include "BAASImageResource.h"
 #include "config/BAASStaticConfig.h"
+#include "log/BAASModuleLogger.h"
 #include "module/auto_fight/WorkflowRoute.h"
 #include "module/auto_fight/conditions/ConditionFactory.h"
 #include "module/auto_fight/conditions/condition_runtime_evaluator.h"
@@ -37,6 +38,8 @@
 BAAS_NAMESPACE_BEGIN
 
 namespace {
+
+const auto kLog = baas_get_logger("autofight.core");
 
 bool needs_object_positions(const WorkflowModel& workflow)
 {
@@ -69,11 +72,6 @@ public:
           snapshot_(snapshot),
           cost_updater_(cost_updater)
     {
-    }
-
-    [[nodiscard]] BAASLogger* logger() const noexcept override
-    {
-        return baas_->get_logger();
     }
 
     [[nodiscard]] const NameIndexMap& skill_name_indices() const noexcept override
@@ -153,7 +151,6 @@ private:
 
 AutoFight::AutoFight(BAAS* baas)
     : baas(baas),
-      logger(baas->get_logger()),
       config(baas->get_config()),
       d_update_max_thread(std::max(1, config->getInt("/auto_fight/d_update_max_thread", 4))),
       action_context_(std::make_unique<BaasSessionActionContext>(baas, catalog_, snapshot_, cost_updater_)),
@@ -162,13 +159,11 @@ AutoFight::AutoFight(BAAS* baas)
 }
 
 AutoFight::AutoFight(
-        BAASLogger* logger,
         std::unique_ptr<BattleActionContext> action_context,
         HeadlessHooks hooks,
         int max_threads
 )
     : baas(nullptr),
-      logger(logger),
       config(nullptr),
       headless_hooks_(std::move(hooks)),
       d_update_max_thread(std::max(1, max_threads)),
@@ -179,9 +174,7 @@ AutoFight::AutoFight(
 
 AutoFight::~AutoFight()
 {
-    if (logger) {
-        logger->BAASInfo("AutoFight Exited.");
-    }
+    BAAS_LOG_INFO(kLog, "autofight.exited");
     _wait_d_update_running_thread_end();
     if (scheduler_) {
         scheduler_->shutdown();
@@ -214,22 +207,21 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     const FeatureContext cost_ctx = baas->make_feature_context(false);
 
     // BIT [ 0 ]: cost
-    auto cost_updater = std::make_unique<CostUpdater>(logger, config, catalog_);
+    auto cost_updater = std::make_unique<CostUpdater>(config, catalog_);
     cost_updater_ = cost_updater.get();
     updaters_.push_back(std::move(cost_updater));
     d_updater_map["cost"] = 1ULL << 0;
 
     // BIT [ 1 ]: boss health
-    updaters_.push_back(std::make_unique<BossHealthUpdater>(logger, baas->ocr_backend(), *workflow.boss_health));
+    updaters_.push_back(std::make_unique<BossHealthUpdater>(baas->ocr_backend(), *workflow.boss_health));
     d_updater_map["boss_health"] = 1ULL << 1;
 
     // BIT [ 2 ]: skill name
-    updaters_.push_back(std::make_unique<SkillNameUpdater>(logger, catalog_));
+    updaters_.push_back(std::make_unique<SkillNameUpdater>(catalog_));
     d_updater_map["skill_name"] = 1ULL << 2;
 
     // BIT [ 3 ]: skill cost
     updaters_.push_back(std::make_unique<SkillCostUpdater>(
-            logger,
             baas->ocr_backend(),
             workflow_resources().skill_cost_regions,
             workflow_resources().skill_cost_ocr_model,
@@ -237,17 +229,17 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     d_updater_map["skill_cost"] = 1ULL << 3;
 
     // BIT [ 4 ]: acceleration phase
-    updaters_.push_back(std::make_unique<AccelerationPhaseUpdater>(logger, cost_ctx));
+    updaters_.push_back(std::make_unique<AccelerationPhaseUpdater>(cost_ctx));
     d_updater_map["acc_phase"] = 1ULL << 4;
 
     // BIT [ 5 ]: auto state
-    updaters_.push_back(std::make_unique<AutoStateUpdater>(logger, cost_ctx));
+    updaters_.push_back(std::make_unique<AutoStateUpdater>(cost_ctx));
     d_updater_map["auto_state"] = 1ULL << 5;
 
     // BIT [ 6 ]: object position
     if (needs_object_positions(workflow)) {
         updaters_.push_back(std::make_unique<ObjectPositionUpdater>(
-                logger, config, *workflow.yolo, catalog_, snapshot_));
+                config, *workflow.yolo, catalog_, snapshot_));
         d_updater_map["object_position"] = 1ULL << 6;
     } else {
         // Preserve the bit-7 battle timer even without the bit-6 detector.
@@ -255,7 +247,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     }
 
     // BIT [ 7 ]: battle left time
-    updaters_.push_back(std::make_unique<BattleTimeUpdater>(logger, baas->ocr_backend(), *workflow.battle_time));
+    updaters_.push_back(std::make_unique<BattleTimeUpdater>(baas->ocr_backend(), *workflow.battle_time));
     d_updater_map["battle_time"] = 1ULL << 7;
 
     const auto initial_mask = updaters_[6] ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK : 0ULL;
@@ -326,9 +318,14 @@ void AutoFight::update_data()
                 return false;
             },
             [this](std::uint8_t idx, const std::string& err) {
-                if (logger) {
-                    logger->BAASError("In [ " + updaters_[idx]->data_name() + " ] update | Error: " + err);
-                }
+                BAAS_LOG_ERROR(
+                        kLog,
+                        "autofight.updater_error",
+                        "updater",
+                        updaters_[idx]->data_name(),
+                        "error",
+                        err
+                );
             }
     );
 }
@@ -361,11 +358,7 @@ void AutoFight::init_workflow_file(const std::filesystem::path& explicit_path)
     workflow_path = explicit_path;
     const auto stem_u8 = explicit_path.stem().u8string();
     workflow_name.assign(stem_u8.begin(), stem_u8.end());
-    if (logger) {
-        logger->hr("Load WorkFlow");
-        logger->BAASInfo("Name : " + workflow_name);
-        logger->Path(workflow_path);
-    }
+    BAAS_LOG_INFO(kLog, "autofight.workflow_load", "name", workflow_name, "path", workflow_path);
     _load_and_apply_workflow();
 }
 
@@ -378,13 +371,28 @@ void AutoFight::_load_and_apply_workflow()
     };
     const auto workflow = parse_workflow_file(workflow_path, options);
     for (const auto& diagnostic : workflow.Errors) {
-        const auto message = diagnostic.code + " [ " + diagnostic.path + " ] " + diagnostic.message;
-        if (logger) {
-            if (diagnostic.severity == DiagnosticSeverity::ERROR_DIAGNOSTIC) {
-                logger->BAASError(message);
-            } else {
-                logger->BAASWarn(message);
-            }
+        if (diagnostic.severity == DiagnosticSeverity::ERROR_DIAGNOSTIC) {
+            BAAS_LOG_ERROR(
+                    kLog,
+                    "autofight.workflow_diagnostic",
+                    "code",
+                    diagnostic.code,
+                    "path",
+                    diagnostic.path,
+                    "message",
+                    diagnostic.message
+            );
+        } else {
+            BAAS_LOG_WARN(
+                    kLog,
+                    "autofight.workflow_diagnostic",
+                    "code",
+                    diagnostic.code,
+                    "path",
+                    diagnostic.path,
+                    "message",
+                    diagnostic.message
+            );
         }
     }
     if (workflow.has_errors()) {
@@ -478,9 +486,7 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
         if (resource->resolve_key(catalog_.image_resource_prefix, group, skill_name, res_ptr)) {
             resource->get(res_ptr, img);
         } else {
-            if (logger) {
-                logger->BAASWarn("Image Resource [ " + res_ptr + " ] not find.");
-            }
+            BAAS_LOG_WARN(kLog, "autofight.skill_template_missing", "key", res_ptr);
             continue;
         }
         t_info.template_image = img.image;
@@ -492,9 +498,7 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
         if (resource->resolve_key(catalog_.image_resource_prefix, group, skill_name, res_ptr)) {
             resource->get(res_ptr, img);
         } else {
-            if (logger) {
-                logger->BAASWarn("Image Resource [ " + res_ptr + " ] not find.");
-            }
+            BAAS_LOG_WARN(kLog, "autofight.skill_template_missing", "key", res_ptr);
             continue;
         }
         t_info.template_image = img.image;
@@ -503,20 +507,22 @@ void AutoFight::_init_single_skill_template(const std::string& skill_name)
     }
 
     if (tmpl.skill_active_templates.empty() && tmpl.skill_inactive_templates.empty()) {
-        if (logger) {
-            logger->BAASError("Didn't find any template for skill [ " + skill_name + " ]. Possible reason : ");
-            logger->BAASError("1. Image resource of this skill is not implemented.");
-            logger->BAASError("2. You set the wrong skill name in workflow.");
-        }
+        BAAS_LOG_ERROR(kLog, "autofight.skill_no_templates", "skill", skill_name);
         throw ValueError("Skill Template Not Found");
     }
 
-    if (logger) {
-        logger->BAASInfo("Skill Name: [ " + skill_name + " ]");
-        logger->BAASInfo("Index     : [ " + std::to_string(catalog_.all_possible_skills.size()) + " ]");
-        logger->BAASInfo("Active_T  : [ " + std::to_string(tmpl.skill_active_templates.size()) + " ]");
-        logger->BAASInfo("Inactive_T: [ " + std::to_string(tmpl.skill_inactive_templates.size()) + " ]");
-    }
+    BAAS_LOG_INFO(
+            kLog,
+            "autofight.skill_loaded",
+            "skill",
+            skill_name,
+            "index",
+            catalog_.all_possible_skills.size(),
+            "active_count",
+            tmpl.skill_active_templates.size(),
+            "inactive_count",
+            tmpl.skill_inactive_templates.size()
+    );
 
     catalog_.all_possible_skills.push_back(std::move(tmpl));
 }
@@ -532,17 +538,13 @@ void AutoFight::_resolve_workflow_path(const std::filesystem::path& name)
     }
 
     workflow_path = BAAS_AUTO_FIGHT_WORKFLOW_DIR / workflow_path;
-    if (logger) {
-        logger->hr("Load WorkFlow");
-        logger->BAASInfo("Name : " + workflow_name);
-        logger->BAASInfo("Path : " + workflow_path.string());
-    }
+    BAAS_LOG_INFO(kLog, "autofight.workflow_load", "name", workflow_name, "path", workflow_path);
 }
 
 void AutoFight::_init_skills(const FormationConfig& formation, bool load_templates)
 {
-    if (logger && load_templates) {
-        logger->hr("Init Skills");
+    if (load_templates) {
+        BAAS_LOG_INFO(kLog, "autofight.skills_init_start", "count", formation.all_appeared_skills->size());
     }
     catalog_.skill_name_to_index_map.clear();
     catalog_.all_possible_skills.clear();
@@ -577,31 +579,27 @@ void AutoFight::_init_all_cond(
 
 void AutoFight::display_all_cond_info() const noexcept
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    logger->hr("Display All Conditions");
     display_cond_idx_name_map();
-    logger->sub_title("Cond_Cnt : " + std::to_string(_cond_name_idx_map.size()));
-    logger->BAASLine();
-    const ConditionLogCallback log_fn = [this](const std::string& line) {
-        logger->BAASInfo(line);
+    BAAS_LOG_DEBUG(kLog, "autofight.conditions_summary", "count", _cond_name_idx_map.size());
+    const ConditionLogCallback log_fn = [](const std::string& line) {
+        BAAS_LOG_DEBUG(kLog, "autofight.condition_detail", "detail", line);
     };
     for (const auto& cond : _cond_name_idx_map) {
-        logger->BAASInfo("Name    : " + cond.first);
+        BAAS_LOG_DEBUG(kLog, "autofight.condition_entry", "name", cond.first, "index", cond.second);
         all_cond[cond.second]->display(log_fn);
-        logger->BAASLine();
     }
 }
 
 void AutoFight::display_cond_idx_name_map() const noexcept
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    logger->sub_title("Condition Index Name Mapping");
     for (const auto& cond : _cond_name_idx_map) {
-        logger->BAASInfo(std::to_string(cond.second) + " : [ " + cond.first + " ] ");
+        BAAS_LOG_DEBUG(kLog, "autofight.condition_map", "index", cond.second, "name", cond.first);
     }
 }
 
@@ -619,61 +617,58 @@ void AutoFight::_init_all_state(const WorkflowModel& workflow)
 
 void AutoFight::display_all_state() const noexcept
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    logger->hr("Display All States.");
     display_state_idx_name_map();
-    logger->sub_title("State_Cnt : " + std::to_string(all_states.size()) + " ");
-    logger->BAASLine();
+    BAAS_LOG_DEBUG(kLog, "autofight.states_summary", "count", all_states.size());
     for (std::size_t i = 0; i < all_states.size(); ++i) {
-        logger->BAASInfo("Name      : " + all_states[i].name);
-        logger->BAASInfo("Index     : " + std::to_string(i));
-        if (all_states[i].act_id.has_value()) {
-            logger->BAASInfo("Act_Idx   : " + std::to_string(all_states[i].act_id.value()));
+        BAAS_LOG_DEBUG(
+                kLog,
+                "autofight.state_entry",
+                "index",
+                i,
+                "name",
+                all_states[i].name,
+                "transition_count",
+                all_states[i].transitions.size(),
+                "has_action",
+                all_states[i].act_id.has_value(),
+                "has_default",
+                all_states[i].default_trans.has_value(),
+                "has_action_fail",
+                all_states[i].act_fail_trans.has_value(),
+                "desc",
+                all_states[i].desc
+        );
+        for (const auto& tran : all_states[i].transitions) {
+            BAAS_LOG_DEBUG(
+                    kLog,
+                    "autofight.state_transition_edge",
+                    "state",
+                    all_states[i].name,
+                    "cond_idx",
+                    tran.cond_idx,
+                    "next_idx",
+                    tran.next_sta_idx
+            );
         }
-
-        logger->BAASInfo("T_Cnt     : " + std::to_string(all_states[i].transitions.size()));
-
-        if (all_states[i].default_trans.has_value()) {
-            logger->BAASInfo("D_T_Idx   : " + std::to_string(all_states[i].default_trans.value()));
-        }
-
-        if (all_states[i].act_fail_trans.has_value()) {
-            logger->BAASInfo("A_F_T_Idx : " + std::to_string(all_states[i].act_fail_trans.value()));
-        }
-
-        if (!all_states[i].desc.empty()) {
-            logger->BAASInfo("Desc      : " + all_states[i].desc);
-        }
-
-        if (!all_states[i].transitions.empty()) {
-            logger->BAASInfo("CondIdx  NextIdx");
-            for (const auto& tran : all_states[i].transitions) {
-                logger->BAASInfo(std::format("{:>7}  {:>7}", tran.cond_idx, tran.next_sta_idx));
-            }
-        }
-
-        logger->BAASLine();
     }
 }
 
 void AutoFight::display_state_idx_name_map() const noexcept
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    logger->sub_title("State Index Name Mapping");
     for (const auto& state : _state_name_idx_map) {
-        logger->BAASInfo(std::to_string(state.second) + " : [ " + state.first + " ] ");
+        BAAS_LOG_DEBUG(kLog, "autofight.state_map", "index", state.second, "name", state.first);
     }
 }
 
 void AutoFight::start_state_transition(bool skip_enter_fight)
 {
-    if (logger) {
-        logger->BAASInfo("Auto Fight Start");
-    }
+    BAAS_LOG_INFO(kLog, "autofight.start", "skip_enter_fight", skip_enter_fight);
     try {
         if (skip_enter_fight) {
             ensure_fighting_page();
@@ -733,17 +728,13 @@ void AutoFight::ensure_fighting_page()
 
 void AutoFight::enter_fight()
 {
-    if (logger) {
-        logger->BAASInfo("Enter Fight");
-    }
+    BAAS_LOG_INFO(kLog, "autofight.enter_fight");
     baas->solve_procedure("UI-FROM_PAGE_formation_TO_PAGE_fighting", true);
 }
 
 void AutoFight::restart_fight(bool update_room_left_time)
 {
-    if (logger) {
-        logger->hr("Fight Restart");
-    }
+    BAAS_LOG_INFO(kLog, "autofight.restart_fight");
     baas->solve_procedure("UI-GO-TO_fight_pause_page", true);
     if (update_room_left_time) {
         // Reserved for room timer refresh.
@@ -823,9 +814,14 @@ bool AutoFight::_state_start_trans_cond_j_loop()
                     return false;
                 },
                 [this](std::uint8_t idx, const std::string& err) {
-                    if (logger) {
-                        logger->BAASError("In [ " + updaters_[idx]->data_name() + " ] update | Error: " + err);
-                    }
+                    BAAS_LOG_ERROR(
+                            kLog,
+                            "autofight.updater_error",
+                            "updater",
+                            updaters_[idx]->data_name(),
+                            "error",
+                            err
+                    );
                 }
         );
 
@@ -833,9 +829,24 @@ bool AutoFight::_state_start_trans_cond_j_loop()
             return should_transit;
         }
 
+        // Per-frame recognition dump short-circuits at TRACE level when TRACE is disabled.
         display_screenshot_extracted_data();
     }
     return false;
+}
+
+void AutoFight::_execute_state_transition()
+{
+    const std::uint64_t next_idx = _state_trans_next_state_idx.value();
+    BAAS_LOG_INFO(
+            kLog,
+            "autofight.state_transition",
+            "from",
+            all_states[_curr_state_idx].name,
+            "to",
+            all_states[next_idx].name
+    );
+    _curr_state_idx = next_idx;
 }
 
 void AutoFight::_state_reset_all_cond()
@@ -888,9 +899,14 @@ void AutoFight::_start_state_transition_loop()
                     event_sink_->emit_action_completed(curr_name, act_name, act_ret);
                 }
                 if (!act_ret && all_states[_curr_state_idx].act_fail_trans.has_value()) {
-                    if (logger) {
-                        logger->BAASInfo("Execute State [ Action Fail Transition ]");
-                    }
+                    BAAS_LOG_INFO(
+                            kLog,
+                            "autofight.action_fail_transition",
+                            "state",
+                            curr_name,
+                            "action",
+                            act_name
+                    );
                     _state_trans_next_state_idx = all_states[_curr_state_idx].act_fail_trans.value();
                     _state_trans_cond_list_idx.reset();
                     const std::string next_name = all_states[_state_trans_next_state_idx.value()].name;
@@ -1081,13 +1097,15 @@ void AutoFight::_wait_d_update_running_thread_end()
 
 bool AutoFight::_try_default_trans()
 {
-    if (logger) {
-        logger->sub_title("All trans cond dissatisfied, try default trans");
-    }
+    BAAS_LOG_DEBUG(
+            kLog,
+            "autofight.try_default_transition",
+            "state",
+            all_states[_curr_state_idx].name,
+            "has_default",
+            all_states[_curr_state_idx].default_trans.has_value()
+    );
     if (all_states[_curr_state_idx].default_trans.has_value()) {
-        if (logger) {
-            logger->BAASInfo("[ Default Trans ]");
-        }
         _state_trans_cond_list_idx.reset();
         _state_trans_next_state_idx = all_states[_curr_state_idx].default_trans.value();
         return true;
@@ -1107,9 +1125,7 @@ void AutoFight::update_screenshot()
     baas->i_update_screenshot_array();
     baas->reset_all_feature();
     const auto t_end = BAASChronoUtil::getCurrentTimeMS();
-    if (logger) {
-        logger->BAASInfo("[ Screenshot ] update | Time: " + std::to_string(t_end - t_start) + "ms");
-    }
+    BAAS_LOG_TRACE(kLog, "autofight.screenshot_updated", "elapsed_ms", t_end - t_start);
 }
 
 BAAS_NAMESPACE_END

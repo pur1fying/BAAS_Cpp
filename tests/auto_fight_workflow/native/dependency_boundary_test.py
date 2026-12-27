@@ -31,7 +31,19 @@ def main():
     for path in sources + headers:
         text = path.read_text(encoding="utf-8")
         for include in re.findall(r'^#include\s+[<"]([^>"]+)', text, re.M):
-            assert not any(word in include for word in ("opencv", "onnx", "BAASConfig", "BAASLogger")), (path, include)
+            assert not any(
+                word in include
+                for word in (
+                    "opencv",
+                    "onnx",
+                    "BAASConfig",
+                    "BAASLogger",
+                    "BAASLogSystem.h",
+                    "BAASModuleLogger.h",
+                    "BAASLogTypes.h",
+                    "BAASTextUtil.h",
+                )
+            ), (path, include)
             if include.startswith("module/"):
                 assert include.startswith("module/auto_fight/workflow/"), (path, include)
         if path.suffix == ".h":

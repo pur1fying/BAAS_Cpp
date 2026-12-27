@@ -14,7 +14,6 @@ BAAS_NAMESPACE_BEGIN
 class BossHealthUpdater : public BaseDataUpdater {
 public:
     BossHealthUpdater(
-            BAASLogger* logger,
             IOcrBackend& backend,
             const RecognitionConfig& config
     );

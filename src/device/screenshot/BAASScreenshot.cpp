@@ -15,9 +15,16 @@
 #include "device/screenshot/LDOpenGLScreenshot.h"
 #include "device/screenshot/NemuScreenshot.h"
 #endif // _WIN32
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.screenshot");
+
+} // namespace
 
 const std::set<std::string> BAASScreenshot::available_methods = {
 #ifdef BAAS_DEVICE_ENABLE_SCRCPY
@@ -37,28 +44,19 @@ BAASScreenshot::BAASScreenshot(
         double initial_interval
 )
     : connection(conn),
-      logger(conn != nullptr ? conn->get_logger() : BAASGlobalLogger),
       last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
 {
     assert(connection != nullptr);
-    if (logger != nullptr) {
-        logger->BAASInfo("Available screenshot methods : ");
-        int cnt = 0;
-        for (const auto& m : available_methods) {
-            logger->BAASInfo(std::to_string(++cnt) + " : " + m);
-        }
-    }
+    BAAS_LOG_DEBUG(kLog, "screenshot.available_methods", "count", available_methods.size());
     set_screenshot_method(method);
     set_interval(initial_interval);
 }
 
 BAASScreenshot::BAASScreenshot(
         std::unique_ptr<BaseScreenshot> custom_backend,
-        BAASLogger* explicit_logger,
         double initial_interval
 )
-    : logger(explicit_logger != nullptr ? explicit_logger : BAASGlobalLogger),
-      last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
+    : last_screenshot_time(BAASChronoUtil::getCurrentTimeMS())
 {
     set_backend(std::move(custom_backend), false);
     set_interval(initial_interval);
@@ -121,14 +119,10 @@ void BAASScreenshot::set_interval(double value) noexcept
 {
     interval = static_cast<int>(value * 1000.0);
     if (interval < 0) {
-        if (logger != nullptr) {
-            logger->BAASWarn("Interval should be positive, set to default value 0.3");
-        }
+        BAAS_LOG_WARN(kLog, "screenshot.invalid_interval", "value", value, "fallback_ms", 300);
         interval = 300;
     }
-    if (logger != nullptr) {
-        logger->BAASInfo("Screenshot interval set to " + std::to_string(interval) + "ms");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.interval_set", "interval_ms", interval);
 }
 
 void BAASScreenshot::set_native_pool_capacity(std::size_t max_idle_buffers)
@@ -179,33 +173,25 @@ void BAASScreenshot::set_screenshot_method(
 )
 {
     if (available_methods.find(method) == available_methods.end()) {
-        if (logger != nullptr) {
-            logger->BAASCritical("Unsupported screenshot method : [ " + method + " ]");
-        }
+        BAAS_LOG_CRIT(kLog, "screenshot.unsupported_method", "method", method);
         throw RequestHumanTakeOver("Unsupported screenshot method: " + method);
     }
 
     if (method == screenshot_method && screenshot_instance != nullptr) {
-        if (logger != nullptr) {
-            logger->BAASWarn("Screenshot method already set to " + method);
-        }
+        BAAS_LOG_WARN(kLog, "screenshot.method_unchanged", "method", method);
         return;
     }
 
     if (screenshot_instance != nullptr) {
         if (exit_previous && !exited_) {
-            if (logger != nullptr) {
-                logger->BAASInfo("Exiting current screenshot method : [" + screenshot_method + "]");
-            }
+            BAAS_LOG_INFO(kLog, "screenshot.method_exit", "method", screenshot_method);
             screenshot_instance->exit();
             exited_ = true;
         }
         screenshot_instance.reset();
     }
 
-    if (logger != nullptr) {
-        logger->BAASInfo("Screenshot method : [ " + method + " ]");
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.method_set", "method", method);
     screenshot_method = method;
     if (method == "adb") {
         screenshot_instance = std::make_unique<AdbScreenshot>(connection);
@@ -231,22 +217,16 @@ double BAASScreenshot::get_screen_ratio()
     const ScreenshotFrame frame = capture();
     const int width = frame.native_width();
     const int height = frame.native_height();
-    if (logger != nullptr) {
-        logger->BAASInfo("Screenshot size : " + std::to_string(width) + "x" + std::to_string(height));
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.size", "width", width, "height", height);
     const double long_edge = static_cast<double>((std::max)(width, height));
     const double short_edge = static_cast<double>((std::min)(width, height));
     constexpr double ls_ratio = 9.0 / 16.0;
     if (long_edge <= 0.0 || std::abs((short_edge / long_edge) - ls_ratio) > 1e-3) {
-        if (logger != nullptr) {
-            logger->BAASWarn("Screen ratio is not 16:9");
-        }
+        BAAS_LOG_WARN(kLog, "screenshot.ratio_not_16_9", "width", width, "height", height);
         throw RequestHumanTakeOver("Screen ratio incorrect");
     }
     const double ratio = long_edge / benchmark;
-    if (logger != nullptr) {
-        logger->BAASInfo("Screen ratio : " + std::to_string(ratio));
-    }
+    BAAS_LOG_INFO(kLog, "screenshot.ratio", "ratio", ratio);
     return ratio;
 }
 

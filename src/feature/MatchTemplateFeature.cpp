@@ -3,10 +3,16 @@
 #include <algorithm>
 #include <cassert>
 
-#include "BAASLogger.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("feature.match_template");
+
+} // namespace
 
 MatchTemplateFeature::MatchTemplateFeature(std::unique_ptr<BAASConfig> feature_config)
     : BaseFeature(std::move(feature_config))
@@ -149,18 +155,26 @@ double MatchTemplateFeature::self_average_cost(const FeatureContext& context) co
 
 void MatchTemplateFeature::show() const
 {
-    if (BAASGlobalLogger == nullptr) {
+    if (!kLog.should_log(BAASLogLevel::DEBUG)) {
         return;
     }
-    BAASGlobalLogger->sub_title("MatchTemplateFeature");
     _display_basic_info();
-    BAASGlobalLogger->BAASInfo("Group_name          : [ " + group_name + " ]");
-    BAASGlobalLogger->BAASInfo("Check mean_rgb      : [ " + std::to_string(check_mean_rgb) + " ]");
-    BAASGlobalLogger->BAASInfo(
-            "RGB_diff            : [ " + std::to_string(mean_rgb_diff[0]) + " , " +
-            std::to_string(mean_rgb_diff[1]) + " , " + std::to_string(mean_rgb_diff[2]) + " ]"
+    BAAS_LOG_DEBUG(
+            kLog,
+            "feature.match_template.show",
+            "group_name",
+            group_name,
+            "check_mean_rgb",
+            check_mean_rgb,
+            "diff_r",
+            static_cast<int>(mean_rgb_diff[0]),
+            "diff_g",
+            static_cast<int>(mean_rgb_diff[1]),
+            "diff_b",
+            static_cast<int>(mean_rgb_diff[2]),
+            "threshold",
+            threshold
     );
-    BAASGlobalLogger->BAASInfo("Threshold           : [ " + std::to_string(threshold) + " ]");
 }
 
 BAAS_NAMESPACE_END

@@ -17,7 +17,6 @@
 #include <opencv2/core.hpp>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "BAAS_version.h"
 #include "TimelineJournal.h"
 #include "config/BAASStaticConfig.h"
@@ -25,6 +24,7 @@
 #include "device/BAASConnection.h"
 #include "device/screenshot/BAASPacedFrameStream.h"
 #include "device/screenshot/BAASScreenshot.h"
+#include "log/BAASLogSystem.h"
 #include "utils/BAASSystemUtil.h"
 
 namespace {
@@ -339,13 +339,16 @@ int main(int argc, char** argv)
             opts.resource_root = detect_resource_root(std::filesystem::path(argv[0]));
         }
 
-        baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
+        baas::BAASLogConfig log_cfg;
+        log_cfg.mode = baas::BAASLogMode::STDERR_ONLY;
+        log_cfg.stderr_format = baas::BAASLogFormat::TEXT;
+        log_cfg.role = "screenshot_bench";
+        baas::BAASLogSystemGuard log_guard(log_cfg);
+
         baas::BAASSystemUtil::initWinsock();
         baas::init_path(opts.resource_root);
         baas::static_config = baas::BAASStaticConfig::getStaticConfig();
         baas::GameServer::init();
-
-        baas::BAASLogger bench_logger(baas::LoggerMode::STDERR_ONLY, "screenshot_bench");
 
         baas::DeviceConnectConfig conn_cfg;
         conn_cfg.serial = opts.serial;
@@ -354,7 +357,7 @@ int main(int argc, char** argv)
         conn_cfg.language = opts.language;
         conn_cfg.emulator_folder_path = opts.emulator_dir;
 
-        baas::BAASConnection conn(conn_cfg, &bench_logger);
+        baas::BAASConnection conn(conn_cfg);
 
         nlohmann::json report = {
             {"tool", "baas_screenshot_bench"},

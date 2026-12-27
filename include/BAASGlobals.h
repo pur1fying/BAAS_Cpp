@@ -31,8 +31,6 @@ extern std::string scrcpyJarName;
 
 extern std::filesystem::path BAAS_OUTPUT_DIR;
 
-extern std::string CURRENT_TIME_STRING;
-
 const RuntimePaths& runtime_paths() noexcept;
 
 void apply_runtime_paths(const RuntimePaths& paths);

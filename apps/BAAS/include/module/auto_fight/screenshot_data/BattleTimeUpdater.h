@@ -17,7 +17,6 @@ BAAS_NAMESPACE_BEGIN
 class BattleTimeUpdater : public BaseDataUpdater {
 public:
     BattleTimeUpdater(
-            BAASLogger* logger,
             IOcrBackend& backend,
             const RecognitionConfig& config
     );

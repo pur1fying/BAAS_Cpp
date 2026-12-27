@@ -9,7 +9,6 @@
 
 #include <opencv2/opencv.hpp>
 
-#include "BAASLogger.h"
 #include "ThreadPool.h"
 #include "ocr/CrnnNet.h"
 #include "ocr/DbNet.h"

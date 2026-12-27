@@ -6,8 +6,15 @@
 #include "device/control/NemuControl.h"
 
 #include "device/utils.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("device.control.nemu");
+
+} // namespace
 
 NemuControl::NemuControl(BAASConnection* connection) : BaseControl(connection)
 {
@@ -16,7 +23,7 @@ NemuControl::NemuControl(BAASConnection* connection) : BaseControl(connection)
 
 void NemuControl::init()
 {
-    logger->hr("Control Method NemuControl init");
+    BAAS_LOG_INFO(kLog, "control.nemu.init");
     nemu_connection = BAASNemu::get_instance(connection);
 }
 

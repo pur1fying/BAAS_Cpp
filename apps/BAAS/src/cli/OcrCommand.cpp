@@ -11,7 +11,6 @@
 #include <nlohmann/json.hpp>
 
 #include "BAASGlobals.h"
-#include "BAASLogger.h"
 #include "BAAS_version.h"
 #include "cli/OcrConnection.h"
 #include "config/BAASStaticConfig.h"
@@ -134,7 +133,6 @@ int run_ocr_command(const CliRequest& request)
     if (!suite && (lang.empty() || !request.options.contains("--image"))) {
         throw std::invalid_argument("ocr run requires --lang and --image");
     }
-    BAASLogger::set_global_mode(LoggerMode::NULL_SINK);
     if (suite) {
         return run_suite(request, lang, gpu_id);
     }

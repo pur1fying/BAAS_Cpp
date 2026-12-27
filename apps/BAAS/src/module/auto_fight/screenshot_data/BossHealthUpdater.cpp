@@ -3,16 +3,22 @@
 #include <optional>
 #include <string>
 
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.boss_health");
+
+} // namespace
+
 BossHealthUpdater::BossHealthUpdater(
-        BAASLogger* logger,
         IOcrBackend& backend,
         const RecognitionConfig& config
 )
-    : BaseDataUpdater(logger),
+    : BaseDataUpdater(),
       backend_(backend),
       ocr_model_name(config.model),
       ocr_region(config.region[0], config.region[1], config.region[2], config.region[3]),
@@ -52,19 +58,18 @@ double BossHealthUpdater::estimated_time_cost(const UpdaterScheduleFlags&) const
 
 void BossHealthUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
-    if (!snapshot.boss_current_health.has_value()) {
-        logger->BAASInfo("Boss_C_Health : No Value.");
+    if (snapshot.boss_current_health.has_value()) {
+        BAAS_LOG_TRACE(kLog, "snapshot.current_health", "value", snapshot.boss_current_health.value());
     } else {
-        logger->BAASInfo("Boss_C_Health : [ " + std::to_string(snapshot.boss_current_health.value()) + " ]");
+        BAAS_LOG_TRACE(kLog, "snapshot.current_health", "value", "unknown");
     }
-
-    if (!snapshot.boss_max_health.has_value()) {
-        logger->BAASInfo("Boss_M_Health : No Value.");
+    if (snapshot.boss_max_health.has_value()) {
+        BAAS_LOG_TRACE(kLog, "snapshot.max_health", "value", snapshot.boss_max_health.value());
     } else {
-        logger->BAASInfo("Boss_M_Health : [ " + std::to_string(snapshot.boss_max_health.value()) + " ]");
+        BAAS_LOG_TRACE(kLog, "snapshot.max_health", "value", "unknown");
     }
 }
 

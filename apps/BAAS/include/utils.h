@@ -3,7 +3,6 @@
 
 #include <filesystem>
 
-#include "BAASLogger.h"
 #include "core_defines.h"
 
 BAAS_NAMESPACE_BEGIN

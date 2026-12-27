@@ -1,8 +1,15 @@
 #include "module/auto_fight/actions/restart_handler.h"
 
+#include "log/BAASModuleLogger.h"
 #include "module/auto_fight/workflow/ActionConfig.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("autofight.action.restart");
+
+} // namespace
 
 restart_handler::restart_handler(
         BattleActionContext& ctx,
@@ -14,9 +21,7 @@ restart_handler::restart_handler(
 
 bool restart_handler::execute()
 {
-    if (logger) {
-        logger->hr("Fight Restart");
-    }
+    BAAS_LOG_INFO(kLog, "fight_restart");
     ctx.solve_procedure("UI-GO-TO_fight_pause_page", true);
 
     ctx.snapshot().last_rel_skill_slot_idx.clear();

@@ -14,7 +14,6 @@ BAAS_NAMESPACE_BEGIN
 class SkillCostUpdater : public BaseDataUpdater {
 public:
     SkillCostUpdater(
-            BAASLogger* logger,
             IOcrBackend& backend,
             const std::vector<OcrRegion>& regions,
             const std::string& model,

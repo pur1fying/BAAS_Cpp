@@ -24,9 +24,10 @@
 
 #include "BAAS.h"
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "BAASLocalHttp.h"
 #include "RuntimePaths.h"
+#include "log/BAASLogSystem.h"
+#include "log/BAASModuleLogger.h"
 #include "cli/CliParser.h"
 #include "cli/CrashReport.h"
 #include "cli/InfoCommand.h"
@@ -48,6 +49,8 @@
 #endif
 
 namespace {
+
+const auto kLog = baas::baas_get_logger("cli.main");
 
 std::vector<std::string> collect_utf8_args(int argc, char** argv)
 {
@@ -151,7 +154,7 @@ int main(int argc, char** argv)
     struct LoggerGuard {
         ~LoggerGuard()
         {
-            baas::BAASLogger::shutdown_all();
+            baas::BAASLogSystem::shutdown();
         }
     } logger_guard;
     const std::vector<std::string> utf8_args = collect_utf8_args(argc, argv);
@@ -180,10 +183,8 @@ int main(int argc, char** argv)
             case Command::OCR_TEST:
                 return baas::run_ocr_command(request);
             case Command::MCP:
-                baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
                 return baas::run_auto_fight_mcp_server(request.arguments, BAAS_GIT_COMMIT, request.legacy);
             case Command::CHECK:
-                baas::BAASLogger::set_global_mode(baas::LoggerMode::STDERR_ONLY);
                 return baas::run_workflow_check_cli(request.arguments, BAAS_GIT_COMMIT, "BAAS_APP --check");
             case Command::FIGHT:
                 opts = fight_options(request);
@@ -194,10 +195,21 @@ int main(int argc, char** argv)
                         (format != "text" && format != "json")) {
                         throw std::invalid_argument("Invalid logging option");
                     }
-                    baas::BAASLogger::set_format(format == "json" ? baas::LogFormat::JSONL : baas::LogFormat::TEXT,
-                                                 "fight", opts.run_id);
-                    baas::BAASLogger::set_global_mode(mode == "null" ? baas::LoggerMode::NULL_SINK :
-                            mode == "file" ? baas::LoggerMode::FILE_ONLY : baas::LoggerMode::STDERR_ONLY);
+                    baas::BAASLogConfig log_cfg;
+                    log_cfg.role = "fight";
+                    log_cfg.run_id = opts.run_id;
+                    log_cfg.stderr_format =
+                            (format == "json") ? baas::BAASLogFormat::JSONL : baas::BAASLogFormat::TEXT;
+                    log_cfg.file_format = log_cfg.stderr_format;
+                    if (mode == "null") {
+                        log_cfg.mode = baas::BAASLogMode::NULL_SINK;
+                    } else if (mode == "file") {
+                        log_cfg.mode = baas::BAASLogMode::FILE_ONLY;
+                        log_cfg.log_dir = baas::RuntimePaths::from_project_dir(opts.project_dir).output_dir;
+                    } else {
+                        log_cfg.mode = baas::BAASLogMode::STDERR_ONLY;
+                    }
+                    baas::BAASLogSystem::init(log_cfg);
                 }
                 remote = baas::connect_ocr(request);
                 break;
@@ -280,15 +292,17 @@ int main(int argc, char** argv)
         if (stop_requested.load(std::memory_order_acquire)) {
             return 0;
         }
-        if (baas::BAASGlobalLogger != nullptr) {
-            baas::BAASGlobalLogger->BAASError(e.what());
+        if (baas::BAASLogSystem::is_initialized()) {
+            BAAS_LOG_ERROR(kLog, "fight.human_takeover", "error", e.what());
+            baas::BAASLogSystem::flush();
         } else {
             std::cerr << e.what() << '\n';
         }
         return 1;
     } catch (const std::exception& e) {
-        if (baas::BAASGlobalLogger != nullptr) {
-            baas::BAASGlobalLogger->BAASError(e.what());
+        if (baas::BAASLogSystem::is_initialized()) {
+            BAAS_LOG_ERROR(kLog, "fight.fatal_error", "error", e.what());
+            baas::BAASLogSystem::flush();
         } else {
             std::cerr << e.what() << '\n';
         }

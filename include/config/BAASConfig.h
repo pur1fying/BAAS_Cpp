@@ -15,7 +15,6 @@
 #include <typeinfo>
 
 #include "BAASExceptions.h"
-#include "BAASLogger.h"
 #include "BAASTypes.h"
 #include "utils/BAASTextUtil.h"
 
@@ -25,15 +24,11 @@ class BAASConfig {
 public:
     BAASConfig() = default;
 
-    explicit BAASConfig(
-            const nlohmann::json& j,
-            BAASLogger* logger = BAASGlobalLogger
-    );
+    explicit BAASConfig(const nlohmann::json& j);
 
-    explicit BAASConfig(
+    BAASConfig(
             const std::filesystem::path& path,
-            BAASLogger* logger,
-            bool create = false
+            bool create
     );
 
     explicit BAASConfig(int config_type);
@@ -119,8 +114,7 @@ public:
 
     inline void getBAASConfig(
             const std::string& key,
-            BAASConfig& output,
-            BAASLogger* out_logger = BAASGlobalLogger
+            BAASConfig& output
     ) const
     {
         assert(!key.empty());
@@ -129,11 +123,11 @@ public:
             if (it == config.end()) {
                 throw_key_error("Key [ " + key + " ] not found.");
             }
-            output = BAASConfig(*it, out_logger);
+            output = BAASConfig(*it);
             return;
         }
         try {
-            output = BAASConfig(config.at(nlohmann::json::json_pointer(key)), out_logger);
+            output = BAASConfig(config.at(nlohmann::json::json_pointer(key)));
         } catch (const std::exception&) {
             throw_key_error("Key [ " + key + " ] not found.");
         }
@@ -373,13 +367,7 @@ public:
         if (key[0] != '/') {
             auto it = config.find(key);
             if (it == config.end()) {
-                if (logger != nullptr) {
-                    std::string log = "create key [ " + key + " ]";
-                    if (!path.empty()) {
-                        log += " in config file : [ " + path.string() + " ]";
-                    }
-                    logger->BAASInfo(log);
-                }
+                log_key_created(key);
                 config[key] = value;
             } else if (*it != value) {
                 *it = value;
@@ -451,11 +439,6 @@ public:
 
     void my_unflatten();
 
-    void show(
-            int indent = 4,
-            bool ensure_ascii = false
-    ) const;
-
     void diff(
             const nlohmann::json& j,
             nlohmann::json& result
@@ -477,11 +460,6 @@ public:
         return config_name;
     }
 
-    [[nodiscard]] inline BAASLogger* get_logger() const
-    {
-        return logger;
-    }
-
     [[nodiscard]] inline const std::filesystem::path& get_path() const
     {
         return path;
@@ -495,9 +473,9 @@ public:
 protected:
     void _check_p(const std::filesystem::path& rel_path);
 
-    void _get_logger();
-
     void _init_config();
+
+    void log_key_created(const std::string& key) const;
 
     inline nlohmann::json::iterator findByKey(const std::string& key)
     {
@@ -546,7 +524,6 @@ protected:
         throw TypeError(msg);
     }
 
-    BAASLogger* logger = nullptr;
     nlohmann::json config = nlohmann::json::object();
     std::filesystem::path path;
     std::string config_name;

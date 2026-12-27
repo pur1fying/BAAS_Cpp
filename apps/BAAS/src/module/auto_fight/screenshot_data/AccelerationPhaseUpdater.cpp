@@ -6,22 +6,24 @@
 #include <string>
 
 #include "BAASExceptions.h"
+#include "log/BAASModuleLogger.h"
 
 BAAS_NAMESPACE_BEGIN
 
-AccelerationPhaseUpdater::AccelerationPhaseUpdater(
-        BAASLogger* logger,
-        const FeatureContext& cost_ctx
-)
-    : BaseDataUpdater(logger),
+namespace {
+
+const auto kLog = baas_get_logger("autofight.updater.acc_phase");
+
+} // namespace
+
+AccelerationPhaseUpdater::AccelerationPhaseUpdater(const FeatureContext& cost_ctx)
+    : BaseDataUpdater(),
       _time_cost(0.0)
 {
     for (int i = 1; i <= 3; ++i) {
         const std::string feature_name = "fight_acc_phase" + std::to_string(i);
         if (!BAASFeature::contains(feature_name)) {
-            if (this->logger) {
-                this->logger->BAASError("AccelerationPhaseUpdater Required Feature [ " + feature_name + " ] not exist.");
-            }
+            BAAS_LOG_ERROR(kLog, "required_feature_missing", "feature", feature_name);
             throw ValueError("Required Feature [ " + feature_name + " ] not exist.");
         }
         const BaseFeature& feature = BAASFeature::get_feature(feature_name);
@@ -54,14 +56,13 @@ std::string AccelerationPhaseUpdater::data_name() const
 
 void AccelerationPhaseUpdater::display_data(const BattleSnapshot& snapshot) const
 {
-    if (!logger) {
+    if (!kLog.should_log(BAASLogLevel::TRACE)) {
         return;
     }
     if (!snapshot.acceleration_state.has_value()) {
-        logger->BAASInfo("Acc_State : [  Unknown ]");
+        BAAS_LOG_TRACE(kLog, "snapshot", "acc_state", "unknown");
     } else {
-        logger->BAASInfo("Acc_State : [    " +
-                std::string(1, static_cast<char>('0' + snapshot.acceleration_state.value())) + "     ]");
+        BAAS_LOG_TRACE(kLog, "snapshot", "acc_state", static_cast<int>(snapshot.acceleration_state.value()));
     }
 }
 

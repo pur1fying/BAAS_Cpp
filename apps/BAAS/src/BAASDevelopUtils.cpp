@@ -7,10 +7,17 @@
 
 #include "BAAS.h"
 #include "BAASGlobals.h"
+#include "log/BAASModuleLogger.h"
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASImageUtil.h"
 
 BAAS_NAMESPACE_BEGIN
+
+namespace {
+
+const auto kLog = baas_get_logger("tools.develop");
+
+} // namespace
 
 void BAASDevelopUtils::shotStudentSkill(
         BAAS* baas,
@@ -51,21 +58,33 @@ void BAASDevelopUtils::extract_image_rgb_range(
     if (cut_edge) {
         std::vector<int> rg;
         BAASImageUtil::crop_edge(im, 0b1111, rg, {0, 0, 0}, {0, 0, 0}, im);
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo(
-                    "crop region: " + std::to_string(rg[0]) + " " + std::to_string(rg[1]) + " " +
-                    std::to_string(rg[2]) + " " + std::to_string(rg[3])
-            );
-        }
+        BAAS_LOG_INFO(
+                kLog,
+                "develop.crop_edge",
+                "top",
+                rg[0],
+                "bottom",
+                rg[1],
+                "left",
+                rg[2],
+                "right",
+                rg[3]
+        );
         region.ul.x += rg[2];
         region.ul.y += rg[0];
         region.lr.x -= rg[3];
         region.lr.y -= rg[1];
     }
-    if (BAASGlobalLogger != nullptr) {
-        BAASGlobalLogger->BAASInfo("Region: " + region.to_string());
-        BAASGlobalLogger->BAASInfo("Shape: " + std::to_string(im.cols) + "x" + std::to_string(im.rows));
-    }
+    BAAS_LOG_INFO(
+            kLog,
+            "develop.extract_rgb_range",
+            "region",
+            region.to_string(),
+            "width",
+            im.cols,
+            "height",
+            im.rows
+    );
     cv::imwrite(name + ".png", im);
 }
 
@@ -76,9 +95,7 @@ void BAASDevelopUtils::fight_screenshot_extract(
 {
     std::filesystem::path folder = params.img_folder;
     if (!std::filesystem::exists(folder)) {
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASError("Image Extract Folder does not exist: " + folder.string());
-        }
+        BAAS_LOG_ERROR(kLog, "develop.extract_folder_missing", "path", folder);
         throw PathError("Expected Path Not Exist.");
     }
 
@@ -119,11 +136,14 @@ void BAASDevelopUtils::fight_screenshot_extract(
 
         std::filesystem::path filename = folder / (std::to_string(next_index++) + ".png");
         cv::imwrite(filename.string(), frame.native());
-        if (BAASGlobalLogger != nullptr) {
-            BAASGlobalLogger->BAASInfo(
-                    filename.filename().string() + " saved. Left: " + std::to_string(params.img_count - i)
-            );
-        }
+        BAAS_LOG_INFO(
+                kLog,
+                "develop.screenshot_saved",
+                "file",
+                filename.filename(),
+                "remaining",
+                params.img_count - i
+        );
     }
 }
 

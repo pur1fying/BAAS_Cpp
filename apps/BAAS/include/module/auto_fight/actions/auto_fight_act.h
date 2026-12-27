@@ -49,7 +49,6 @@ public:
 
 private:
     BattleActionContext& ctx;
-    BAASLogger* logger = nullptr;
     std::map<std::string, std::uint64_t> act_name_idx_map;
     std::vector<std::string> act_names;
     std::vector<std::vector<std::unique_ptr<base_handler>>> all_act;
