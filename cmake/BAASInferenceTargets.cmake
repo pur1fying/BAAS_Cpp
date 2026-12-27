@@ -93,7 +93,7 @@ if(BUILD_APP_BAAS OR BUILD_TESTING OR BUILD_BAAS_BENCHMARKS)
             "${BAAS_PROJECT_PATH}/src/yolo/BAAS_yolo.cpp"
     )
     add_library(BAAS::YoloEngine ALIAS BAAS_yolo_engine)
-    _baas_apply_common_compile_options(BAAS_yolo_engine)
+    _baas_apply_strict_compile_options(BAAS_yolo_engine)
     target_link_libraries(
             BAAS_yolo_engine
             PUBLIC

@@ -1,6 +1,5 @@
 #include "config/BAASUserConfig.h"
 
-#include <cassert>
 #include <string>
 #include <vector>
 
@@ -64,7 +63,9 @@ void BAASUserConfig::update_name(const BAASConfig& name_mapping)
     BAAS_LOG_INFO(kLog, "config.user.name_update_start");
     nlohmann::json flat_current = flatten_json(config);
     for (const auto& item : name_mapping.get_config().items()) {
-        assert(item.value().is_string());
+        if (!item.value().is_string()) {
+            throw ValueError("Config rename target must be a string for key [ " + item.key() + " ].");
+        }
         const std::string target_key = item.value().get<std::string>();
         if (flat_current.contains(item.key())) {
             flat_current[target_key] = flat_current[item.key()];

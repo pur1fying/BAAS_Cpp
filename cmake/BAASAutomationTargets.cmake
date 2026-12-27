@@ -12,7 +12,7 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/feature/MatchTemplateFeature.cpp"
 )
 add_library(BAAS::Feature ALIAS BAAS_feature)
-_baas_apply_common_compile_options(BAAS_feature)
+_baas_apply_strict_compile_options(BAAS_feature)
 target_link_libraries(
         BAAS_feature
         PUBLIC
@@ -28,7 +28,7 @@ add_library(
         "${BAAS_PROJECT_PATH}/src/procedure/AppearThenClickProcedure.cpp"
 )
 add_library(BAAS::Procedure ALIAS BAAS_procedure)
-_baas_apply_common_compile_options(BAAS_procedure)
+_baas_apply_strict_compile_options(BAAS_procedure)
 target_link_libraries(
         BAAS_procedure
         PUBLIC
@@ -93,7 +93,7 @@ add_library(
         ${BAAS_DEVICE_SOURCES}
 )
 add_library(BAAS::Device ALIAS BAAS_device)
-_baas_apply_common_compile_options(BAAS_device)
+_baas_apply_strict_compile_options(BAAS_device)
 if(BAAS_DEVICE_HAS_NEMU_AVX2)
     target_compile_definitions(
             BAAS_device
@@ -126,7 +126,7 @@ endif()
 if(TARGET BAAS::OcrEngine)
     add_library(BAAS_local_ocr_backend STATIC "${BAAS_PROJECT_PATH}/src/ocr_server/LocalOcrBackend.cpp")
     add_library(BAAS::LocalOcrBackend ALIAS BAAS_local_ocr_backend)
-    _baas_apply_common_compile_options(BAAS_local_ocr_backend)
+    _baas_apply_strict_compile_options(BAAS_local_ocr_backend)
     target_link_libraries(BAAS_local_ocr_backend PUBLIC BAAS::OcrEngine)
     add_library(
             BAAS_runtime
@@ -134,7 +134,7 @@ if(TARGET BAAS::OcrEngine)
             "${BAAS_PROJECT_PATH}/src/BAAS.cpp"
     )
     add_library(BAAS::Runtime ALIAS BAAS_runtime)
-    _baas_apply_common_compile_options(BAAS_runtime)
+    _baas_apply_strict_compile_options(BAAS_runtime)
     target_link_libraries(
             BAAS_runtime
             PUBLIC
