@@ -44,11 +44,17 @@ CostUpdater::CostUpdater(
 
 UpdaterResult CostUpdater::update(const UpdaterRoundRequest& req)
 {
+    if (req.frame.empty()) {
+        return std::monostate{};
+    }
     return CostUpdateResult{recognize_cost(req.frame.canonical_1280(), req.make_feature_context())};
 }
 
 double CostUpdater::recognize_cost(const cv::Mat& screenshot, const FeatureContext& feature_ctx) const
 {
+    if (screenshot.empty()) {
+        return 0.0;
+    }
     const int is_positive = cost_is_positive(feature_ctx);
     if (is_positive == 0) {
         return _detect_positive_cost(screenshot);
@@ -82,6 +88,9 @@ std::string CostUpdater::cost_value_to_mask_name(double cost) const
 
 void CostUpdater::_init_static_value(const BAASUserConfig* user_config)
 {
+    if (static_config == nullptr) {
+        throw RuntimeError("static_config is not initialized.");
+    }
     detect_max_cost_when = user_config != nullptr
             ? const_cast<BAASUserConfig*>(user_config)->getString("/auto_fight/detect_max_cost_when", "enter_fight")
             : "enter_fight";
@@ -118,6 +127,9 @@ void CostUpdater::display_data(const BattleSnapshot& snapshot) const
 void CostUpdater::detect_max_cost(const cv::Mat& screenshot, const FeatureContext& feature_ctx)
 {
     BAAS_LOG_DEBUG(kLog, "detect_max_cost.start");
+    if (screenshot.empty()) {
+        throw ValueError("Cannot detect max cost from empty screenshot.");
+    }
     const int is_positive = cost_is_positive(feature_ctx);
     if (is_positive == 2) {
         BAAS_LOG_ERROR(kLog, "detect_max_cost.sign_failed");
@@ -133,6 +145,9 @@ void CostUpdater::detect_max_cost(const cv::Mat& screenshot, const FeatureContex
 
 void CostUpdater::_read_max_cost_mask()
 {
+    if (resource == nullptr) {
+        throw RuntimeError("Image resource registry is not initialized.");
+    }
     max_cost_mask_name = cost_value_to_mask_name(max_cost);
     BAAS_LOG_DEBUG(kLog, "read_max_cost_mask", "mask_name", max_cost_mask_name);
     if (!resource->is_loaded(max_cost_mask_name)) {
@@ -147,12 +162,22 @@ void CostUpdater::_read_max_cost_mask_map(double cost)
     if (cost_mask_info_map.find(cost) != cost_mask_info_map.end()) {
         return;
     }
+    if (resource == nullptr) {
+        throw RuntimeError("Image resource registry is not initialized.");
+    }
+    const auto battle_it = battle_type_info_map.find(battle_type);
+    if (battle_it == battle_type_info_map.end()) {
+        throw ValueError("Unsupported battle_type for CostUpdater: " + battle_type);
+    }
 
     const std::string template_name = cost_value_to_mask_name(cost);
     BAAS_LOG_DEBUG(kLog, "read_cost_mask_map", "image", template_name, "cost", cost);
     cv::Mat mask;
     resource->get(template_name, mask);
-    const BAASRectangle roi = battle_type_info_map.at(battle_type).roi;
+    const BAASRectangle roi = battle_it->second.roi;
+    if (mask.empty() || roi.ul.x < 0 || roi.ul.y < 0 || roi.lr.x >= mask.cols || roi.lr.y >= mask.rows) {
+        throw ValueError("Cost mask image is empty or smaller than expected ROI.");
+    }
     cost_mask_info res;
 
     for (int y = roi.ul.y; y <= roi.lr.y; ++y) {
@@ -191,17 +216,21 @@ void CostUpdater::_read_max_cost_mask_map(double cost)
         res.blocks.push_back(block);
     }
 
-    res.rectangles.resize(res.block_count);
+    if (res.block_count <= 0 || res.blocks.empty()) {
+        throw ValueError("Invalid Cost Mask: no blocks found.");
+    }
+
+    res.rectangles.resize(static_cast<std::size_t>(res.block_count));
     const int y_end = res.start_y + static_cast<int>(res.blocks.size()) - 1;
 
     for (int i = 0; i < res.block_count; ++i) {
         int x_st = roi.ul.x;
         int x_end = roi.lr.x;
         for (const auto& block : res.blocks) {
-            x_st = std::max(x_st, block[i].first);
-            x_end = std::min(x_end, block[i].second);
+            x_st = (std::max)(x_st, block[static_cast<std::size_t>(i)].first);
+            x_end = (std::min)(x_end, block[static_cast<std::size_t>(i)].second);
         }
-        res.rectangles[i] = {x_st, res.start_y, x_end, y_end};
+        res.rectangles[static_cast<std::size_t>(i)] = {x_st, res.start_y, x_end, y_end};
     }
 
     cost_mask_info_map[cost] = res;
@@ -227,36 +256,45 @@ void CostUpdater::display_cost_info_map() const
 
 int CostUpdater::count_block_color(cv::Mat& image, bool draw_lines)
 {
+    (void)draw_lines;
+    if (image.empty()) {
+        return 0;
+    }
     cv::Mat edges;
     cv::Canny(image, edges, 50, 150);
     std::vector<cv::Vec4i> lines;
     cv::HoughLinesP(edges, lines, 1, CV_PI / 180, 5, 5, 10);
-    if (draw_lines) {
-        for (const auto& l : lines) {
-            cv::line(image, cv::Point(l[0], l[1]), cv::Point(l[2], l[3]),
-                    cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
-        }
-    }
     return static_cast<int>(lines.size());
 }
 
 double CostUpdater::detect_max_cost(const cv::Mat& image, int is_positive)
 {
+    if (image.empty()) {
+        throw ValueError("Cannot detect max cost from empty image.");
+    }
+    const auto battle_it = battle_type_info_map.find(battle_type);
+    if (battle_it == battle_type_info_map.end()) {
+        throw ValueError("Unsupported battle_type for CostUpdater: " + battle_type);
+    }
     double result = 0.0;
     int min_lines = INT_MAX;
     int check_block_count = (is_positive == 1) ? negative_cost_check_block_count : 0;
 
-    const auto& possibles = battle_type_info_map.at(battle_type).possible_cost;
+    const auto& possibles = battle_it->second.possible_cost;
     for (const auto& cost : possibles) {
         _read_max_cost_mask_map(cost);
         const auto& mask_info = cost_mask_info_map.at(cost);
         if (is_positive == 0) {
             check_block_count = mask_info.block_count;
         }
+        const int bounded_blocks = (std::min)(
+                check_block_count,
+                static_cast<int>(mask_info.rectangles.size())
+        );
 
         int cnt = 0;
-        for (int i = 0; i < check_block_count; ++i) {
-            cv::Mat img_roi = BAASImageUtil::crop(image, mask_info.rectangles[i]);
+        for (int i = 0; i < bounded_blocks; ++i) {
+            cv::Mat img_roi = BAASImageUtil::crop(image, mask_info.rectangles[static_cast<std::size_t>(i)]);
             cnt += count_block_color(img_roi, false);
             if (cnt >= min_lines) {
                 break;
@@ -273,38 +311,8 @@ double CostUpdater::detect_max_cost(const cv::Mat& image, int is_positive)
 
 double CostUpdater::detect_max_cost(const cv::Mat& image, int is_positive, bool draw_rect)
 {
-    if (!draw_rect) {
-        return detect_max_cost(image, is_positive);
-    }
-    double result = 0.0;
-    int min_lines = INT_MAX;
-    const auto& possibles = battle_type_info_map.at(battle_type).possible_cost;
-    int check_block_count = (is_positive == 1) ? negative_cost_check_block_count : 0;
-
-    for (const auto& cost : possibles) {
-        _read_max_cost_mask_map(cost);
-        const auto& mask_info = cost_mask_info_map.at(cost);
-        if (is_positive == 0) {
-            check_block_count = mask_info.block_count;
-        }
-
-        int cnt = 0;
-        cv::Mat draw_img = cv::Mat(720, 1280, CV_8UC3, cv::Scalar(0, 0, 0));
-        for (int i = 0; i < check_block_count; ++i) {
-            cv::Mat img_roi = BAASImageUtil::crop(image, mask_info.rectangles[i]).clone();
-            cnt += count_block_color(img_roi, true);
-            const cv::Rect roi(
-                    cv::Point(mask_info.rectangles[i].ul.x, mask_info.rectangles[i].ul.y),
-                    cv::Point(mask_info.rectangles[i].lr.x, mask_info.rectangles[i].lr.y));
-            img_roi.copyTo(draw_img(roi));
-        }
-        if (cnt < min_lines) {
-            result = cost;
-            min_lines = cnt;
-        }
-    }
-
-    return result;
+    (void)draw_rect;
+    return detect_max_cost(image, is_positive);
 }
 
 int CostUpdater::cost_is_positive(const FeatureContext& feature_ctx) const
@@ -325,11 +333,23 @@ void CostUpdater::_prepare_current_cost_recognize()
     roi_y_idx = roi_y - detect_info.start_y;
     const double frac = max_cost - std::floor(max_cost);
     last_block_is_half = (frac > 0.4 && frac < 0.6);
-    assert(roi_y_idx >= 0);
+    if (roi_y_idx < 0 || static_cast<std::size_t>(roi_y_idx) >= detect_info.blocks.size()) {
+        throw ValueError("Cost recognize_y is outside loaded cost mask rows.");
+    }
 }
 
 double CostUpdater::_detect_positive_cost(const cv::Mat& image) const
 {
+    if (image.empty() || roi_y < 0 || roi_y >= image.rows ||
+        roi_y_idx < 0 || static_cast<std::size_t>(roi_y_idx) >= detect_info.blocks.size()) {
+        return 0.0;
+    }
+    const auto& row_blocks = detect_info.blocks[static_cast<std::size_t>(roi_y_idx)];
+    const int block_limit = (std::min)(detect_info.block_count, static_cast<int>(row_blocks.size()));
+    if (block_limit <= 0) {
+        return 0.0;
+    }
+
     const cv::Vec3b c_c_min = {0, 0, 160};
     const cv::Vec3b c_c_max = {229, 255, 255};
     const cv::Vec3b c_e_min = {230, 170, 230};
@@ -343,8 +363,11 @@ double CostUpdater::_detect_positive_cost(const cv::Mat& image) const
     int fail_cnt = 0;
     const int tolerance = 3;
     bool need_check_interval = false;
-    for (int i = 0; i <= detect_info.block_count - 1; ++i) {
-        for (int j = detect_info.blocks[roi_y_idx][i].first; j <= detect_info.blocks[roi_y_idx][i].second; ++j) {
+    for (int i = 0; i < block_limit; ++i) {
+        const auto& seg = row_blocks[static_cast<std::size_t>(i)];
+        const int x_start = (std::max)(0, seg.first);
+        const int x_end = (std::min)(image.cols - 1, seg.second);
+        for (int j = x_start; j <= x_end; ++j) {
             if (BAASImageUtil::judge_rgb_range(image, {j, roi_y}, c_c_min, c_c_max)) {
                 last_cost_pixel_block = i;
                 last_cost_pixel_x = j;
@@ -363,9 +386,10 @@ double CostUpdater::_detect_positive_cost(const cv::Mat& image) const
                 return _calc_cost_from_block(last_end_pixel_x, last_end_pixel_block);
             }
 
-            if (need_check_interval) {
-                for (int k = detect_info.blocks[roi_y_idx][i - 1].second + 1;
-                     k < detect_info.blocks[roi_y_idx][i].first; ++k) {
+            if (need_check_interval && i > 0) {
+                const int gap_start = (std::max)(0, row_blocks[static_cast<std::size_t>(i - 1)].second + 1);
+                const int gap_end = (std::min)(image.cols, seg.first);
+                for (int k = gap_start; k < gap_end; ++k) {
                     if (BAASImageUtil::judge_rgb_range(image, {k, roi_y}, c_e_min, c_e_max)) {
                         return static_cast<double>(i);
                     }
@@ -391,25 +415,48 @@ double CostUpdater::_detect_positive_cost(const cv::Mat& image) const
 
 double CostUpdater::_detect_negative_cost(const cv::Mat& image) const
 {
+    if (image.empty() || roi_y < 0 || roi_y >= image.rows ||
+        roi_y_idx < 0 || static_cast<std::size_t>(roi_y_idx) >= detect_info.blocks.size()) {
+        return 0.0;
+    }
+    const auto& row_blocks = detect_info.blocks[static_cast<std::size_t>(roi_y_idx)];
+    const int check_blocks = (std::min)(negative_cost_check_block_count, static_cast<int>(row_blocks.size()));
+    if (check_blocks <= 0) {
+        return 0.0;
+    }
+
     const cv::Vec3b cost_pixel_min_rgb = {180, 100, 0};
     const cv::Vec3b cost_pixel_max_rgb = {255, 255, 120};
 
-    for (int i = 0; i < negative_cost_check_block_count; ++i) {
-        for (int j = detect_info.blocks[roi_y_idx][i].first; j <= detect_info.blocks[roi_y_idx][i].second; ++j) {
+    for (int i = 0; i < check_blocks; ++i) {
+        const auto& seg = row_blocks[static_cast<std::size_t>(i)];
+        const int x_start = (std::max)(0, seg.first);
+        const int x_end = (std::min)(image.cols - 1, seg.second);
+        for (int j = x_start; j <= x_end; ++j) {
             if (!BAASImageUtil::judge_rgb_range(image, {j, roi_y}, cost_pixel_min_rgb, cost_pixel_max_rgb)) {
                 return -1.0 * _calc_cost_from_block(j, i);
             }
         }
     }
 
-    return -1.0 * static_cast<double>(negative_cost_check_block_count);
+    return -1.0 * static_cast<double>(check_blocks);
 }
 
 double CostUpdater::_calc_cost_from_block(int x, int block_idx) const
 {
-    double decimal = static_cast<double>(x - detect_info.blocks[roi_y_idx][block_idx].first) /
-            static_cast<double>(detect_info.blocks[roi_y_idx][block_idx].second -
-                                detect_info.blocks[roi_y_idx][block_idx].first + 1);
+    if (roi_y_idx < 0 || static_cast<std::size_t>(roi_y_idx) >= detect_info.blocks.size()) {
+        return 0.0;
+    }
+    const auto& row_blocks = detect_info.blocks[static_cast<std::size_t>(roi_y_idx)];
+    if (block_idx < 0 || static_cast<std::size_t>(block_idx) >= row_blocks.size()) {
+        return 0.0;
+    }
+    const auto& seg = row_blocks[static_cast<std::size_t>(block_idx)];
+    const int width = seg.second - seg.first + 1;
+    if (width <= 0) {
+        return static_cast<double>(block_idx);
+    }
+    double decimal = static_cast<double>(x - seg.first) / static_cast<double>(width);
     if (block_idx == detect_info.block_count - 1 && last_block_is_half) {
         decimal *= 0.5;
     }

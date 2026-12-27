@@ -9,6 +9,9 @@ BAAS_NAMESPACE_BEGIN
 
 bool BaseDataUpdater::at_fight_page(const FeatureContext& ctx)
 {
+    if (ctx.frame.empty()) {
+        return false;
+    }
     FeatureCache local_cache(ctx);
     return local_cache.appear("fight_pause-button_appear");
 }

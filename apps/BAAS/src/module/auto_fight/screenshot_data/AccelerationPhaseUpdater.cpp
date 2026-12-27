@@ -34,6 +34,9 @@ AccelerationPhaseUpdater::AccelerationPhaseUpdater(const FeatureContext& cost_ct
 
 UpdaterResult AccelerationPhaseUpdater::update(const UpdaterRoundRequest& req)
 {
+    if (req.frame.empty()) {
+        return AccPhaseUpdateResult{std::nullopt};
+    }
     const FeatureContext ctx = req.make_feature_context();
     FeatureMatchResult match_output;
     for (std::size_t idx = 0; idx < acc_features.size(); ++idx) {

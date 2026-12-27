@@ -1,16 +1,21 @@
 #include "yolo/BAAS_yolo.h"
 
-#include <chrono>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
+#include <type_traits>
 
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
 #include "log/BAASModuleLogger.h"
 #include "utils/BAASImageUtil.h"
+#include "utils/BAASTextUtil.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -24,64 +29,88 @@ double current_time_ms() noexcept
 }
 
 template <typename Scalar>
-void fill_blob_from_image(
-        const cv::Mat& img,
-        std::vector<Scalar>& blob
-)
+void pack_rgb_planes(const cv::Mat& rgb, std::vector<Scalar>& blob)
 {
-    const int channels = img.channels();
-    const int img_height = img.rows;
-    const int img_width = img.cols;
-
-    for (int c = 0; c < channels; ++c) {
-        for (int h = 0; h < img_height; ++h) {
-            for (int w = 0; w < img_width; ++w) {
-                const std::size_t idx = static_cast<std::size_t>(c) * img_width * img_height +
-                                        static_cast<std::size_t>(h) * img_width +
-                                        static_cast<std::size_t>(w);
-                blob[idx] = Scalar(static_cast<float>(img.at<cv::Vec3b>(h, w)[c]) / 255.0f);
-            }
-        }
+    if (rgb.empty() || rgb.type() != CV_8UC3) {
+        throw ValueError("YOLO input must be a non-empty RGB image.");
     }
+    constexpr int depth = std::is_same_v<Scalar, float> ? CV_32F : CV_16F;
+    static_assert(sizeof(Scalar) == CV_ELEM_SIZE1(depth));
+    std::array<cv::Mat, 3> planes;
+    cv::split(rgb, planes.data());
+    blob.resize(planes.size() * rgb.total());
+    for (std::size_t channel = 0; channel < planes.size(); ++channel) {
+        cv::Mat dst(rgb.size(), depth, blob.data() + channel * rgb.total());
+        planes[channel].convertTo(dst, depth, 1.0 / 255.0);
+    }
+}
+
+struct NmsGroup {
+    std::vector<int> classes;
+    std::vector<float> scores;
+    std::vector<cv::Rect> boxes;
+};
+
+struct YoloThreadScratch {
+    std::vector<float> fp32_blob;
+    std::vector<Ort::Float16_t> fp16_blob;
+};
+
+YoloThreadScratch& thread_scratch() noexcept
+{
+    thread_local YoloThreadScratch scratch;
+    return scratch;
 }
 
 } // namespace
 
+void fill_yolo_blob(const cv::Mat& rgb, std::vector<float>& blob)
+{
+    pack_rgb_planes(rgb, blob);
+}
+
+void fill_yolo_blob(const cv::Mat& rgb, std::vector<Ort::Float16_t>& blob)
+{
+    pack_rgb_planes(rgb, blob);
+}
+
+float BAAS_Yolo_v8::preprocess_input_image_with_scale(
+        const cv::Mat& In,
+        cv::Mat& Out
+) const
+{
+    if (In.empty() || (In.type() != CV_8UC3 && In.type() != CV_8UC1)) {
+        throw ValueError("YOLO expects an 8-bit BGR or grayscale image.");
+    }
+    const auto [height, width] = img_size;
+    if (height <= 0 || width <= 0) {
+        throw ValueError("Invalid YOLO image size.");
+    }
+    const float x_scale = static_cast<float>(In.cols) / static_cast<float>(width);
+    const float y_scale = static_cast<float>(In.rows) / static_cast<float>(height);
+    const float scale = (std::max)(x_scale, y_scale);
+    const int cols = x_scale >= y_scale
+            ? width
+            : std::clamp(static_cast<int>(static_cast<float>(In.cols) / scale), 1, width);
+    const int rows = y_scale >= x_scale
+            ? height
+            : std::clamp(static_cast<int>(static_cast<float>(In.rows) / scale), 1, height);
+
+    cv::Mat resized;
+    cv::resize(In, resized, cv::Size(cols, rows));
+    cv::Mat canvas = cv::Mat::zeros(height, width, CV_8UC3);
+    cv::Mat region = canvas(cv::Rect(0, 0, cols, rows));
+    cv::cvtColor(resized, region, In.channels() == 3 ? cv::COLOR_BGR2RGB : cv::COLOR_GRAY2RGB);
+    Out = std::move(canvas);
+    return scale;
+}
+
 void BAAS_Yolo_v8::preprocess_input_image(
         const cv::Mat& In,
         cv::Mat& Out
-)
+) const
 {
-    if (In.channels() == 3) {
-        cv::cvtColor(In, Out, cv::COLOR_BGR2RGB);
-    } else {
-        cv::cvtColor(In, Out, cv::COLOR_GRAY2RGB);
-    }
-
-    switch (type) {
-        case YOLO_DETECT_V8:
-        case YOLO_DETECT_V8_HALF: {
-            if (In.cols >= In.rows) {
-                resize_scales = static_cast<float>(In.cols) / static_cast<float>(img_size.first);
-                cv::resize(
-                        Out,
-                        Out,
-                        cv::Size(img_size.first, static_cast<int>(static_cast<float>(In.rows) / resize_scales))
-                );
-            } else {
-                resize_scales = static_cast<float>(In.rows) / static_cast<float>(img_size.first);
-                cv::resize(
-                        Out,
-                        Out,
-                        cv::Size(static_cast<int>(static_cast<float>(In.cols) / resize_scales), img_size.second)
-                );
-            }
-            cv::Mat tempImg = cv::Mat::zeros(img_size.first, img_size.second, CV_8UC3);
-            Out.copyTo(tempImg(cv::Rect(0, 0, Out.cols, Out.rows)));
-            Out = std::move(tempImg);
-            break;
-        }
-    }
+    (void)preprocess_input_image_with_scale(In, Out);
 }
 
 void BAAS_Yolo_v8::init_model(const yolo_d& d)
@@ -95,6 +124,9 @@ void BAAS_Yolo_v8::init_model(
 )
 {
     try {
+        if (d.modelType != YOLO_DETECT_V8 && d.modelType != YOLO_DETECT_V8_HALF) {
+            throw ValueError("Unsupported YOLO model type.");
+        }
         if (d.modelType == YOLO_DETECT_V8_HALF) {
             if (d.gpu_id < 0) {
                 BAAS_LOG_ERROR(kLog, "yolo.fp16_requires_gpu", "gpu_id", d.gpu_id);
@@ -106,18 +138,26 @@ void BAAS_Yolo_v8::init_model(
 #endif
         }
 
+        if (d.img_size.first <= 0 || d.img_size.second <= 0) {
+            throw ValueError("Invalid YOLO image size.");
+        }
+        const std::uint64_t pixel_count =
+                static_cast<std::uint64_t>(d.img_size.first) * static_cast<std::uint64_t>(d.img_size.second);
+        if (pixel_count > (std::numeric_limits<std::size_t>::max)() / 3ULL) {
+            throw ValueError("YOLO image size overflows tensor buffer.");
+        }
+        if (!std::isfinite(d.rect_threshold) || d.rect_threshold < 0.0f || d.rect_threshold > 1.0f ||
+            !std::isfinite(d.iou_threshold) || d.iou_threshold < 0.0f || d.iou_threshold > 1.0f) {
+            throw ValueError("YOLO thresholds must be finite values in [0, 1].");
+        }
+
         rect_confidence_threshold = d.rect_threshold;
         iou_threshold = d.iou_threshold;
         img_size = d.img_size;
-        if (img_size.first <= 0 || img_size.second <= 0) {
-            throw ValueError("Invalid YOLO image size.");
-        }
         inputNodeDims = {1, 3, img_size.first, img_size.second};
-        tensor_size = 3ULL * static_cast<std::size_t>(img_size.first) * static_cast<std::size_t>(img_size.second);
+        tensor_size = 3ULL * static_cast<std::size_t>(pixel_count);
 
         type = d.modelType;
-        gpu_id = d.gpu_id;
-        num_thread = d.num_thread;
         model_path = d.model_path;
         yaml_path = d.yaml_path;
 
@@ -126,23 +166,40 @@ void BAAS_Yolo_v8::init_model(
         } else {
             _init_yaml();
         }
+        if (classes.empty()) {
+            throw ValueError("YOLO model classes must not be empty.");
+        }
 
         OrtRunConfig ort_cfg;
-        ort_cfg.gpu_id = gpu_id;
-        ort_cfg.num_thread = num_thread;
+        ort_cfg.gpu_id = d.gpu_id;
+        ort_cfg.num_thread = (std::max)(1, d.num_thread);
         ort_cfg.enable_cpu_memory_arena = d.enable_cpu_memory_arena;
         ort_cfg.component_tag = "YOLO";
         runner_.load_session(model_path, ort_cfg);
 
-        fp32_blob_.clear();
-        fp16_blob_.clear();
-        switch (type) {
-            case YOLO_DETECT_V8:
-                fp32_blob_.assign(tensor_size, 0.0f);
-                break;
-            case YOLO_DETECT_V8_HALF:
-                fp16_blob_.assign(tensor_size, Ort::Float16_t{});
-                break;
+        if (runner_.input_count() < 1 || runner_.output_count() < 1) {
+            runner_.reset();
+            throw RuntimeError("YOLO ONNX model must expose at least one input and one output.");
+        }
+        const auto model_in_shape = runner_.input_shape(0);
+        if (model_in_shape.size() == 4) {
+            if (model_in_shape[1] > 0 && model_in_shape[1] != 3) {
+                runner_.reset();
+                throw RuntimeError("YOLO ONNX model input channel dimension must be 3.");
+            }
+            if ((model_in_shape[2] > 0 && model_in_shape[2] != img_size.first) ||
+                (model_in_shape[3] > 0 && model_in_shape[3] != img_size.second)) {
+                runner_.reset();
+                throw RuntimeError("YOLO ONNX model input dimensions do not match configured img_size.");
+            }
+        }
+        const auto model_out_shape = runner_.output_shape(0);
+        if (model_out_shape.size() == 3 && model_out_shape[1] > 0) {
+            if (model_out_shape[1] <= 4 ||
+                static_cast<std::size_t>(model_out_shape[1] - 4) != classes.size()) {
+                runner_.reset();
+                throw RuntimeError("YOLO ONNX model class count does not match configured classes.");
+            }
         }
     } catch (const BAASException& e) {
         BAAS_LOG_ERROR(kLog, "yolo.init_failed", "error", e.what());
@@ -157,7 +214,7 @@ void BAAS_Yolo_v8::run_session(
         const cv::Mat& In,
         yolo_res& Out,
         NMS_option nms_op
-)
+) const
 {
     if (!runner_.is_loaded()) {
         throw RuntimeError("BAAS_Yolo_v8::run_session called before init_model.");
@@ -165,17 +222,18 @@ void BAAS_Yolo_v8::run_session(
     Out.results.clear();
     Out.time_info.pre_t = current_time_ms();
     cv::Mat processed_img;
-    preprocess_input_image(In, processed_img);
+    const float resize_scale = preprocess_input_image_with_scale(In, processed_img);
+    auto& scratch = thread_scratch();
     switch (type) {
         case YOLO_DETECT_V8: {
-            fill_blob_from_image(processed_img, fp32_blob_);
-            _tensor_process(fp32_blob_, Out, nms_op);
+            fill_yolo_blob(processed_img, scratch.fp32_blob);
+            _tensor_process(scratch.fp32_blob, resize_scale, Out, nms_op);
             break;
         }
         case YOLO_DETECT_V8_HALF: {
 #ifdef __CUDA__
-            fill_blob_from_image(processed_img, fp16_blob_);
-            _tensor_process(fp16_blob_, Out, nms_op);
+            fill_yolo_blob(processed_img, scratch.fp16_blob);
+            _tensor_process(scratch.fp16_blob, resize_scale, Out, nms_op);
             break;
 #else
             throw RuntimeError("FP16 YOLO model requires a CUDA-enabled build.");
@@ -184,21 +242,22 @@ void BAAS_Yolo_v8::run_session(
     }
 }
 
-void BAAS_Yolo_v8::warm_up()
+void BAAS_Yolo_v8::warm_up() const
 {
     if (!runner_.is_loaded()) {
         throw RuntimeError("BAAS_Yolo_v8::warm_up called before init_model.");
     }
-    cv::Mat In = cv::Mat::zeros(cv::Size(img_size.first, img_size.second), CV_8UC3);
+    cv::Mat In = cv::Mat::zeros(img_size.first, img_size.second, CV_8UC3);
     cv::Mat processedImg;
-    preprocess_input_image(In, processedImg);
+    (void)preprocess_input_image_with_scale(In, processedImg);
+    auto& scratch = thread_scratch();
     switch (type) {
         case YOLO_DETECT_V8: {
-            fill_blob_from_image(processedImg, fp32_blob_);
+            fill_yolo_blob(processedImg, scratch.fp32_blob);
             Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
                     memory_info_,
-                    fp32_blob_.data(),
-                    fp32_blob_.size(),
+                    scratch.fp32_blob.data(),
+                    scratch.fp32_blob.size(),
                     inputNodeDims.data(),
                     inputNodeDims.size()
             );
@@ -207,11 +266,11 @@ void BAAS_Yolo_v8::warm_up()
         }
         case YOLO_DETECT_V8_HALF: {
 #ifdef __CUDA__
-            fill_blob_from_image(processedImg, fp16_blob_);
+            fill_yolo_blob(processedImg, scratch.fp16_blob);
             Ort::Value input_tensor = Ort::Value::CreateTensor<Ort::Float16_t>(
                     memory_info_,
-                    fp16_blob_.data(),
-                    fp16_blob_.size(),
+                    scratch.fp16_blob.data(),
+                    scratch.fp16_blob.size(),
                     inputNodeDims.data(),
                     inputNodeDims.size()
             );
@@ -227,10 +286,14 @@ void BAAS_Yolo_v8::warm_up()
 template <typename Scalar>
 void BAAS_Yolo_v8::_tensor_process(
         std::vector<Scalar>& blob,
+        float resize_scale,
         yolo_res& Out,
         NMS_option nms_op
-)
+) const
 {
+    if (blob.size() != tensor_size) {
+        throw RuntimeError("YOLO input tensor size mismatch.");
+    }
     Ort::Value inputTensor = Ort::Value::CreateTensor<Scalar>(
             memory_info_,
             blob.data(),
@@ -243,33 +306,29 @@ void BAAS_Yolo_v8::_tensor_process(
     auto outputTensor = runner_.run(&inputTensor, 1);
     Out.time_info.post_t = current_time_ms();
 
-    const std::vector<std::int64_t> outputNodeDims =
-            outputTensor.front().GetTypeInfo().GetTensorTypeAndShapeInfo().GetShape();
-    auto* output = outputTensor.front().GetTensorMutableData<Scalar>();
-
-    const int signalResultNum = static_cast<int>(outputNodeDims[1]);
-    const int strideNum = static_cast<int>(outputNodeDims[2]);
-    cv::Mat rawData;
-    if (type == YOLO_DETECT_V8) {
-        rawData = cv::Mat(signalResultNum, strideNum, CV_32F, output);
-    } else {
-        rawData = cv::Mat(signalResultNum, strideNum, CV_16F, output);
-        rawData.convertTo(rawData, CV_32F);
+    if (outputTensor.empty() || !outputTensor.front().IsTensor()) {
+        throw RuntimeError("Unexpected YOLO output tensor.");
     }
-    rawData = rawData.t();
-
-    const auto* data = reinterpret_cast<const float*>(rawData.data);
-    switch (nms_op) {
-        case GROUP_NMS:
-            _get_group_num_Out(strideNum, signalResultNum, data, Out);
-            break;
-        case WHOLE_NMS:
-            _get_whole_nms_Out(strideNum, signalResultNum, data, Out);
-            break;
-        case NO_NMS:
-            _get_no_nms_Out(strideNum, signalResultNum, data, Out);
-            break;
+    const auto info = outputTensor.front().GetTensorTypeAndShapeInfo();
+    const auto dims = info.GetShape();
+    constexpr auto max_dim = (std::numeric_limits<int>::max)();
+    const auto element_type = info.GetElementType();
+    if (dims.size() != 3 || dims[0] != 1 || dims[1] <= 4 || dims[1] > max_dim ||
+        dims[2] <= 0 || dims[2] > max_dim ||
+        static_cast<std::size_t>(dims[1] - 4) != classes.size() ||
+        (element_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+         element_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)) {
+        throw RuntimeError("Unexpected YOLO output tensor.");
     }
+    const cv::Mat rows(
+            static_cast<int>(dims[1]),
+            static_cast<int>(dims[2]),
+            element_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? CV_32F : CV_16F,
+            outputTensor.front().GetTensorMutableRawData()
+    );
+    decode_yolo_output(
+            rows, classes.size(), resize_scale, rect_confidence_threshold, iou_threshold, nms_op, Out.results
+    );
 
     const double t_end = current_time_ms();
     Out.time_info.pre_t = Out.time_info.infer_t - Out.time_info.pre_t;
@@ -281,7 +340,7 @@ void BAAS_Yolo_v8::_init_yaml()
 {
     std::ifstream file(yaml_path);
     if (!file.is_open()) {
-        throw PathError("Yolo Config File Not Found: " + yaml_path.string());
+        throw PathError("Yolo Config File Not Found: " + BAASTextUtil::path_to_utf8(yaml_path));
     }
 
     std::string line;
@@ -323,133 +382,89 @@ void BAAS_Yolo_v8::_init_yaml()
     classes = std::move(names);
 }
 
-void BAAS_Yolo_v8::_get_group_num_Out(
-        int strideNum,
-        int signalResultNum,
-        const float* data,
-        yolo_res& Out
-) const
+void decode_yolo_output(
+        const cv::Mat& output,
+        std::size_t class_count,
+        float scale,
+        float confidence_threshold,
+        float iou_threshold,
+        NMS_option mode,
+        std::vector<yolo_single_res>& results
+)
 {
-    std::map<int, std::vector<int>> m_class_ids;
-    std::map<int, std::vector<float>> m_confidences;
-    std::map<int, std::vector<cv::Rect>> m_boxes;
-
-    for (int i = 0; i < strideNum; ++i) {
-        const float* classesScores = data + 4;
-        cv::Mat scores(1, static_cast<int>(classes.size()), CV_32FC1, const_cast<float*>(classesScores));
-        cv::Point class_id;
-        double maxClassScore = 0.0;
-        cv::minMaxLoc(scores, nullptr, &maxClassScore, nullptr, &class_id);
-        if (maxClassScore > rect_confidence_threshold) {
-            m_confidences[class_id.x].push_back(static_cast<float>(maxClassScore));
-            m_class_ids[class_id.x].push_back(class_id.x);
-            const float x = data[0];
-            const float y = data[1];
-            const float w = data[2];
-            const float h = data[3];
-
-            const int left = static_cast<int>((x - 0.5f * w) * resize_scales);
-            const int top = static_cast<int>((y - 0.5f * h) * resize_scales);
-            const int width = static_cast<int>(w * resize_scales);
-            const int height = static_cast<int>(h * resize_scales);
-            m_boxes[class_id.x].emplace_back(left, top, width, height);
-        }
-        data += signalResultNum;
+    if (output.empty() || output.rows <= 4 || class_count == 0 ||
+        class_count != static_cast<std::size_t>(output.rows - 4) ||
+        (output.type() != CV_32F && output.type() != CV_16F)) {
+        throw ValueError("YOLO output must have one row per coordinate and class.");
+    }
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        throw ValueError("YOLO decode scale must be a finite positive number.");
+    }
+    if (!std::isfinite(confidence_threshold) || confidence_threshold < 0.0f ||
+        !std::isfinite(iou_threshold) || iou_threshold < 0.0f) {
+        throw ValueError("YOLO decode thresholds must be finite non-negative numbers.");
+    }
+    if (mode != GROUP_NMS && mode != WHOLE_NMS && mode != NO_NMS) {
+        throw ValueError("Unsupported YOLO NMS option.");
     }
 
-    std::vector<int> nmsResult;
-    for (auto& [cls_id, cls_boxes] : m_boxes) {
-        BAASImageUtil::nms_boxes(
-                cls_boxes,
-                m_confidences[cls_id],
-                rect_confidence_threshold,
-                iou_threshold,
-                nmsResult
+    results.clear();
+    cv::Mat rows = output;
+    if (rows.type() == CV_16F) {
+        output.convertTo(rows, CV_32F);
+    }
+
+    // Scan contiguous class rows. Strict comparison preserves the first class on ties.
+    cv::Mat scores(1, rows.cols, CV_32F, cv::Scalar(confidence_threshold));
+    cv::Mat classes(1, rows.cols, CV_32S, cv::Scalar(-1));
+    cv::Mat better;
+    for (int row = 4; row < rows.rows; ++row) {
+        const cv::Mat values = rows.row(row);
+        cv::compare(values, scores, better, cv::CMP_GT);
+        if (cv::hasNonZero(better)) {
+            values.copyTo(scores, better);
+            classes.setTo(row - 4, better);
+        }
+    }
+
+    const auto* ids = classes.ptr<int>();
+    const auto* best = scores.ptr<float>();
+    const auto* xs = rows.ptr<float>(0);
+    const auto* ys = rows.ptr<float>(1);
+    const auto* widths = rows.ptr<float>(2);
+    const auto* heights = rows.ptr<float>(3);
+    std::map<int, NmsGroup> groups;
+    for (int i = 0; i < rows.cols; ++i) {
+        const int id = ids[i];
+        if (id < 0) {
+            continue;
+        }
+        const cv::Rect box(
+                static_cast<int>((xs[i] - 0.5f * widths[i]) * scale),
+                static_cast<int>((ys[i] - 0.5f * heights[i]) * scale),
+                static_cast<int>(widths[i] * scale),
+                static_cast<int>(heights[i] * scale)
         );
-        for (int idx : nmsResult) {
-            Out.results.push_back(yolo_single_res{
-                    cls_id,
-                    m_confidences[cls_id][idx],
-                    cls_boxes[idx]
-            });
+        if (mode == NO_NMS) {
+            results.push_back({id, best[i], box});
+            continue;
         }
-    }
-}
-
-void BAAS_Yolo_v8::_get_whole_nms_Out(
-        int strideNum,
-        int signalResultNum,
-        const float* data,
-        yolo_res& Out
-) const
-{
-    std::vector<int> class_ids;
-    std::vector<float> confidences;
-    std::vector<cv::Rect> boxes;
-    for (int i = 0; i < strideNum; ++i) {
-        const float* classesScores = data + 4;
-        cv::Mat scores(1, static_cast<int>(classes.size()), CV_32FC1, const_cast<float*>(classesScores));
-        cv::Point class_id;
-        double maxClassScore = 0.0;
-        cv::minMaxLoc(scores, nullptr, &maxClassScore, nullptr, &class_id);
-        if (maxClassScore > rect_confidence_threshold) {
-            confidences.push_back(static_cast<float>(maxClassScore));
-            class_ids.push_back(class_id.x);
-            const float x = data[0];
-            const float y = data[1];
-            const float w = data[2];
-            const float h = data[3];
-
-            const int left = static_cast<int>((x - 0.5f * w) * resize_scales);
-            const int top = static_cast<int>((y - 0.5f * h) * resize_scales);
-            const int width = static_cast<int>(w * resize_scales);
-            const int height = static_cast<int>(h * resize_scales);
-            boxes.emplace_back(left, top, width, height);
-        }
-        data += signalResultNum;
+        auto& group = groups[mode == GROUP_NMS ? id : 0];
+        group.classes.push_back(id);
+        group.scores.push_back(best[i]);
+        group.boxes.push_back(box);
     }
 
-    std::vector<int> nmsResult;
-    BAASImageUtil::nms_boxes(boxes, confidences, rect_confidence_threshold, iou_threshold, nmsResult);
-    for (int idx : nmsResult) {
-        Out.results.push_back(yolo_single_res{
-                class_ids[idx],
-                confidences[idx],
-                boxes[idx]
-        });
-    }
-}
-
-void BAAS_Yolo_v8::_get_no_nms_Out(
-        int strideNum,
-        int signalResultNum,
-        const float* data,
-        yolo_res& Out
-) const
-{
-    for (int i = 0; i < strideNum; ++i) {
-        const float* classesScores = data + 4;
-        cv::Mat scores(1, static_cast<int>(classes.size()), CV_32FC1, const_cast<float*>(classesScores));
-        cv::Point class_id;
-        double maxClassScore = 0.0;
-        cv::minMaxLoc(scores, nullptr, &maxClassScore, nullptr, &class_id);
-        if (maxClassScore > rect_confidence_threshold) {
-            const float x = data[0];
-            const float y = data[1];
-            const float w = data[2];
-            const float h = data[3];
-
-            const int left = static_cast<int>((x - 0.5f * w) * resize_scales);
-            const int top = static_cast<int>((y - 0.5f * h) * resize_scales);
-            const int width = static_cast<int>(w * resize_scales);
-            const int height = static_cast<int>(h * resize_scales);
-            Out.results.push_back(yolo_single_res{
-                    class_id.x,
-                    static_cast<float>(maxClassScore),
-                    cv::Rect(left, top, width, height)
-            });
+    std::vector<int> kept;
+    for (const auto& entry : groups) {
+        const auto& group = entry.second;
+        BAASImageUtil::nms_boxes(
+                group.boxes, group.scores, confidence_threshold, iou_threshold, kept
+        );
+        for (const int index : kept) {
+            const auto pos = static_cast<std::size_t>(index);
+            results.push_back({group.classes[pos], group.scores[pos], group.boxes[pos]});
         }
-        data += signalResultNum;
     }
 }
 

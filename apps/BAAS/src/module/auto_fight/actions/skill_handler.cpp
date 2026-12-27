@@ -1,5 +1,6 @@
 #include "module/auto_fight/actions/skill_handler.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -15,6 +16,28 @@ BAAS_NAMESPACE_BEGIN
 namespace {
 
 const auto kLog = baas_get_logger("autofight.action.skill");
+
+BAASPoint yolo_target_anchor(
+        const DetectedObjectBox& box,
+        SkillTargetOp op
+) noexcept
+{
+    switch (op) {
+        case SkillTargetOp::YOLO_TOP_MEAN:
+            return BAASPoint{box.x + box.width / 2, box.y};
+        case SkillTargetOp::YOLO_CENTER_MEAN:
+            return BAASPoint{box.x + box.width / 2, box.y + box.height / 2};
+        case SkillTargetOp::YOLO_GROUND_MEAN:
+            return BAASPoint{box.x + box.width / 2, box.y + box.height};
+        case SkillTargetOp::YOLO_LEFT_MEAN:
+            return BAASPoint{box.x, box.y + box.height / 2};
+        case SkillTargetOp::YOLO_RIGHT_MEAN:
+            return BAASPoint{box.x + box.width, box.y + box.height / 2};
+        case SkillTargetOp::FIXED:
+            break;
+    }
+    return BAASPoint{box.x + box.width / 2, box.y + box.height / 2};
+}
 
 } // namespace
 
@@ -151,10 +174,14 @@ void skill_handler::_execute_postprocess()
 void skill_handler::_get_skill_n_slot_idx(int& slot_idx)
 {
     const auto& snapshot = ctx.snapshot();
-    for (int i = 0; i < snapshot.slot_count; ++i) {
+    const std::size_t limit = (std::min)(
+            static_cast<std::size_t>((std::max)(0, snapshot.slot_count)),
+            snapshot.skill_last_detect.size()
+    );
+    for (std::size_t i = 0; i < limit; ++i) {
         if (snapshot.skill_last_detect[i].index.has_value() &&
             static_cast<std::uint64_t>(snapshot.skill_last_detect[i].index.value()) == _skill_n_idx) {
-            slot_idx = i;
+            slot_idx = static_cast<int>(i);
             return;
         }
     }
@@ -164,85 +191,44 @@ void skill_handler::_get_skill_n_slot_idx(int& slot_idx)
 
 void skill_handler::_calc_target_p(int& x, int& y)
 {
-    const auto& positions = ctx.snapshot().obj_last_appeared_pos;
-    switch (_t_op) {
-        case FIXED:
-            x = _fixed_x;
-            y = _fixed_y;
-            break;
-        case YOLO_T_P_MEAN:
-            x = 0;
-            y = 0;
-            for (const int obj_idx : _obj_idx) {
-                const auto it = positions.find(obj_idx);
-                if (it != positions.end() && it->second.has_value()) {
-                    x += it->second->box.x + it->second->box.width / 2;
-                    y += it->second->box.y;
-                }
-            }
-            x /= static_cast<int>(_obj_idx.size());
-            y /= static_cast<int>(_obj_idx.size());
-            break;
-        case YOLO_C_P_MEAN:
-            x = 0;
-            y = 0;
-            for (const int obj_idx : _obj_idx) {
-                const auto it = positions.find(obj_idx);
-                if (it != positions.end() && it->second.has_value()) {
-                    x += it->second->box.x + it->second->box.width / 2;
-                    y += it->second->box.y + it->second->box.height / 2;
-                }
-            }
-            x /= static_cast<int>(_obj_idx.size());
-            y /= static_cast<int>(_obj_idx.size());
-            break;
-        case YOLO_G_P_MEAN:
-            x = 0;
-            y = 0;
-            for (const int obj_idx : _obj_idx) {
-                const auto it = positions.find(obj_idx);
-                if (it != positions.end() && it->second.has_value()) {
-                    x += it->second->box.x + it->second->box.width / 2;
-                    y += it->second->box.y + it->second->box.height;
-                }
-            }
-            x /= static_cast<int>(_obj_idx.size());
-            y /= static_cast<int>(_obj_idx.size());
-            break;
-        case YOLO_L_P_MEAN:
-            x = 0;
-            y = 0;
-            for (const int obj_idx : _obj_idx) {
-                const auto it = positions.find(obj_idx);
-                if (it != positions.end() && it->second.has_value()) {
-                    x += it->second->box.x;
-                    y += it->second->box.y + it->second->box.height / 2;
-                }
-            }
-            x /= static_cast<int>(_obj_idx.size());
-            y /= static_cast<int>(_obj_idx.size());
-            break;
-        case YOLO_R_P_MEAN:
-            x = 0;
-            y = 0;
-            for (const int obj_idx : _obj_idx) {
-                const auto it = positions.find(obj_idx);
-                if (it != positions.end() && it->second.has_value()) {
-                    x += it->second->box.x + it->second->box.width;
-                    y += it->second->box.y + it->second->box.height / 2;
-                }
-            }
-            x /= static_cast<int>(_obj_idx.size());
-            y /= static_cast<int>(_obj_idx.size());
-            break;
+    if (_t_op == FIXED) {
+        x = _fixed_x;
+        y = _fixed_y;
+        return;
     }
+
+    const auto& positions = ctx.snapshot().obj_last_appeared_pos;
+    long long sum_x = 0;
+    long long sum_y = 0;
+    int detected_count = 0;
+
+    for (const int obj_idx : _obj_idx) {
+        const auto it = positions.find(obj_idx);
+        if (it == positions.end() || !it->second.has_value()) {
+            continue;
+        }
+        const BAASPoint anchor = yolo_target_anchor(it->second->box, _t_op);
+        sum_x += anchor.x;
+        sum_y += anchor.y;
+        ++detected_count;
+    }
+
+    if (detected_count == 0) {
+        BAAS_LOG_ERROR(kLog, "yolo_target_not_detected", "target_count", _obj_idx.size());
+        throw RuntimeError("No detected YOLO target objects available for skill release.");
+    }
+
+    x = static_cast<int>(sum_x / detected_count);
+    y = static_cast<int>(sum_y / detected_count);
 }
 
 void skill_handler::_rel_skill(int slot_idx, int x, int y)
 {
     auto& history = ctx.snapshot().last_rel_skill_slot_idx;
     history.insert(history.begin(), slot_idx);
-    history.resize(3);
+    if (history.size() > 3) {
+        history.resize(3);
+    }
 
     ProcedurePatch select_patch;
     select_patch.tentative_click = TentativeClickPatch{true, 891, 621, 1.0};

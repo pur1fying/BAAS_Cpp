@@ -6,27 +6,45 @@
 #error "AutoFight condition, updater, and action headers must not include BAAS.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
+#include "BAASGlobals.h"
+#include "config/BAASStaticConfig.h"
 #include "module/auto_fight/BattleUpdaterScheduler.h"
 #include "module/auto_fight/RuntimeEventSink.h"
+#include "module/auto_fight/actions/skill_handler.h"
 #include "module/auto_fight/auto_fight.h"
+#include "module/auto_fight/screenshot_data/BattleTimeUpdater.h"
+#include "module/auto_fight/screenshot_data/BossHealthUpdater.h"
+#include "module/auto_fight/screenshot_data/SkillCostUpdater.h"
+#include "module/auto_fight/screenshot_data/SkillNameUpdater.h"
 #include "module/auto_fight/workflow/WorkflowParser.h"
 #include "module/auto_fight/workflow/WorkflowResources.h"
+#include "ocr_server/IOcrBackend.h"
+#include "yolo/BAAS_yolo.h"
 
 namespace {
 
@@ -771,16 +789,1041 @@ void test_runtime_event_sink_contract_a()
     }
 }
 
+class StubBossHealthUpdater final : public BaseDataUpdater {
+public:
+    explicit StubBossHealthUpdater(long long current_hp)
+        : BaseDataUpdater(),
+          current_hp_(current_hp)
+    {
+    }
+
+    UpdaterResult update(const UpdaterRoundRequest& req) override
+    {
+        ++calls;
+        last_flags.store(req.boss_health_flags);
+        return BossHealthUpdateResult{true, false, current_hp_, std::nullopt};
+    }
+
+    double estimated_time_cost(const UpdaterScheduleFlags&) const override
+    {
+        return 20.0;
+    }
+
+    std::string data_name() const override
+    {
+        return "StubBossHealth";
+    }
+
+    void display_data(const BattleSnapshot&) const override
+    {
+    }
+
+    std::atomic<int> calls{0};
+    std::atomic<std::uint8_t> last_flags{0};
+
+private:
+    long long current_hp_;
+};
+
+class StubBattleTimeUpdater final : public BaseDataUpdater {
+public:
+    explicit StubBattleTimeUpdater(int time_ms)
+        : BaseDataUpdater(),
+          time_ms_(time_ms)
+    {
+    }
+
+    UpdaterResult update(const UpdaterRoundRequest&) override
+    {
+        ++calls;
+        return BattleTimeUpdateResult{time_ms_};
+    }
+
+    double estimated_time_cost(const UpdaterScheduleFlags&) const override
+    {
+        return 30.0;
+    }
+
+    std::string data_name() const override
+    {
+        return "StubBattleTime";
+    }
+
+    void display_data(const BattleSnapshot&) const override
+    {
+    }
+
+    std::atomic<int> calls{0};
+
+private:
+    int time_ms_;
+};
+
+// 5. Verify pending OR child and grandchild conditions schedule their data updaters.
+void test_or_condition_schedules_child_updaters()
+{
+    // Direct OR child: parent Cost (> 9.0, stays pending) OR child BossHealth (<= 10000, matches).
+    {
+        Json doc = {
+            {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array({"Ako"})}}},
+            {"start_state", "wait_or"},
+            {"actions", Json::object()},
+            {"conditions", {
+                {"child_boss_low", {{"type", "boss_health"}, {"op", "C_below"}, {"value", 10000}, {"timeout", 5000}}},
+                {"parent_cost", {
+                    {"type", "cost"},
+                    {"op", "over"},
+                    {"value", 9.0},
+                    {"timeout", 150},
+                    {"or", Json::array({"child_boss_low"})}
+                }}
+            }},
+            {"states", {
+                {"wait_or", {
+                    {"transitions", Json::array({
+                        {{"condition", "parent_cost"}, {"next", "or_matched"}}
+                    })},
+                    {"default_transition", "timed_out_default"}
+                }},
+                {"or_matched", Json::object()},
+                {"timed_out_default", Json::object()}
+            }}
+        };
+
+        auto ctx = std::make_unique<HeadlessTestActionContext>([]() { return 5.0; });
+        auto* raw_ctx = ctx.get();
+        AutoFight fight(
+                std::move(ctx),
+                AutoFight::HeadlessHooks{
+                    .ensure_running = []() {},
+                    .next_fight_frame = [](cv::Mat& out) {
+                        out = cv::Mat(8, 8, CV_8UC3, cv::Scalar(0, 0, 0));
+                        return true;
+                    }
+                },
+                2
+        );
+        raw_ctx->bind(&fight);
+
+        auto stub_cost = std::make_unique<StubCostUpdater>(5.0);
+        auto stub_boss = std::make_unique<StubBossHealthUpdater>(5000LL);
+        auto* raw_boss = stub_boss.get();
+        std::vector<std::unique_ptr<BaseDataUpdater>> updaters;
+        updaters.push_back(std::move(stub_cost));
+        updaters.push_back(std::move(stub_boss));
+
+        fight.init_workflow_from_model(parse_checked_workflow(doc), std::move(updaters));
+        fight.run_state_transition_loop();
+
+        require(raw_boss->calls.load() >= 1,
+                "pending OR child condition must schedule BossHealth updater");
+        require((raw_boss->last_flags.load() & 0b010) != 0,
+                "pending OR child condition must populate boss_health_flags");
+        require(fight.current_state_name() == "or_matched",
+                "transition must fire via OR child instead of timing out");
+    }
+
+    // Nested OR -> OR grandchild: Cost (> 9.0) OR (BossHealth (<= 1000) OR BattleTime (<= 01:00.000)).
+    {
+        Json doc = {
+            {"formation", {{"front", Json::array()}, {"all_appeared_skills", Json::array({"Ako"})}}},
+            {"start_state", "wait_nested_or"},
+            {"actions", Json::object()},
+            {"conditions", {
+                {"leaf_time", {{"type", "battle_time"}, {"op", "below"}, {"value", 60000}, {"timeout", 5000}}},
+                {"mid_boss", {
+                    {"type", "boss_health"},
+                    {"op", "C_below"},
+                    {"value", 1000},
+                    {"timeout", 5000},
+                    {"or", Json::array({"leaf_time"})}
+                }},
+                {"root_cost", {
+                    {"type", "cost"},
+                    {"op", "over"},
+                    {"value", 9.0},
+                    {"timeout", 200},
+                    {"or", Json::array({"mid_boss"})}
+                }}
+            }},
+            {"states", {
+                {"wait_nested_or", {
+                    {"transitions", Json::array({
+                        {{"condition", "root_cost"}, {"next", "grandchild_matched"}}
+                    })},
+                    {"default_transition", "timed_out_default"}
+                }},
+                {"grandchild_matched", Json::object()},
+                {"timed_out_default", Json::object()}
+            }}
+        };
+
+        auto ctx = std::make_unique<HeadlessTestActionContext>([]() { return 5.0; });
+        auto* raw_ctx = ctx.get();
+        AutoFight fight(
+                std::move(ctx),
+                AutoFight::HeadlessHooks{
+                    .ensure_running = []() {},
+                    .next_fight_frame = [](cv::Mat& out) {
+                        out = cv::Mat(8, 8, CV_8UC3, cv::Scalar(0, 0, 0));
+                        return true;
+                    }
+                },
+                3
+        );
+        raw_ctx->bind(&fight);
+
+        auto stub_cost = std::make_unique<StubCostUpdater>(5.0);
+        auto stub_boss = std::make_unique<StubBossHealthUpdater>(50000LL);
+        auto stub_time = std::make_unique<StubBattleTimeUpdater>(45000);
+        auto* raw_time = stub_time.get();
+        std::vector<std::unique_ptr<BaseDataUpdater>> updaters(8);
+        updaters[0] = std::move(stub_cost);
+        updaters[1] = std::move(stub_boss);
+        updaters[7] = std::move(stub_time);
+
+        fight.init_workflow_from_model(parse_checked_workflow(doc), std::move(updaters));
+        fight.run_state_transition_loop();
+
+        require(raw_time->calls.load() >= 1,
+                "recursive OR traversal must schedule BattleTime grandchild updater");
+        require(fight.current_state_name() == "grandchild_matched",
+                "nested OR grandchild match must drive transition");
+    }
+}
+
+// 6. Verify BattleUpdaterScheduler never deadlocks on non-std::exception or throwing error callbacks.
+void test_scheduler_non_std_exception_and_error_callback_safety()
+{
+    struct NonStdToken {
+        int code = 7;
+    };
+
+    BattleUpdaterScheduler scheduler(2);
+    BattleSnapshot snapshot;
+    snapshot.init_slots(3);
+    std::atomic<int> error_count{0};
+
+    auto req1 = std::make_shared<UpdaterRoundRequest>();
+    req1->round_id = 1;
+    const bool early = scheduler.run_round(
+            {0, 1, 2},
+            req1,
+            [](std::uint8_t idx, const UpdaterRoundRequest&) -> UpdaterResult {
+                if (idx == 0) {
+                    throw NonStdToken{42};
+                }
+                if (idx == 1) {
+                    throw std::runtime_error("simulated std::exception");
+                }
+                return CostUpdateResult{7.5};
+            },
+            [&](const CompletedUpdate& item) {
+                apply_updater_result(snapshot, item.result);
+                return false;
+            },
+            [&](std::uint8_t idx, const std::string&) {
+                ++error_count;
+                if (idx == 1) {
+                    throw 99;
+                }
+            }
+    );
+
+    scheduler.drain_in_flight();
+    require(!early, "round completes normally after throwing workers");
+    require(error_count.load() == 2, "both std::exception and non-std::exception invoke on_error");
+    require(snapshot.cost == 7.5, "sibling updater still delivers result after worker throws");
+    require(!scheduler.is_in_flight(0) && !scheduler.is_in_flight(1) && !scheduler.is_in_flight(2),
+            "in_flight_ flags cleared by RAII guard");
+
+    // Early-stop round where an in-flight slow worker later throws a non-std::exception.
+    SignalEvent slow_started;
+    SignalEvent allow_throw;
+    auto req2 = std::make_shared<UpdaterRoundRequest>();
+    req2->round_id = 2;
+    const bool early_stop = scheduler.run_round(
+            {6, 0},
+            req2,
+            [&](std::uint8_t idx, const UpdaterRoundRequest&) -> UpdaterResult {
+                if (idx == 6) {
+                    slow_started.set();
+                    allow_throw.wait();
+                    throw NonStdToken{13};
+                }
+                slow_started.wait();
+                return CostUpdateResult{9.25};
+            },
+            [&](const CompletedUpdate& item) {
+                apply_updater_result(snapshot, item.result);
+                return item.updater_idx == 0;
+            }
+    );
+    require(early_stop, "0ms early-stop contract preserved");
+    require(scheduler.is_in_flight(6), "slow worker still in flight at early return");
+    allow_throw.set();
+    scheduler.drain_in_flight();
+    require(!scheduler.is_in_flight(6), "drain_in_flight completed after slow worker threw non-std::exception");
+}
+
+class MockOcrBackend final : public IOcrBackend {
+public:
+    void init_languages(const std::vector<std::string>&) override
+    {
+    }
+
+    TextLine ocr_for_single_line(
+            const std::string&,
+            const cv::Mat&,
+            const std::string&
+    ) override
+    {
+        if (queue_.empty()) {
+            return TextLine{};
+        }
+        TextLine next = std::move(queue_.front());
+        queue_.erase(queue_.begin());
+        return next;
+    }
+
+    OcrResult ocr(
+            const std::string&,
+            const cv::Mat&,
+            const std::string&
+    ) override
+    {
+        return OcrResult{};
+    }
+
+    void push(std::string text, std::vector<float> scores = {})
+    {
+        TextLine line;
+        line.text = std::move(text);
+        line.charScores = std::move(scores);
+        queue_.push_back(std::move(line));
+    }
+
+private:
+    std::vector<TextLine> queue_;
+};
+
+// 7. Verify BossHealthUpdater, SkillCostUpdater, and BattleTimeUpdater OCR parsing safety.
+void test_ocr_updaters_malformed_and_fractional_safety()
+{
+    const ScreenshotFrame frame = ScreenshotFrame::from_unique_mat(
+            cv::Mat(720, 1280, CV_8UC3, cv::Scalar(20, 20, 20))
+    );
+
+    // 7a. BossHealthUpdater
+    {
+        MockOcrBackend ocr;
+        RecognitionConfig cfg;
+        cfg.model = "digits";
+        cfg.region = {10, 10, 110, 40};
+        cfg.current_region = {10, 10, 60, 40};
+        cfg.max_region = {60, 10, 110, 40};
+        BossHealthUpdater updater(ocr, cfg);
+
+        UpdaterRoundRequest req;
+        req.frame = frame;
+
+        // Current-only cases
+        req.boss_health_flags = 0b010;
+        const std::vector<std::pair<std::string, std::optional<long long>>> current_cases = {
+            {"1234567", 1234567LL},
+            {"", std::nullopt},
+            {"12a34", std::nullopt},
+            {"-500", std::nullopt},
+            {"99999999999999999999999999", std::nullopt},
+        };
+        for (const auto& [text, expected] : current_cases) {
+            ocr.push(text);
+            const auto res = std::get<BossHealthUpdateResult>(updater.update(req));
+            require(res.update_current && !res.update_max && res.current_health == expected,
+                    "BossHealth current parse mismatch for: " + text);
+        }
+
+        // Max-only cases
+        req.boss_health_flags = 0b001;
+        ocr.push("9000000");
+        require(std::get<BossHealthUpdateResult>(updater.update(req)).max_health == 9000000LL,
+                "BossHealth max valid parse");
+        ocr.push("99999999999999999999999999");
+        require(!std::get<BossHealthUpdateResult>(updater.update(req)).max_health.has_value(),
+                "BossHealth max overflow returns nullopt");
+
+        // Combined cur/max cases
+        req.boss_health_flags = 0b100;
+        struct AllCase {
+            std::string text;
+            std::optional<long long> cur;
+            std::optional<long long> max;
+        };
+        const std::vector<AllCase> all_cases = {
+            {"500000/1000000", 500000LL, 1000000LL},
+            {"/1000000", std::nullopt, 1000000LL},
+            {"500000/", 500000LL, std::nullopt},
+            {"500000/abc", 500000LL, std::nullopt},
+            {"123/456/789", std::nullopt, std::nullopt},
+            {"9999999999999999999999999/1000000", std::nullopt, 1000000LL},
+            {"noslash", std::nullopt, std::nullopt},
+        };
+        for (const auto& tc : all_cases) {
+            ocr.push(tc.text);
+            const auto res = std::get<BossHealthUpdateResult>(updater.update(req));
+            require(res.update_current && res.update_max &&
+                    res.current_health == tc.cur && res.max_health == tc.max,
+                    "BossHealth combined parse mismatch for: " + tc.text);
+        }
+
+        // Empty frame safety
+        UpdaterRoundRequest empty_req;
+        empty_req.boss_health_flags = 0b100;
+        const auto empty_res = std::get<BossHealthUpdateResult>(updater.update(empty_req));
+        require(!empty_res.current_health.has_value() && !empty_res.max_health.has_value(),
+                "BossHealth empty frame returns nullopt");
+    }
+
+    // 7b. SkillCostUpdater
+    {
+        MockOcrBackend ocr;
+        const std::vector<OcrRegion> regions = {
+            {10, 10, 40, 40},
+            {50, 10, 80, 40},
+            {90, 10, 120, 40},
+        };
+        SkillCostUpdater updater(ocr, regions, "digits", 0.3f);
+
+        UpdaterRoundRequest req;
+        req.frame = frame;
+        req.skill_cost_mask = 0b111;
+        ocr.push("???", {0.9f, 0.9f, 0.9f});
+        ocr.push("99999999999999999999");
+        ocr.push("4", {0.95f});
+
+        const auto res = std::get<SkillCostUpdateResult>(updater.update(req));
+        require(res.slot_costs.size() == 3, "malformed/overflow OCR must not abort sibling slots");
+        require(res.slot_costs[0].first == 0 && !res.slot_costs[0].second.has_value(),
+                "noisy slot 0 returns nullopt");
+        require(res.slot_costs[1].first == 1 && !res.slot_costs[1].second.has_value(),
+                "overflow slot 1 returns nullopt");
+        require(res.slot_costs[2].first == 2 && res.slot_costs[2].second == 4,
+                "sibling slot 2 still parses cleanly");
+
+        // Score threshold filtering & negative rejection
+        req.skill_cost_mask = 0b011;
+        ocr.push("12", {0.1f, 0.9f});
+        ocr.push("-3", {0.9f, 0.9f});
+        const auto filtered_res = std::get<SkillCostUpdateResult>(updater.update(req));
+        require(filtered_res.slot_costs.size() == 2 &&
+                filtered_res.slot_costs[0].second == 2 &&
+                !filtered_res.slot_costs[1].second.has_value(),
+                "SkillCost score filtering and negative rejection");
+
+        // Empty frame safety
+        UpdaterRoundRequest empty_req;
+        empty_req.skill_cost_mask = 0b101;
+        const auto empty_res = std::get<SkillCostUpdateResult>(updater.update(empty_req));
+        require(empty_res.slot_costs.size() == 2 &&
+                !empty_res.slot_costs[0].second.has_value() &&
+                !empty_res.slot_costs[1].second.has_value(),
+                "SkillCost empty frame returns nullopt for requested slots");
+    }
+
+    // 7c. BattleTimeUpdater (mm:ss.SSS and mm:ss)
+    {
+        MockOcrBackend ocr;
+        RecognitionConfig cfg_ms;
+        cfg_ms.model = "digits";
+        cfg_ms.region = {10, 10, 120, 40};
+        cfg_ms.time_format = 0;
+        BattleTimeUpdater updater_ms(ocr, cfg_ms);
+
+        UpdaterRoundRequest req;
+        req.frame = frame;
+        const std::vector<std::pair<std::string, std::optional<int>>> ms_cases = {
+            {"01:01.5", 61500},
+            {"01:01.05", 61050},
+            {"01:01.50", 61500},
+            {"01:01.005", 61005},
+            {"02:30.123", 150123},
+            {"00:00.0", 0},
+            {":.", std::nullopt},
+            {"01:01.", std::nullopt},
+            {"01:.500", std::nullopt},
+            {":01.500", std::nullopt},
+            {"01:60.000", std::nullopt},
+            {"01:01.1234", std::nullopt},
+            {"999999999999:00.000", std::nullopt},
+            {"40000:00.000", std::nullopt},
+            {"01:02.3.4", std::nullopt},
+            {"-1:00.000", std::nullopt},
+        };
+        for (const auto& [text, expected] : ms_cases) {
+            ocr.push(text);
+            const auto res = std::get<BattleTimeUpdateResult>(updater_ms.update(req));
+            require(res.fight_left_time_ms == expected,
+                    "BattleTime(mm:ss.SSS) mismatch for: " + text);
+        }
+
+        RecognitionConfig cfg_sec = cfg_ms;
+        cfg_sec.time_format = 1;
+        BattleTimeUpdater updater_sec(ocr, cfg_sec);
+        const std::vector<std::pair<std::string, std::optional<int>>> sec_cases = {
+            {"02:05", 125000},
+            {"00:59", 59000},
+            {"01:", std::nullopt},
+            {":05", std::nullopt},
+            {"01:65", std::nullopt},
+            {"99999999999:00", std::nullopt},
+            {"bad", std::nullopt},
+        };
+        for (const auto& [text, expected] : sec_cases) {
+            ocr.push(text);
+            const auto res = std::get<BattleTimeUpdateResult>(updater_sec.update(req));
+            require(res.fight_left_time_ms == expected,
+                    "BattleTime(mm:ss) mismatch for: " + text);
+        }
+
+        UpdaterRoundRequest empty_req;
+        require(!std::get<BattleTimeUpdateResult>(updater_ms.update(empty_req)).fight_left_time_ms.has_value(),
+                "BattleTime empty frame returns nullopt");
+    }
+}
+
+std::filesystem::path find_repo_root(const char* argv0)
+{
+    std::vector<std::filesystem::path> starts;
+    starts.push_back(std::filesystem::current_path());
+    if (argv0 != nullptr && *argv0 != '\0') {
+        std::error_code ec;
+        const auto exe = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && exe.has_parent_path()) {
+            starts.push_back(exe.parent_path());
+        }
+    }
+    for (const auto& base : starts) {
+        std::filesystem::path cur = base;
+        for (int depth = 0; depth < 8; ++depth) {
+            if (std::filesystem::is_regular_file(cur / "apps" / "BAAS" / "resource" / "procedure" / "fight.json") &&
+                std::filesystem::is_directory(cur / "apps" / "BAAS" / "resource" / "feature") &&
+                std::filesystem::is_regular_file(cur / "resource" / "static.json")) {
+                return cur;
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) {
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return {};
+}
+
+// 8. Verify fight.json fight_confirm_skip_animation and every referenced feature exist.
+void test_fight_procedure_json_features_exist(const std::filesystem::path& repo_root)
+{
+    const auto feature_dir = repo_root / "apps" / "BAAS" / "resource" / "feature";
+    std::set<std::string> defined_features;
+    for (const auto& entry : std::filesystem::directory_iterator(feature_dir)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".json") {
+            continue;
+        }
+        std::ifstream ifs(entry.path());
+        require(ifs.is_open(), "failed to open feature file: " + entry.path().string());
+        const Json doc = Json::parse(ifs);
+        for (const auto& [name, ignored] : doc.items()) {
+            defined_features.insert(name);
+        }
+    }
+    require(defined_features.contains("fight_pause-button_appear"),
+            "fight_pause-button_appear must be defined in feature resources");
+
+    const auto fight_proc_path = repo_root / "apps" / "BAAS" / "resource" / "procedure" / "fight.json";
+    std::ifstream ifs(fight_proc_path);
+    require(ifs.is_open(), "failed to open apps/BAAS/resource/procedure/fight.json");
+    const Json proc_doc = Json::parse(ifs);
+    require(proc_doc.contains("fight_confirm_skip_animation"),
+            "fight.json must define fight_confirm_skip_animation");
+    const auto& confirm_skip = proc_doc.at("fight_confirm_skip_animation");
+    require(confirm_skip.at("ends") == "fight_pause-button_appear",
+            "fight_confirm_skip_animation ends must be fight_pause-button_appear");
+
+    for (const auto& [proc_name, proc_cfg] : proc_doc.items()) {
+        if (proc_cfg.contains("ends")) {
+            const auto& ends = proc_cfg.at("ends");
+            if (ends.is_string()) {
+                const std::string feat = ends.get<std::string>();
+                require(defined_features.contains(feat),
+                        proc_name + " end feature missing: " + feat);
+            } else if (ends.is_array()) {
+                for (const auto& item : ends) {
+                    const std::string feat = item.get<std::string>();
+                    require(defined_features.contains(feat),
+                            proc_name + " end feature missing: " + feat);
+                }
+            }
+        }
+        if (proc_cfg.contains("possibles") && proc_cfg.at("possibles").is_array()) {
+            for (const auto& entry : proc_cfg.at("possibles")) {
+                const std::string feat = entry.at(0).get<std::string>();
+                require(defined_features.contains(feat),
+                        proc_name + " possible feature missing: " + feat);
+            }
+        }
+    }
+}
+
+class RecordingSkillActionContext final : public BattleActionContext {
+public:
+    BattleCatalog catalog;
+    BattleSnapshot state;
+    std::vector<std::pair<std::string, std::optional<ProcedurePatch>>> calls;
+
+    [[nodiscard]] const NameIndexMap& skill_name_indices() const noexcept override
+    {
+        return catalog.skill_name_to_index_map;
+    }
+
+    [[nodiscard]] const NameIndexMap& object_name_indices() const noexcept override
+    {
+        return catalog.obj_name_to_index_map;
+    }
+
+    [[nodiscard]] BattleSnapshot& snapshot() noexcept override
+    {
+        return state;
+    }
+
+    [[nodiscard]] const BattleSnapshot& snapshot() const noexcept override
+    {
+        return state;
+    }
+
+    void ensure_running() override
+    {
+    }
+
+    void solve_procedure(const std::string& name, bool) override
+    {
+        calls.emplace_back(name, std::nullopt);
+    }
+
+    void solve_procedure(const std::string& name, ProcedureResult&, bool) override
+    {
+        calls.emplace_back(name, std::nullopt);
+    }
+
+    void solve_procedure(const std::string& name, const ProcedurePatch& patch, bool) override
+    {
+        calls.emplace_back(name, patch);
+    }
+
+    void update_cost_synchronously() override
+    {
+    }
+};
+
+// 9. Verify skill_handler partial/zero YOLO detection math and last_rel_skill_slot_idx history bounds.
+void test_skill_handler_yolo_coordinate_math_and_history()
+{
+    RecordingSkillActionContext ctx;
+    ctx.catalog.skill_name_to_index_map = {{"Ako", 0}, {"Himari", 1}, {"Mika", 2}};
+    ctx.catalog.obj_name_to_index_map = {{"obj0", 0}, {"obj1", 1}, {"obj2", 2}};
+    ctx.state.init_slots(3);
+    ctx.state.skill_last_detect[0].index = 2;
+    ctx.state.skill_last_detect[1].index = 1;
+    ctx.state.skill_last_detect[2].index = 0;
+
+    // 2 of 3 targets detected (obj1 is nullopt): mean must divide by 2, never 3.
+    ctx.state.obj_last_appeared_pos[0] = DetectedObjectPosition{0, 0.9f, DetectedObjectBox{100, 200, 40, 60}};
+    ctx.state.obj_last_appeared_pos[1] = std::nullopt;
+    ctx.state.obj_last_appeared_pos[2] = DetectedObjectPosition{2, 0.8f, DetectedObjectBox{300, 400, 20, 80}};
+
+    const std::vector<std::tuple<SkillTargetOp, int, int>> partial_cases = {
+        {SkillTargetOp::YOLO_TOP_MEAN, 215, 300},
+        {SkillTargetOp::YOLO_CENTER_MEAN, 215, 335},
+        {SkillTargetOp::YOLO_GROUND_MEAN, 215, 370},
+        {SkillTargetOp::YOLO_LEFT_MEAN, 200, 335},
+        {SkillTargetOp::YOLO_RIGHT_MEAN, 230, 335},
+    };
+
+    for (const auto& [op, expected_x, expected_y] : partial_cases) {
+        ctx.calls.clear();
+        ActionStepConfig step;
+        step.type = ActionType::SKILL;
+        step.release_op = SkillReleaseOp::NAME;
+        step.skill_id = "Ako";
+        step.target_op = op;
+        step.target_objects = {"obj0", "obj1", "obj2"};
+        step.check_op = SkillCheckOp::NONE;
+
+        skill_handler handler(ctx, step);
+        require(handler.execute(), "partial YOLO skill release must succeed");
+        require(ctx.calls.size() == 2 &&
+                ctx.calls[1].first == "fight_release_skill_slot_2" &&
+                ctx.calls[1].second.has_value() &&
+                ctx.calls[1].second->override_first_possible_point.has_value(),
+                "release procedure patch must record target point");
+        const BAASPoint pt = *ctx.calls[1].second->override_first_possible_point;
+        require(pt.x == expected_x && pt.y == expected_y,
+                "YOLO mean target mismatch: got (" + std::to_string(pt.x) + "," + std::to_string(pt.y) + ")");
+    }
+
+    // Only 1 of 3 detected -> exact anchor without bias toward (0, 0).
+    ctx.state.obj_last_appeared_pos[2] = std::nullopt;
+    ctx.calls.clear();
+    {
+        ActionStepConfig step;
+        step.type = ActionType::SKILL;
+        step.release_op = SkillReleaseOp::NAME;
+        step.skill_id = "Ako";
+        step.target_op = SkillTargetOp::YOLO_CENTER_MEAN;
+        step.target_objects = {"obj0", "obj1", "obj2"};
+        step.check_op = SkillCheckOp::NONE;
+        skill_handler handler(ctx, step);
+        require(handler.execute(), "single detected YOLO target must succeed");
+        const BAASPoint pt = *ctx.calls[1].second->override_first_possible_point;
+        require(pt.x == 120 && pt.y == 230, "single detected target must not be biased toward (0,0)");
+    }
+
+    // Zero detected targets -> must throw RuntimeError and issue zero clicks.
+    ctx.state.obj_last_appeared_pos[0] = std::nullopt;
+    ctx.state.last_rel_skill_slot_idx.clear();
+    ctx.calls.clear();
+    {
+        ActionStepConfig step;
+        step.type = ActionType::SKILL;
+        step.release_op = SkillReleaseOp::NAME;
+        step.skill_id = "Ako";
+        step.target_op = SkillTargetOp::YOLO_CENTER_MEAN;
+        step.target_objects = {"obj0", "obj1", "obj2"};
+        step.check_op = SkillCheckOp::NONE;
+        skill_handler handler(ctx, step);
+        bool threw = false;
+        try {
+            (void)handler.execute();
+        } catch (const RuntimeError&) {
+            threw = true;
+        }
+        require(threw, "zero detected YOLO targets must throw RuntimeError");
+        require(ctx.calls.empty(), "zero detected YOLO targets must not invoke procedures");
+        require(ctx.state.last_rel_skill_slot_idx.empty(),
+                "zero detected YOLO targets must not mutate release history");
+    }
+
+    // History resize(3) fix: must not zero-fill when fewer than 3 skills have been released.
+    ctx.state.last_rel_skill_slot_idx.clear();
+    auto release_fixed = [&](const std::string& skill_name) {
+        ActionStepConfig step;
+        step.type = ActionType::SKILL;
+        step.release_op = SkillReleaseOp::NAME;
+        step.skill_id = skill_name;
+        step.target_op = SkillTargetOp::FIXED;
+        step.fixed_x = 640;
+        step.fixed_y = 360;
+        step.check_op = SkillCheckOp::NONE;
+        skill_handler handler(ctx, step);
+        require(handler.execute(), "fixed skill release must succeed");
+    };
+
+    release_fixed("Ako"); // slot 2
+    require(ctx.state.last_rel_skill_slot_idx == std::vector<int>({2}),
+            "1 release must keep history size == 1 (no zero-fill)");
+
+    {
+        ActionStepConfig bad_lr;
+        bad_lr.type = ActionType::SKILL;
+        bad_lr.release_op = SkillReleaseOp::LAST_RELEASE_POSITION;
+        bad_lr.last_release_index = 1;
+        bad_lr.target_op = SkillTargetOp::FIXED;
+        bad_lr.fixed_x = 640;
+        bad_lr.fixed_y = 360;
+        bad_lr.check_op = SkillCheckOp::NONE;
+        skill_handler handler(ctx, bad_lr);
+        bool threw_oob = false;
+        try {
+            (void)handler.execute();
+        } catch (const ValueError&) {
+            threw_oob = true;
+        }
+        require(threw_oob, "l_rel_idx=1 after only 1 release must throw ValueError instead of returning phantom slot 0");
+    }
+
+    release_fixed("Himari"); // slot 1 -> {1, 2}
+    require(ctx.state.last_rel_skill_slot_idx == std::vector<int>({1, 2}), "history after 2 releases");
+    release_fixed("Mika"); // slot 0 -> {0, 1, 2}
+    require(ctx.state.last_rel_skill_slot_idx == std::vector<int>({0, 1, 2}), "history after 3 releases");
+    release_fixed("Ako"); // slot 2 -> {2, 0, 1}
+    require(ctx.state.last_rel_skill_slot_idx == std::vector<int>({2, 0, 1}),
+            "history caps cleanly at 3 most recent slots");
+}
+
+std::filesystem::path find_yolo_models_dir(const char* argv0)
+{
+    std::vector<std::filesystem::path> starts;
+    starts.push_back(std::filesystem::current_path());
+    if (argv0 != nullptr && *argv0 != '\0') {
+        std::error_code ec;
+        const auto exe = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && exe.has_parent_path()) {
+            starts.push_back(exe.parent_path());
+        }
+    }
+    const std::vector<std::filesystem::path> rel_candidates = {
+            std::filesystem::path("bin") / "resource" / "yolo_models",
+            std::filesystem::path("baas-resources") / "resource" / "yolo_models",
+            std::filesystem::path("resource") / "yolo_models",
+    };
+    for (const auto& base : starts) {
+        std::filesystem::path cur = base;
+        for (int depth = 0; depth < 8; ++depth) {
+            for (const auto& rel : rel_candidates) {
+                const auto candidate = cur / rel;
+                if (std::filesystem::is_regular_file(candidate / "best.onnx") &&
+                    std::filesystem::is_regular_file(candidate / "data.yaml")) {
+                    return candidate;
+                }
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) {
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return {};
+}
+
+// 10. Verify BAAS_Yolo_v8 statelessness, bounds safety, non-square scaling, and SkillNameUpdater cost sum.
+void test_yolo_statelessness_and_skill_name_cost(
+        const std::filesystem::path& repo_root,
+        const char* argv0
+)
+{
+    // Non-square img_size (height=320, width=640) and concurrent const preprocess_input_image_with_scale.
+    {
+        BAAS_Yolo_v8 non_square;
+        yolo_d cfg;
+        cfg.img_size = {320, 640};
+        cfg.model_path = "nonexistent_non_square_yolo.onnx";
+        bool threw = false;
+        try {
+            non_square.init_model(cfg, {"boss", "student"});
+        } catch (const RuntimeError&) {
+            threw = true;
+        }
+        require(threw, "missing model throws RuntimeError after storing valid img_size");
+        require(non_square.get_img_size() == std::pair<int, int>({320, 640}), "img_size stored");
+
+        const BAAS_Yolo_v8& const_yolo = non_square;
+        cv::Mat wide_1280(720, 1280, CV_8UC3, cv::Scalar(10, 20, 30));
+        cv::Mat canvas;
+        const float scale = const_yolo.preprocess_input_image_with_scale(wide_1280, canvas);
+        require(canvas.rows == 320 && canvas.cols == 640 && canvas.type() == CV_8UC3,
+                "non-square letterbox must preserve rows=height, cols=width");
+        require(std::abs(scale - (720.0f / 320.0f)) <= 1e-6f,
+                "non-square scale must pick max(In.cols/width, In.rows/height)");
+
+        // Empty and invalid channel/depth inputs must throw ValueError.
+        for (const cv::Mat& bad : {cv::Mat(), cv::Mat(16, 16, CV_8UC4), cv::Mat(16, 16, CV_32FC3)}) {
+            bool rejected = false;
+            try {
+                cv::Mat out;
+                (void)const_yolo.preprocess_input_image_with_scale(bad, out);
+            } catch (const ValueError&) {
+                rejected = true;
+            }
+            require(rejected, "invalid YOLO input Mat must throw ValueError");
+        }
+
+        // Concurrent const preprocess calls across 8 threads with distinct dimensions.
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&, t]() {
+                const int rows = 200 + t * 80;
+                const int cols = 400 + (7 - t) * 120;
+                const cv::Mat img(rows, cols, t % 2 == 0 ? CV_8UC3 : CV_8UC1, cv::Scalar(40, 80, 120));
+                const float expected_scale = (std::max)(
+                        static_cast<float>(cols) / 640.0f,
+                        static_cast<float>(rows) / 320.0f
+                );
+                for (int iter = 0; iter < 10; ++iter) {
+                    cv::Mat out;
+                    const float got_scale = const_yolo.preprocess_input_image_with_scale(img, out);
+                    if (out.rows != 320 || out.cols != 640 || std::abs(got_scale - expected_scale) > 1e-6f) {
+                        ok.store(false);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        require(ok.load(), "concurrent const BAAS_Yolo_v8 preprocess must be stateless and deterministic");
+    }
+
+    // Vectorized fill_yolo_blob & decode_yolo_output bounds validation.
+    {
+        std::vector<float> fp32;
+        std::vector<Ort::Float16_t> fp16;
+        cv::Mat bgr(16, 20, CV_8UC3, cv::Scalar(51, 102, 204));
+        fill_yolo_blob(bgr, fp32);
+        fill_yolo_blob(bgr, fp16);
+        require(fp32.size() == 3 * bgr.total() && fp16.size() == fp32.size(), "fill_yolo_blob sizes");
+
+        bool empty_blob_rejected = false;
+        try {
+            fill_yolo_blob(cv::Mat(), fp32);
+        } catch (const ValueError&) {
+            empty_blob_rejected = true;
+        }
+        require(empty_blob_rejected, "fill_yolo_blob rejects empty Mat");
+
+        cv::Mat rows(6, 4, CV_32F, cv::Scalar(0.0f));
+        rows.at<float>(0, 0) = 50.0f;
+        rows.at<float>(1, 0) = 60.0f;
+        rows.at<float>(2, 0) = 20.0f;
+        rows.at<float>(3, 0) = 10.0f;
+        rows.at<float>(4, 0) = 0.85f;
+        std::vector<yolo_single_res> dets;
+        decode_yolo_output(rows, 2, 2.0f, 0.5f, 0.5f, GROUP_NMS, dets);
+        require(dets.size() == 1 && dets[0].class_id == 0 && dets[0].box == cv::Rect(80, 110, 40, 20),
+                "decode_yolo_output decodes valid FP32 row tensor");
+
+        bool mismatch_rejected = false;
+        try {
+            decode_yolo_output(rows, 3, 2.0f, 0.5f, 0.5f, GROUP_NMS, dets);
+        } catch (const ValueError&) {
+            mismatch_rejected = true;
+        }
+        require(mismatch_rejected, "decode_yolo_output rejects class_count mismatch");
+
+        bool bad_scale_rejected = false;
+        try {
+            decode_yolo_output(rows, 2, 0.0f, 0.5f, 0.5f, GROUP_NMS, dets);
+        } catch (const ValueError&) {
+            bad_scale_rejected = true;
+        }
+        require(bad_scale_rejected, "decode_yolo_output rejects non-positive scale");
+    }
+
+    // SkillNameUpdater::estimated_time_cost tmp_cnt += regression check.
+    {
+        baas::init_path(repo_root);
+        baas::static_config = BAASStaticConfig::getStaticConfig();
+
+        BattleCatalog catalog;
+        catalog.slot_count = 3;
+        skill_template s0;
+        s0.name = "SkillA";
+        s0.skill_active_templates.push_back(template_info{cv::Mat(10, 10, CV_8UC3, cv::Scalar(0, 0, 0)), {0, 0, 0}, {}});
+        skill_template s1;
+        s1.name = "SkillB";
+        s1.skill_active_templates.push_back(template_info{cv::Mat(10, 10, CV_8UC3, cv::Scalar(0, 0, 0)), {0, 0, 0}, {}});
+        s1.skill_inactive_templates.push_back(template_info{cv::Mat(10, 10, CV_8UC3, cv::Scalar(0, 0, 0)), {0, 0, 0}, {}});
+        catalog.all_possible_skills.push_back(std::move(s0));
+        catalog.all_possible_skills.push_back(std::move(s1));
+
+        SkillNameUpdater updater(catalog);
+        UpdaterScheduleFlags flags;
+        flags.reset_for_round(3);
+        flags.each_slot_possible_templates[0] = {0, 1, -1, 99};
+
+        const double c0 = catalog.all_possible_skills[0].skill_active_templates[0].estimated_match_template_time_cost[0];
+        const double c1a = catalog.all_possible_skills[1].skill_active_templates[0].estimated_match_template_time_cost[0];
+        const double c1i = catalog.all_possible_skills[1].skill_inactive_templates[0].estimated_match_template_time_cost[0];
+        // Total templates across skill 0 (1) and skill 1 (2) is tmp_cnt = 3.
+        const double expected_cost = c0 * (3.0 - 0.0) / 3.0 + (c1a + c1i) * (3.0 - 1.0) / 3.0;
+        const double actual_cost = updater.estimated_time_cost(flags);
+        require(std::abs(actual_cost - expected_cost) <= 1e-6 * (1.0 + std::abs(expected_cost)),
+                "SkillNameUpdater::estimated_time_cost must accumulate tmp_cnt across all skills in slot");
+    }
+
+    // Real ONNX model class-count validation and concurrent const run_session() test (when model is available).
+    const std::filesystem::path yolo_dir = find_yolo_models_dir(argv0);
+    if (!yolo_dir.empty()) {
+        {
+            BAAS_Yolo_v8 mismatched;
+            yolo_d cfg;
+            cfg.model_path = yolo_dir / "best.onnx";
+            cfg.num_thread = 2;
+            bool rejected = false;
+            try {
+                mismatched.init_model(cfg, {"wrong_single_class"});
+            } catch (const RuntimeError&) {
+                rejected = true;
+            }
+            require(rejected, "real YOLO model must reject mismatched class list during init_model");
+        }
+
+        BAAS_Yolo_v8 detector;
+        yolo_d cfg;
+        cfg.model_path = yolo_dir / "best.onnx";
+        cfg.yaml_path = yolo_dir / "data.yaml";
+        cfg.num_thread = 2;
+        detector.init_model(cfg);
+
+        const BAAS_Yolo_v8& const_detector = detector;
+        const_detector.warm_up();
+
+        const cv::Mat frame_a(720, 1280, CV_8UC3, cv::Scalar(32, 64, 96));
+        const cv::Mat frame_b(480, 640, CV_8UC3, cv::Scalar(120, 40, 20));
+        yolo_res ref_a;
+        yolo_res ref_b;
+        const_detector.run_session(frame_a, ref_a, GROUP_NMS);
+        const_detector.run_session(frame_b, ref_b, GROUP_NMS);
+
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                const cv::Mat& input = (t % 2 == 0) ? frame_a : frame_b;
+                const yolo_res& expected = (t % 2 == 0) ? ref_a : ref_b;
+                for (int iter = 0; iter < 3; ++iter) {
+                    yolo_res actual;
+                    const_detector.run_session(input, actual, GROUP_NMS);
+                    if (actual.results.size() != expected.results.size()) {
+                        ok.store(false);
+                        return;
+                    }
+                    for (std::size_t i = 0; i < actual.results.size(); ++i) {
+                        if (actual.results[i].class_id != expected.results[i].class_id ||
+                            actual.results[i].box != expected.results[i].box ||
+                            std::abs(actual.results[i].confidence - expected.results[i].confidence) > 1e-5f) {
+                            ok.store(false);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        require(ok.load(), "concurrent const BAAS_Yolo_v8::run_session must be stateless and deterministic");
+        std::cout << "Real YOLO ONNX concurrent stateless inference check PASSED.\n";
+    }
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        const std::filesystem::path repo_root = find_repo_root(argc > 0 ? argv[0] : nullptr);
+        require(!repo_root.empty(), "failed to locate BAAS_Cpp repo root");
+
         test_multi_producer_same_round_completions();
         test_stale_round_race_and_immutable_round_request();
         test_action_fail_transition_and_skill_handler_check();
         test_runtime_event_sink_contract_a();
-        std::cout << "AutoFight race-free scheduler, immutable round request, action_fail_transition, and Contract A passed.\n";
+        test_or_condition_schedules_child_updaters();
+        test_scheduler_non_std_exception_and_error_callback_safety();
+        test_ocr_updaters_malformed_and_fractional_safety();
+        test_fight_procedure_json_features_exist(repo_root);
+        test_skill_handler_yolo_coordinate_math_and_history();
+        test_yolo_statelessness_and_skill_name_cost(repo_root, argc > 0 ? argv[0] : nullptr);
+        std::cout << "AutoFightExecutionTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
