@@ -12,6 +12,8 @@
 
 BAAS_NAMESPACE_BEGIN
 
+class BaseFeature;
+
 class FeatureCache {
 public:
     struct FeatureState {
@@ -60,7 +62,10 @@ public:
     }
 
 private:
-    FeatureState& ensure_state_unlocked(const std::string& name);
+    FeatureState& ensure_state_unlocked(
+            const std::string& name,
+            const BaseFeature* known_feature = nullptr
+    );
 
     mutable std::recursive_mutex mutex_;
     FeatureContext context_;

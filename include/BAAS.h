@@ -34,7 +34,9 @@ public:
     BAAS(const BAAS&) = delete;
     BAAS& operator=(const BAAS&) = delete;
 
-    void set_ocr_backend(std::unique_ptr<IOcrBackend> backend);
+    void set_ocr_backend(std::shared_ptr<IOcrBackend> backend);
+
+    [[nodiscard]] std::shared_ptr<IOcrBackend> ocr_backend_shared();
 
     IOcrBackend& ocr_backend();
 
@@ -125,8 +127,8 @@ private:
 
     void ensure_running() const;
 
-    mutable std::mutex ocr_backend_mutex_;
-    std::unique_ptr<IOcrBackend> ocr_backend_;
+    std::mutex ocr_backend_mutex_;
+    std::shared_ptr<IOcrBackend> ocr_backend_;
 
     std::string image_resource_prefix;
     std::string rgb_feature_key;

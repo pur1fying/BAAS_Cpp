@@ -1,6 +1,7 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_BATTLESESSIONCONTEXT_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_BATTLESESSIONCONTEXT_H_
 
+#include <memory>
 #include <string>
 
 #include "ScreenshotFrame.h"
@@ -49,7 +50,7 @@ public:
         return {};
     }
 
-    [[nodiscard]] virtual IOcrBackend* ocr_backend()
+    [[nodiscard]] virtual std::shared_ptr<IOcrBackend> ocr_backend()
     {
         return nullptr;
     }

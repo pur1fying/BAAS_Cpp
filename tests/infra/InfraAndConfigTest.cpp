@@ -2,6 +2,7 @@
 #include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
 #include "config/BAASUserConfig.h"
+#include "config/GameServer.h"
 
 #if defined(OPENCV_ALL_HPP) || defined(OPENCV_CORE_HPP) || defined(CV_VERSION)
 #error "BAASConfig headers must not transitively include OpenCV!"
@@ -42,6 +43,7 @@
 #include "utils/BAASChronoUtil.h"
 #include "utils/BAASImageUtil.h"
 #include "utils/BAASRandomUtil.h"
+#include "utils/BAASTextUtil.h"
 
 namespace {
 
@@ -1340,6 +1342,186 @@ void test_image_util_bounds_validation()
     );
 }
 
+void test_stage3_config_static_and_gameserver_hardening()
+{
+    ScopedTempDir temp_dir("stage3_config_hardening");
+
+    // 1. RFC 6901 BAASConfig::remove(): ~0 / ~1 / ~01 unescaping, plain keys with '/', and strict array indices.
+    baas::BAASConfig cfg(nlohmann::json{
+        {"a/b", 1},
+        {"a~b", 2},
+        {"a~1b", 3},
+        {"foo/bar", 4},
+        {"arr", {10, 20, 30}},
+        {"nested", {{"keep", true}}}
+    });
+    cfg.remove("/a~01b");
+    REQUIRE(!cfg.contains("/a~01b") && cfg.contains("/a~1b"), "RFC 6901 ~01 must unescape to ~1, not /");
+    cfg.remove("/a~1b");
+    REQUIRE(!cfg.contains("/a~1b"), "RFC 6901 ~1 must remove key containing '/'");
+    cfg.remove("/a~0b");
+    REQUIRE(!cfg.contains("/a~0b"), "RFC 6901 ~0 must remove key containing '~'");
+    cfg.remove("foo/bar");
+    REQUIRE(!cfg.contains("foo/bar"), "Plain key with '/' (no leading '/') must remove top-level key");
+
+    for (const std::string& bad_idx : {
+            std::string("/arr/00"),
+            std::string("/arr/01"),
+            std::string("/arr/-"),
+            std::string("/arr/99"),
+            std::string("/arr/-1"),
+            std::string("/arr/+0"),
+            std::string("/arr/0 ")
+    }) {
+        REQUIRE_THROWS(
+                baas::KeyError,
+                [&]() { cfg.remove(bad_idx); },
+                "RFC 6901 invalid array index remove: " + bad_idx
+        );
+    }
+    REQUIRE(cfg.get_array_size("arr") == 3, "Failed array removes must leave array intact");
+    cfg.remove("/arr/0");
+    REQUIRE(cfg.get_array_size("arr") == 2 && cfg.getInt("/arr/0") == 20, "Valid /arr/0 remove must erase element 0");
+
+    // 2. Unicode UTF-8 path round-trip via BAASConfig(std::string) + save() + UTF-8 exception messages.
+    const std::string unicode_dir_utf8 = "unicode_\xE6\xB5\x8B\xE8\xAF\x95_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    const std::string unicode_file_utf8 = "cfg_\xE6\xB5\x8B\xE8\xAF\x95.json";
+    const std::filesystem::path unicode_dir = temp_dir.path() / baas::BAASTextUtil::utf8_to_path(unicode_dir_utf8);
+    std::filesystem::create_directories(unicode_dir);
+    const std::filesystem::path unicode_path = unicode_dir / baas::BAASTextUtil::utf8_to_path(unicode_file_utf8);
+    {
+        std::ofstream out(unicode_path, std::ios::binary | std::ios::trunc);
+        out << nlohmann::json{{"count", 7}, {"label", "ok"}}.dump(2);
+    }
+    const std::string unicode_path_utf8 = baas::BAASTextUtil::path_to_utf8(unicode_path);
+    baas::BAASConfig unicode_cfg(unicode_path_utf8);
+    REQUIRE(unicode_cfg.getInt("count") == 7, "BAASConfig(std::string) must load UTF-8 Unicode path");
+    unicode_cfg.replace("count", 42);
+    unicode_cfg.save();
+    baas::BAASConfig reloaded_unicode(unicode_path_utf8);
+    REQUIRE(reloaded_unicode.getInt("count") == 42, "BAASConfig::save() must persist UTF-8 Unicode path");
+
+    bool key_err_has_utf8 = false;
+    try {
+        (void)reloaded_unicode.get<int>("no_such_key");
+    } catch (const baas::KeyError& ex) {
+        key_err_has_utf8 = std::string(ex.what()).find(unicode_file_utf8) != std::string::npos;
+    }
+    REQUIRE(key_err_has_utf8, "KeyError::what() must preserve UTF-8 path");
+
+    bool type_err_has_utf8 = false;
+    try {
+        (void)reloaded_unicode.get<int>("label");
+    } catch (const baas::TypeError& ex) {
+        type_err_has_utf8 = std::string(ex.what()).find(unicode_file_utf8) != std::string::npos;
+    }
+    REQUIRE(type_err_has_utf8, "TypeError::what() must preserve UTF-8 path");
+
+    // 3. BAASUserConfig::update_name() must throw ValueError on non-string rename target (not Release-stripped assert).
+    baas::BAASUserConfig user_cfg(nlohmann::json{{"old_key", "val"}});
+    baas::BAASConfig bad_rename_map(nlohmann::json{{"old_key", 12345}});
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { user_cfg.update_name(bad_rename_map); },
+            "BAASUserConfig::update_name with non-string target must throw ValueError"
+    );
+
+    // 4. 8-thread concurrent BAASStaticConfig::get_shared() + reset() hammer & GameServer::reset().
+    const std::filesystem::path res_dir = temp_dir.path() / "resource";
+    std::filesystem::create_directories(res_dir);
+    {
+        std::ofstream out(res_dir / "static.json", std::ios::binary | std::ios::trunc);
+        out << nlohmann::json{
+            {"servers", {"CN", "JP", "Global"}},
+            {"package2server", {
+                {"com.RoStar.BlueArchive", "CN"},
+                {"com.YostarJP.BlueArchive", "JP"}
+            }},
+            {"adb_binary_dirs", {"adb_a", "adb_b"}},
+            {"valid_packages", {"com.RoStar.BlueArchive", "com.YostarJP.BlueArchive"}}
+        }.dump(2);
+    }
+
+    const auto prev_paths = baas::runtime_paths();
+    struct StaticConfigGuard {
+        baas::RuntimePaths saved_paths;
+        ~StaticConfigGuard() noexcept
+        {
+            baas::GameServer::reset();
+            baas::BAASStaticConfig::reset();
+            baas::apply_runtime_paths(saved_paths);
+        }
+    };
+    const StaticConfigGuard static_guard{prev_paths};
+
+    baas::apply_runtime_paths(baas::RuntimePaths::from_project_dir(temp_dir.path()));
+    baas::BAASStaticConfig::reset();
+    baas::GameServer::reset();
+
+    REQUIRE_THROWS(
+            baas::RuntimeError,
+            []() { baas::GameServer::init(); },
+            "GameServer::init must throw RuntimeError when BAASStaticConfig is not initialized"
+    );
+
+    {
+        const auto init_cfg = baas::BAASStaticConfig::get_shared();
+        REQUIRE(init_cfg != nullptr, "BAASStaticConfig::get_shared() must return valid instance");
+        baas::GameServer::init();
+        REQUIRE(
+                baas::GameServer::valid_servers().size() == 3 &&
+                baas::GameServer::package2server("com.YostarJP.BlueArchive") == "JP",
+                "GameServer::init() must load servers and package2server from BAASStaticConfig"
+        );
+        baas::GameServer::reset();
+        REQUIRE(
+                baas::GameServer::valid_servers().empty() &&
+                baas::GameServer::package2server("com.YostarJP.BlueArchive") == "CN",
+                "GameServer::reset() must clear cached server tables"
+        );
+    }
+
+    std::atomic<bool> hammer_ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(8);
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 250 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                try {
+                    const auto snap = baas::BAASStaticConfig::get_shared();
+                    if (!snap || snap->adb_binary_dirs().size() != 2 || snap->valid_packages().size() != 2) {
+                        hammer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    try {
+                        baas::GameServer::init();
+                    } catch (const baas::RuntimeError&) {
+                        // Expected if a concurrent reset() cleared staticConfig right before GameServer::init().
+                    }
+                    (void)baas::GameServer::valid_servers();
+                    (void)baas::GameServer::package2server("com.YostarJP.BlueArchive");
+                } catch (...) {
+                    hammer_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (int t = 0; t < 2; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 250 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                baas::BAASStaticConfig::reset();
+                baas::GameServer::reset();
+                std::this_thread::yield();
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    REQUIRE(hammer_ok.load(), "8-thread concurrent BAASStaticConfig::get_shared() + reset() hammer must not UAF");
+}
+
 } // namespace
 
 int main()
@@ -1349,6 +1531,7 @@ int main()
         test_logger_null_and_stderr_modes_create_no_output_dir();
         test_baas_config_remove_replace_types_and_parse_errors();
         test_concurrent_config_update();
+        test_stage3_config_static_and_gameserver_hardening();
         test_thread_pool_rapid_submit_and_shutdown();
         test_external_ipc_shm_roundtrip_and_error_safety();
         test_external_ipc_raii_no_truncate_and_pinning();

@@ -2264,6 +2264,82 @@ void test_persistent_feature_cache_in_updaters(const std::filesystem::path& repo
                 "CostUpdater must initialize persistent FeatureCache exactly once across 6 frames");
     }
 
+    // 12c. ScopedFrame exception-safety & concurrent clear()/load(): FramePool slots must never stay pinned
+    //      even when first-call init/appear throws or when BAASFeature::clear()/load() fires mid-init.
+    {
+        // Out-of-bounds template region forces MatchTemplateFeature::appear() to throw ValueError on first call.
+        BAASImage oob_tmpl(1200, 20, 1400, 32, 0);
+        oob_tmpl.image = cv::Mat(12, 200, CV_8UC3, cv::Scalar(40, 80, 120));
+        oob_tmpl.mean_rgb = BAASImageUtil::get_mean_rgb(oob_tmpl.image);
+        baas::resource->set("CN", "zh-cn", "fight", "pause-button", oob_tmpl);
+
+        FramePool pool(4);
+        FeatureContext ctx;
+        ctx.image_resource_prefix = "CN.zh-cn.";
+        ctx.rgb_feature_key = "CN_zh-cn";
+        ctx.screen_ratio = 1.0;
+        ctx.show_log = true; // forces cache re-init on this first throwing call
+
+        cv::Mat buf = pool.acquire(720, 1280, CV_8UC3);
+        buf.setTo(cv::Scalar(0, 0, 0));
+        auto published = pool.publish(std::move(buf));
+        std::weak_ptr<const cv::Mat> frame_obs = published;
+        ctx.frame = ScreenshotFrame::from_published(std::move(published), 9001, 0);
+
+        bool threw_oob = false;
+        try {
+            (void)BaseDataUpdater::at_fight_page(ctx);
+        } catch (const baas::ValueError&) {
+            threw_oob = true;
+        }
+        ctx.frame = ScreenshotFrame{};
+        require(threw_oob, "OOB template region must throw ValueError during BaseDataUpdater::at_fight_page");
+        require(frame_obs.expired() && pool.idle_count() == 1,
+                "ScopedFrame must release FramePool slot when BaseDataUpdater::at_fight_page throws");
+
+        // Concurrent BAASFeature::clear()/load() while BaseDataUpdater::at_fight_page & CostUpdater run init().
+        BAASImage valid_pause(1200, 20, 1216, 32, 0);
+        valid_pause.image = cv::Mat(12, 16, CV_8UC3, cv::Scalar(50, 90, 130));
+        valid_pause.mean_rgb = BAASImageUtil::get_mean_rgb(valid_pause.image);
+        baas::resource->set("CN", "zh-cn", "fight", "pause-button", valid_pause);
+
+        BAASUserConfig user_cfg(Json{
+            {"auto_fight", {
+                {"detect_max_cost_when", "specify"},
+                {"max_cost", 10.0}
+            }}
+        });
+        BattleCatalog catalog;
+        catalog.battle_type = "normal";
+        catalog.image_resource_prefix = "CN.zh-cn.";
+        CostUpdater cost_updater(&user_cfg, catalog);
+
+        std::atomic<bool> stop_clearer{false};
+        std::thread clearer([&]() {
+            while (!stop_clearer.load(std::memory_order_acquire)) {
+                BAASFeature::clear();
+                std::this_thread::yield();
+            }
+        });
+
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            BAASFeature::load();
+            cv::Mat race_buf = pool.acquire(720, 1280, CV_8UC3);
+            race_buf.setTo(cv::Scalar(0, 0, 0));
+            auto race_pub = pool.publish(std::move(race_buf));
+            std::weak_ptr<const cv::Mat> race_obs = race_pub;
+            ctx.show_log = (attempt % 2 == 0);
+            ctx.frame = ScreenshotFrame::from_published(std::move(race_pub), 9100 + static_cast<std::uint64_t>(attempt), 0);
+            (void)BaseDataUpdater::at_fight_page(ctx);
+            (void)cost_updater.recognize_cost(ctx.frame.canonical_1280(), ctx);
+            ctx.frame = ScreenshotFrame{};
+            require(race_obs.expired() && pool.idle_count() == 1,
+                    "Concurrent BAASFeature::clear()/load() must never pin FramePool slots in persistent FeatureCache");
+        }
+        stop_clearer.store(true, std::memory_order_release);
+        clearer.join();
+    }
+
     BAASFeature::clear();
     baas::resource->clear();
     baas::apply_runtime_paths(prev_paths);

@@ -1,9 +1,7 @@
 #ifndef BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_COSTUPDATER_H_
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_COSTUPDATER_H_
 
-#include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -62,7 +60,8 @@ public:
 
     [[nodiscard]] std::size_t feature_cache_init_count() const noexcept
     {
-        return feature_cache_init_count_.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(feature_cache_mutex_);
+        return persistent_feature_cache_.init_count();
     }
 
 private:
@@ -106,14 +105,7 @@ private:
     std::map<double, cost_mask_info> cost_mask_info_map;
 
     mutable std::mutex feature_cache_mutex_;
-    mutable FeatureCache feature_cache_;
-    mutable bool feature_cache_initialized_ = false;
-    mutable std::uint64_t cached_feature_generation_ = 0;
-    mutable std::string cached_image_prefix_;
-    mutable std::string cached_rgb_key_;
-    mutable double cached_screen_ratio_ = 0.0;
-    mutable bool cached_show_log_ = false;
-    mutable std::atomic<std::size_t> feature_cache_init_count_{0};
+    mutable PersistentFeatureCache persistent_feature_cache_;
 
     double max_cost = 0.0;
     bool last_block_is_half = false;

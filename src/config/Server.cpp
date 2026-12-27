@@ -22,16 +22,17 @@ std::map<std::string, std::string> cached_package_to_server;
 
 void GameServer::init()
 {
-    if (static_config == nullptr) {
+    const auto cfg = BAASStaticConfig::current_shared();
+    if (!cfg) {
         throw RuntimeError("static_config is not initialized.");
     }
 
-    auto servers = static_config->get("servers", std::vector<std::string>{});
+    auto servers = cfg->get("servers", std::vector<std::string>{});
     if (servers.empty()) {
         throw ValueError("Static config contains no servers.");
     }
 
-    auto package_map = static_config->get("package2server", std::map<std::string, std::string>{});
+    auto package_map = cfg->get("package2server", std::map<std::string, std::string>{});
     if (package_map.empty()) {
         throw ValueError("Static config contains no package2server mapping.");
     }

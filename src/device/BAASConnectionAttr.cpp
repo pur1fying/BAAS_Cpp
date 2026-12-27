@@ -74,8 +74,8 @@ std::string BAASConnectionAttr::adb_binary()
     if (!runtime_adb.empty() && std::filesystem::exists(runtime_adb)) {
         return BAASTextUtil::path_to_utf8(runtime_adb);
     }
-    if (static_config != nullptr) {
-        for (const auto& candidate : static_config->adb_binary_dirs()) {
+    if (const auto cfg = BAASStaticConfig::current_shared()) {
+        for (const auto& candidate : cfg->adb_binary_dirs()) {
             if (!candidate.empty() && std::filesystem::exists(BAASTextUtil::utf8_to_path(candidate))) {
                 return candidate;
             }

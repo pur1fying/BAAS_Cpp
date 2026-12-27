@@ -22,13 +22,13 @@ AccelerationPhaseUpdater::AccelerationPhaseUpdater(const FeatureContext& cost_ct
 {
     for (int i = 1; i <= 3; ++i) {
         const std::string feature_name = "fight_acc_phase" + std::to_string(i);
-        if (!BAASFeature::contains(feature_name)) {
+        const auto feature = BAASFeature::find_feature(feature_name);
+        if (!feature) {
             BAAS_LOG_ERROR(kLog, "required_feature_missing", "feature", feature_name);
             throw ValueError("Required Feature [ " + feature_name + " ] not exist.");
         }
-        const BaseFeature& feature = BAASFeature::get_feature(feature_name);
-        acc_features.emplace_back(feature);
-        _time_cost += feature.self_average_cost(cost_ctx);
+        _time_cost += feature->self_average_cost(cost_ctx);
+        acc_features.push_back(feature);
     }
 }
 
@@ -40,7 +40,7 @@ UpdaterResult AccelerationPhaseUpdater::update(const UpdaterRoundRequest& req)
     const FeatureContext ctx = req.make_feature_context();
     FeatureMatchResult match_output;
     for (std::size_t idx = 0; idx < acc_features.size(); ++idx) {
-        if (acc_features[idx].get().appear(ctx, match_output)) {
+        if (acc_features[idx]->appear(ctx, match_output)) {
             return AccPhaseUpdateResult{static_cast<std::uint8_t>(idx + 1)};
         }
     }

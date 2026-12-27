@@ -17,11 +17,19 @@ BAAS_NAMESPACE_BEGIN
 
 class BAASFeature {
 public:
+    using FeatureMap = std::map<std::string, std::shared_ptr<const BaseFeature>>;
+
     static void show();
 
     static void load();
 
     static void clear() noexcept;
+
+    [[nodiscard]] static std::shared_ptr<const BaseFeature> find_feature(
+            const std::string& feature_name
+    );
+
+    [[nodiscard]] static std::shared_ptr<const FeatureMap> snapshot() noexcept;
 
     static const BaseFeature& get_feature(const std::string& feature_name);
 
@@ -32,18 +40,18 @@ public:
     [[nodiscard]] static std::uint64_t generation() noexcept;
 
 private:
-    using FeatureMap = std::map<std::string, std::unique_ptr<BaseFeature>>;
+    using StagedFeatureMap = std::map<std::string, std::shared_ptr<BaseFeature>>;
 
-    static void validate_references(FeatureMap& staged);
+    static void validate_references(StagedFeatureMap& staged);
 
-    static void validate_acyclic(const FeatureMap& staged);
+    static void validate_acyclic(const StagedFeatureMap& staged);
 
     static int load_from_json(
             const std::filesystem::path& json_path,
-            FeatureMap& staged
+            StagedFeatureMap& staged
     );
 
-    static FeatureMap features;
+    static std::shared_ptr<const FeatureMap> features_;
     static std::shared_mutex features_mutex_;
     static std::atomic<std::uint64_t> registry_generation_;
 };

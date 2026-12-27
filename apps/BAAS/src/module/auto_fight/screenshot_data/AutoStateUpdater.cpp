@@ -27,13 +27,13 @@ AutoStateUpdater::AutoStateUpdater(const FeatureContext& cost_ctx)
         "fight_auto_off2on_l_white"
     };
     for (const auto& feature_name : feature_names) {
-        if (!BAASFeature::contains(feature_name)) {
+        const auto feature = BAASFeature::find_feature(feature_name);
+        if (!feature) {
             BAAS_LOG_ERROR(kLog, "required_feature_missing", "feature", feature_name);
             throw ValueError("Required Feature [ " + feature_name + " ] not exist.");
         }
-        const BaseFeature& feature = BAASFeature::get_feature(feature_name);
-        auto_features.emplace_back(feature);
-        _time_cost += feature.self_average_cost(cost_ctx);
+        _time_cost += feature->self_average_cost(cost_ctx);
+        auto_features.push_back(feature);
     }
 }
 
@@ -45,7 +45,7 @@ UpdaterResult AutoStateUpdater::update(const UpdaterRoundRequest& req)
     const FeatureContext ctx = req.make_feature_context();
     FeatureMatchResult match_output;
     for (std::size_t i = 0; i < auto_features.size(); ++i) {
-        const BaseFeature& feature = auto_features[i].get();
+        const BaseFeature& feature = *auto_features[i];
         if (feature.appear(ctx, match_output)) {
             BAAS_LOG_TRACE(kLog, "feature_matched", "feature", feature.get_name());
             return AutoStateUpdateResult{i != 0};

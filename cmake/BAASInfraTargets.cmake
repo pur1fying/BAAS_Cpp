@@ -1,20 +1,5 @@
 include_guard(GLOBAL)
 
-function(_baas_apply_common_compile_options target_name)
-    target_compile_features(${target_name} PUBLIC cxx_std_20)
-    if(MSVC)
-        target_compile_options(
-                ${target_name}
-                PRIVATE
-                "$<$<C_COMPILER_ID:MSVC>:/utf-8>"
-                "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>"
-                "$<$<C_COMPILER_ID:MSVC>:/MP>"
-                "$<$<CXX_COMPILER_ID:MSVC>:/MP>"
-                /W0
-        )
-    endif()
-endfunction()
-
 function(_baas_apply_strict_compile_options target_name)
     target_compile_features(${target_name} PUBLIC cxx_std_20)
     if(MSVC)

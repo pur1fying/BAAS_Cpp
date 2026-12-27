@@ -402,8 +402,8 @@ void check_dag_cycle_detection_and_registry_concurrency(const std::filesystem::p
                     readers_ok.store(false);
                     return;
                 }
-                const auto& feat = BAASFeature::get_feature("dag_top");
-                if (feat.get_name() != "dag_top") {
+                const auto feat = BAASFeature::find_feature("dag_top");
+                if (!feat || feat->get_name() != "dag_top") {
                     readers_ok.store(false);
                     return;
                 }
@@ -425,6 +425,117 @@ void check_dag_cycle_detection_and_registry_concurrency(const std::filesystem::p
     }
     require(readers_ok.load(), "concurrent BAASFeature registry reads must be thread-safe");
     std::filesystem::remove(cycle_file);
+
+    // Non-object root JSON must throw ValueError in Release (never bypassed by stripped assert)
+    // and must roll back cleanly without advancing generation().
+    for (const std::string& bad_json : {std::string("12345"), std::string("[1, 2, 3]")}) {
+        {
+            std::ofstream out(cycle_file, std::ios::trunc);
+            out << bad_json;
+        }
+        const std::uint64_t gen_snapshot = BAASFeature::generation();
+        bool threw_value_error = false;
+        try {
+            BAASFeature::load();
+        } catch (const baas::ValueError&) {
+            threw_value_error = true;
+        }
+        std::filesystem::remove(cycle_file);
+        require(threw_value_error, "non-object feature JSON must throw ValueError: " + bad_json);
+        require(BAASFeature::generation() == gen_snapshot,
+                "rejected non-object feature JSON must not advance registry generation");
+        require(BAASFeature::contains("p") && !BAASFeature::contains(""),
+                "rejected non-object feature JSON must preserve prior valid registry state");
+    }
+
+    // Depth-22 diamond DAG (2^22 = 4,194,304 paths, 46 nodes) must initialize in linear O(V+E) time
+    // via memoized BaseFeature::all_average_cost() rather than stalling exponentially.
+    {
+        json diamond = json::object();
+        diamond["dm_leaf"] = rgb_feature(4);
+        for (int level = 0; level < 22; ++level) {
+            const std::string child_a = (level == 0) ? "dm_leaf" : ("dm_" + std::to_string(level - 1) + "_a");
+            const std::string child_b = (level == 0) ? "dm_leaf" : ("dm_" + std::to_string(level - 1) + "_b");
+            diamond["dm_" + std::to_string(level) + "_a"] = {{"and_features", {child_a, child_b}}};
+            diamond["dm_" + std::to_string(level) + "_b"] = {{"or_features", {child_a, child_b}}};
+        }
+        diamond["dm_root"] = {{"and_features", {"dm_21_a", "dm_21_b"}}};
+        {
+            std::ofstream out(cycle_file, std::ios::trunc);
+            out << diamond;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        BAASFeature::load();
+        FeatureCache diamond_cache(make_default_context());
+        const auto root_feat = BAASFeature::find_feature("dm_root");
+        require(root_feat != nullptr, "depth-22 diamond DAG must load cleanly");
+        const double root_cost = root_feat->all_average_cost(make_default_context());
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+        ).count();
+        require(root_cost > 0.0 && elapsed_ms < 500,
+                "memoized all_average_cost() on depth-22 diamond DAG must finish fast without O(2^D) stall");
+        std::filesystem::remove(cycle_file);
+        BAASFeature::load();
+    }
+
+    // 8-thread concurrent BAASFeature::load() + clear() + FeatureCache::appear() hammer (0 UAF / 0 crashes).
+    {
+        std::atomic<bool> hammer_ok{true};
+        std::atomic<bool> stop_writers{false};
+        std::vector<std::thread> threads;
+        threads.reserve(8);
+        const baas::ScreenshotFrame white_frame = baas::ScreenshotFrame::from_mat(frame({true, true, true, true, true}));
+
+        for (int t = 0; t < 2; ++t) {
+            threads.emplace_back([&]() {
+                for (int iter = 0; iter < 60 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                    try {
+                        BAASFeature::load();
+                    } catch (...) {
+                        hammer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                stop_writers.store(true, std::memory_order_release);
+            });
+        }
+        threads.emplace_back([&]() {
+            while (!stop_writers.load(std::memory_order_acquire) && hammer_ok.load(std::memory_order_relaxed)) {
+                BAASFeature::clear();
+                std::this_thread::yield();
+            }
+        });
+        for (int t = 0; t < 5; ++t) {
+            threads.emplace_back([&]() {
+                FeatureContext ctx = make_default_context();
+                FeatureCache local_cache(ctx);
+                local_cache.set_frame_and_reset(white_frame);
+                for (int iter = 0; iter < 250 && hammer_ok.load(std::memory_order_relaxed); ++iter) {
+                    try {
+                        if (iter % 15 == 0) {
+                            local_cache.init(ctx);
+                        }
+                        local_cache.set_frame_and_reset(white_frame);
+                        (void)local_cache.appear("nested");
+                        (void)local_cache.appear("p");
+                        if (const auto feat = BAASFeature::find_feature("p")) {
+                            (void)feat->get_name();
+                        }
+                    } catch (...) {
+                        hammer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        BAASFeature::load();
+        require(hammer_ok.load(),
+                "8-thread concurrent BAASFeature::load() + clear() + FeatureCache::appear() must not UAF or throw");
+    }
 }
 
 void check_cache_and_concurrency(

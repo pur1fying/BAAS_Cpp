@@ -169,19 +169,28 @@ void BAAS::_init_from_loaded_config()
 
 BAAS::~BAAS() = default;
 
-void BAAS::set_ocr_backend(std::unique_ptr<IOcrBackend> backend)
+void BAAS::set_ocr_backend(std::shared_ptr<IOcrBackend> backend)
+{
+    std::shared_ptr<IOcrBackend> old_backend;
+    {
+        std::lock_guard<std::mutex> lock(ocr_backend_mutex_);
+        old_backend = std::move(ocr_backend_);
+        ocr_backend_ = std::move(backend);
+    }
+}
+
+std::shared_ptr<IOcrBackend> BAAS::ocr_backend_shared()
 {
     std::lock_guard<std::mutex> lock(ocr_backend_mutex_);
-    ocr_backend_ = std::move(backend);
+    if (!ocr_backend_) {
+        ocr_backend_ = std::make_shared<LocalOcrBackend>();
+    }
+    return ocr_backend_;
 }
 
 IOcrBackend& BAAS::ocr_backend()
 {
-    std::lock_guard<std::mutex> lock(ocr_backend_mutex_);
-    if (!ocr_backend_) {
-        ocr_backend_ = std::make_unique<LocalOcrBackend>();
-    }
-    return *ocr_backend_;
+    return *ocr_backend_shared();
 }
 
 void BAAS::ensure_running() const
@@ -289,12 +298,13 @@ void BAAS::solve_procedure(
         bool skip_first_screenshot
 )
 {
-    if (!BAASProcedure::contains(procedure_name)) {
+    const auto procedure = BAASProcedure::find_procedure(procedure_name);
+    if (!procedure) {
         BAAS_LOG_ERROR(kLog, "baas.procedure_not_found", "name", procedure_name);
         return;
     }
     SessionProcedureContext ctx(*this);
-    BAASProcedure::get_procedure(procedure_name).implement(ctx, result, nullptr, skip_first_screenshot);
+    procedure->implement(ctx, result, nullptr, skip_first_screenshot);
 }
 
 void BAAS::solve_procedure(
@@ -304,12 +314,13 @@ void BAAS::solve_procedure(
         bool skip_first_screenshot
 )
 {
-    if (!BAASProcedure::contains(procedure_name)) {
+    const auto procedure = BAASProcedure::find_procedure(procedure_name);
+    if (!procedure) {
         BAAS_LOG_ERROR(kLog, "baas.procedure_not_found", "name", procedure_name);
         return;
     }
     SessionProcedureContext ctx(*this);
-    BAASProcedure::get_procedure(procedure_name).implement(ctx, result, &patch, skip_first_screenshot);
+    procedure->implement(ctx, result, &patch, skip_first_screenshot);
 }
 
 BAAS_NAMESPACE_END

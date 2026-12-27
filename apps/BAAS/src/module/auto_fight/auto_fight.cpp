@@ -112,9 +112,9 @@ public:
         return baas_.get_image_resource_prefix();
     }
 
-    [[nodiscard]] IOcrBackend* ocr_backend() override
+    [[nodiscard]] std::shared_ptr<IOcrBackend> ocr_backend() override
     {
-        return &baas_.ocr_backend();
+        return baas_.ocr_backend_shared();
     }
 
     [[nodiscard]] FeatureContext make_feature_context(bool show_log) const override
@@ -387,6 +387,7 @@ AutoFight::~AutoFight()
     }
     cost_updater_ = nullptr;
     updaters_.clear();
+    ocr_backend_.reset();
     _actions.reset();
     action_context_.reset();
     session_.reset();
@@ -412,10 +413,11 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
 
     const FeatureContext cost_ctx = session_->make_feature_context(false);
     const BAASUserConfig* user_cfg = session_->user_config();
-    IOcrBackend* ocr = session_->ocr_backend();
-    if (ocr == nullptr) {
+    ocr_backend_ = session_->ocr_backend();
+    if (!ocr_backend_) {
         throw RuntimeError("BattleSessionContext has no OCR backend.");
     }
+    IOcrBackend& ocr = *ocr_backend_;
 
     // BIT [ 0 ]: cost
     auto cost_updater = std::make_unique<CostUpdater>(user_cfg, catalog_);
@@ -424,7 +426,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     d_updater_map["cost"] = 1ULL << 0;
 
     // BIT [ 1 ]: boss health
-    updaters_.push_back(std::make_unique<BossHealthUpdater>(*ocr, *workflow.boss_health));
+    updaters_.push_back(std::make_unique<BossHealthUpdater>(ocr, *workflow.boss_health));
     d_updater_map["boss_health"] = 1ULL << 1;
 
     // BIT [ 2 ]: skill name
@@ -433,7 +435,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
 
     // BIT [ 3 ]: skill cost
     updaters_.push_back(std::make_unique<SkillCostUpdater>(
-            *ocr,
+            ocr,
             workflow_resources().skill_cost_regions,
             workflow_resources().skill_cost_ocr_model,
             workflow_resources().skill_cost_score_threshold));
@@ -458,7 +460,7 @@ void AutoFight::_init_data_updaters(const WorkflowModel& workflow)
     }
 
     // BIT [ 7 ]: battle left time
-    updaters_.push_back(std::make_unique<BattleTimeUpdater>(*ocr, *workflow.battle_time));
+    updaters_.push_back(std::make_unique<BattleTimeUpdater>(ocr, *workflow.battle_time));
     d_updater_map["battle_time"] = 1ULL << 7;
 
     const auto initial_mask = updaters_[6] ? UpdaterScheduleFlags::DEFAULT_UPDATER_MASK : 0ULL;

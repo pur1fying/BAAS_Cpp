@@ -248,7 +248,7 @@ int OcrServer::start()
     }
     init_path(config_.project_dir);
     initialized_ = true;
-    static_config = BAASStaticConfig::getStaticConfig();
+    (void)BAASStaticConfig::get_shared();
     BAASOCR::shared().update_valid_languages();
     if (config_.port == 0) {
         config_.port = server_.bind_to_any_port(config_.host);

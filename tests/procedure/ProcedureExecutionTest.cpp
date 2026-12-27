@@ -521,15 +521,16 @@ void test_procedure_feature_reference_validation_and_repo_jsons(const char* argv
                 !BAASProcedure::contains("fight_confirm_restart"),
                 "common.json obsolete duplicate procedures must be removed");
 
-        // Concurrent BAASProcedure reads across 6 threads.
+        // Concurrent BAASProcedure reads + non-object JSON rejection.
         std::atomic<bool> ok{true};
         std::vector<std::thread> readers;
         readers.reserve(6);
         for (int t = 0; t < 6; ++t) {
             readers.emplace_back([&]() {
                 for (int iter = 0; iter < 100; ++iter) {
-                    if (!BAASProcedure::contains("fight_execute_restart") ||
-                        BAASProcedure::get_procedure("fight_execute_restart").get_name() != "fight_execute_restart" ||
+                    const auto proc = BAASProcedure::find_procedure("fight_execute_restart");
+                    if (!proc ||
+                        proc->get_name() != "fight_execute_restart" ||
                         BAASProcedure::get_procedure_list().empty() ||
                         !BAASProcedure::validate_feature_references().empty()) {
                         ok.store(false);
@@ -542,6 +543,28 @@ void test_procedure_feature_reference_validation_and_repo_jsons(const char* argv
             th.join();
         }
         require(ok.load(), "Concurrent BAASProcedure registry reads must be thread-safe");
+    }
+
+    // Non-object JSON in procedure dir must throw ValueError and preserve prior registry state.
+    {
+        const std::filesystem::path bad_proc_dir = scratch / "bad_proc";
+        std::filesystem::create_directories(bad_proc_dir);
+        {
+            std::ofstream out(bad_proc_dir / "bad.json", std::ios::trunc);
+            out << "12345";
+        }
+        baas::RuntimePaths bad_paths = baas::runtime_paths();
+        bad_paths.procedure_dir = bad_proc_dir;
+        baas::apply_runtime_paths(bad_paths);
+        bool caught_value_error = false;
+        try {
+            BAASProcedure::load();
+        } catch (const baas::ValueError&) {
+            caught_value_error = true;
+        }
+        require(caught_value_error, "Non-object procedure JSON must throw ValueError");
+        require(BAASProcedure::contains("fight_execute_restart"),
+                "Rejected non-object procedure JSON must preserve prior valid registry state");
     }
 
     BAASProcedure::clear();

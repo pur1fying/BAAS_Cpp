@@ -169,6 +169,7 @@ private:
     BattleSnapshot snapshot_;
     UpdaterScheduleFlags round_flags_;
     std::uint64_t round_cnt_ = 0;
+    std::shared_ptr<IOcrBackend> ocr_backend_;
     std::vector<std::unique_ptr<BaseDataUpdater>> updaters_;
     CostUpdater* cost_updater_ = nullptr;
 END_AUTO_FIGHT_DATA_UPDATE

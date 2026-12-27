@@ -166,10 +166,38 @@ int run_mcp_http_transport(
             svr.stop();
         }
     });
+    struct ServerDecommissionGuard {
+        httplib::Server& server;
+        std::jthread& watcher_thread;
+        bool finished = false;
+
+        void finish() noexcept
+        {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            try {
+                server.decommission();
+            } catch (...) {
+            }
+            watcher_thread.request_stop();
+            if (watcher_thread.joinable()) {
+                try {
+                    watcher_thread.join();
+                } catch (...) {
+                }
+            }
+        }
+
+        ~ServerDecommissionGuard() noexcept
+        {
+            finish();
+        }
+    };
+    ServerDecommissionGuard guard{svr, watcher};
     const bool ok = svr.listen_after_bind();
-    svr.decommission();
-    watcher.request_stop();
-    watcher.join();
+    guard.finish();
     BAAS_LOG_INFO(kLog, "mcp.stopped", "transport", "http");
     return ok && supervised ? 0 : 1;
 }
