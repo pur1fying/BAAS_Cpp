@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 
@@ -58,12 +59,12 @@ private:
     std::thread listener_;
     std::atomic<bool> failed_ = false;
     mutable std::mutex model_mutex_;
+    mutable std::shared_mutex inference_mutex_;
     mutable std::mutex mappings_mutex_;
     mutable std::mutex status_mutex_;
+    std::atomic<std::size_t> active_inferences_{0};
     std::set<std::string> loaded_;
     int active_gpu_ = -1;
-    std::string degraded_from_;
-    std::string degraded_reason_;
     bool initialized_ = false;
     std::map<std::string, std::shared_ptr<Mapping>> mappings_;
 };

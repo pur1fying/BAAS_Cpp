@@ -31,6 +31,7 @@
 
 #include "BAASExternalIPC.h"
 #include "RuntimePaths.h"
+#include "ocr/BAASOCR.h"
 #include "ocr_server/OcrPriorityScheduler.h"
 #include "ocr_server/OcrServer.h"
 #include "ocr_server/RemoteOcrClient.h"
@@ -344,8 +345,8 @@ void check_server_shm_reuse_resize_pin_and_pri(
     slot_name.insert(0, "/");
 #endif
 
-    const std::size_t small_size = 1024;
-    const std::size_t large_size = source.total() * 3 + 4096;
+    const std::size_t small_size = source.total() * 3;
+    const std::size_t large_size = small_size + 4096;
 
     // 1. Create initial slot.
     {
@@ -367,6 +368,55 @@ void check_server_shm_reuse_resize_pin_and_pri(
         const auto res = http.Post("/create_shared_memory", other_headers, req.dump(), "application/json");
         require_true(res && res->status == 400, "different owner must be rejected on existing SHM slot");
     }
+
+#ifdef _WIN32
+    // 3b. P1-1 regression: on Windows, resizing while client holds an open handle must return
+    // 409 OCR_IN_USE AND preserve the live slot so fallback OCR on the old slot still succeeds.
+    {
+        baas::shm_core live_mapped(slot_name, 0);
+        require_true(live_mapped.size >= small_size, "initial SHM mapping must fit source image");
+        cv::Mat dst(source.rows, source.cols, CV_8UC3, live_mapped.get_data());
+        source.copyTo(dst);
+
+        const Json resize_req = {{"shared_memory_name", slot_name}, {"size", large_size}, {"client_pid", pid}};
+        const auto resize_res = http.Post("/create_shared_memory", owner_headers, resize_req.dump(), "application/json");
+        require_true(resize_res && resize_res->status == 409, "Windows resize with open client handle must return 409");
+        require_true(
+                Json::parse(resize_res->body).at("error_code") == "OCR_IN_USE",
+                "Windows resize conflict must return OCR_IN_USE"
+        );
+
+        const Json fallback_infer = {
+            {"language", "en-us"},
+            {"candidates", ""},
+            {"image", {
+                {"pass_method", 0},
+                {"resolution", {source.cols, source.rows}},
+                {"shared_memory_name", slot_name}
+            }}
+        };
+        const auto infer_res = http.Post("/ocr_for_single_line", owner_headers, fallback_infer.dump(), "application/json");
+        require_true(
+                infer_res && infer_res->status == 200 &&
+                Json::parse(infer_res->body).at("text").get<std::string>() == "I love Aris",
+                "existing SHM slot must stay usable after failed 409 resize"
+        );
+
+        const httplib::Headers auth_only = {{"Authorization", "Bearer " + token}};
+        const auto rel_model = http.Post(
+                "/release_model",
+                auth_only,
+                Json{{"language", {"en-us"}}}.dump(),
+                "application/json"
+        );
+        require_true(
+                rel_model && rel_model->status == 409 &&
+                Json::parse(rel_model->body).at("error_code") == "OCR_IN_USE",
+                "client lease must remain active after failed 409 resize"
+        );
+        live_mapped.safe_release();
+    }
+#endif
 
     // 4. Safe resize by same (X-BAAS-Client, client_pid) to larger size must return 200.
     {
@@ -461,6 +511,165 @@ void check_server_shm_reuse_resize_pin_and_pri(
     }
 }
 
+void check_server_concurrent_release_vs_anonymous_inference(
+        const std::string& url,
+        const std::string& token,
+        const std::filesystem::path& image_path
+)
+{
+    const httplib::Headers auth_headers = {{"Authorization", "Bearer " + token}};
+    {
+        httplib::Client http(url);
+        http.set_read_timeout(5, 0);
+        const auto init_res = http.Post(
+                "/init_model",
+                auth_headers,
+                Json{{"language", {"en-us"}}}.dump(),
+                "application/json"
+        );
+        require_true(init_res && init_res->status == 200, "init en-us before concurrent release stress");
+    }
+
+    const std::string infer_payload = Json{
+        {"language", "en-us"},
+        {"candidates", ""},
+        {"image", {
+            {"pass_method", 2},
+            {"local_path", baas::path_to_utf8(image_path)}
+        }}
+    }.dump();
+
+    std::atomic<bool> stop_control{false};
+    std::atomic<int> infer_ok_count{0};
+    std::atomic<int> silent_empty_count{0};
+    std::atomic<int> bad_status_count{0};
+
+    auto controller = std::async(std::launch::async, [&]() {
+        httplib::Client ctrl_http(url);
+        ctrl_http.set_read_timeout(5, 0);
+        const std::string lang_payload = Json{{"language", {"en-us"}}}.dump();
+        while (!stop_control.load(std::memory_order_acquire) &&
+               infer_ok_count.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        int step = 0;
+        while (!stop_control.load(std::memory_order_acquire)) {
+            const auto res = (step % 2 == 0)
+                    ? ctrl_http.Post("/release_model", auth_headers, lang_payload, "application/json")
+                    : ctrl_http.Get("/release_all", auth_headers);
+            if (res) {
+                if (res->status != 200 && res->status != 409) {
+                    bad_status_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (res->status == 200) {
+                    (void)ctrl_http.Post("/init_model", auth_headers, lang_payload, "application/json");
+                }
+            }
+            ++step;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    std::vector<std::future<void>> infer_workers;
+    for (int t = 0; t < 4; ++t) {
+        infer_workers.push_back(std::async(std::launch::async, [&]() {
+            httplib::Client worker_http(url);
+            worker_http.set_read_timeout(5, 0);
+            for (int iter = 0; iter < 20; ++iter) {
+                const auto res = worker_http.Post(
+                        "/ocr_for_single_line",
+                        auth_headers,
+                        infer_payload,
+                        "application/json"
+                );
+                if (!res) {
+                    bad_status_count.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (res->status == 200) {
+                    const auto parsed = Json::parse(res->body);
+                    const auto text = parsed.at("text").get<std::string>();
+                    if (text != "I love Aris") {
+                        silent_empty_count.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        infer_ok_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (res->status != 400 && res->status != 503) {
+                    bad_status_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }));
+    }
+
+    for (auto& w : infer_workers) {
+        w.get();
+    }
+    stop_control.store(true, std::memory_order_release);
+    controller.get();
+
+    require_true(
+            silent_empty_count.load() == 0,
+            "concurrent /release_model or /release_all must NEVER cause silent HTTP 200 empty OCR"
+    );
+    require_true(
+            bad_status_count.load() == 0,
+            "unexpected HTTP status during concurrent release vs anonymous inference"
+    );
+    require_true(
+            infer_ok_count.load() > 0,
+            "at least some anonymous inferences must succeed during concurrent release test"
+    );
+}
+
+void check_server_live_health_cpu_fallback(
+        const std::string& url,
+        const std::string& token
+)
+{
+    httplib::Client http(url);
+    http.set_read_timeout(5, 0);
+    const httplib::Headers auth_headers = {{"Authorization", "Bearer " + token}};
+
+    const auto rel_all = http.Get("/release_all", auth_headers);
+    require_true(rel_all && rel_all->status == 200, "release_all before live /health fallback test");
+
+    const auto before_res = http.Get("/health", auth_headers);
+    require_true(before_res && before_res->status == 200, "initial /health before fallback");
+    const auto before_json = Json::parse(before_res->body);
+    require_true(before_json.at("degraded_from").is_null(), "degraded_from must start null");
+    require_true(before_json.at("degraded_reason").is_null(), "degraded_reason must start null");
+
+    // Simulate engine-side / lazy GPU->CPU fallback directly in BAASOCR without calling /init_model.
+    const auto init_codes = baas::BAASOCR::shared().init({"en-us"}, 0);
+    require_true(init_codes.size() == 1 && init_codes[0] == 1, "direct BAASOCR::init(gpu_id=0) must succeed via fallback or CUDA");
+
+    const auto after_res = http.Get("/health", auth_headers);
+    require_true(after_res && after_res->status == 200, "/health after fallback");
+    const auto after_json = Json::parse(after_res->body);
+    std::string live_reason;
+    const bool engine_degraded = baas::BAASOCR::shared().any_degraded_to_cpu(live_reason);
+#ifndef __CUDA__
+    require_true(engine_degraded, "CPU-only build with gpu_id=0 must report degradation");
+#endif
+    if (engine_degraded) {
+        require_true(after_json.at("provider") == "cpu", "live /health must report provider=cpu on fallback");
+        require_true(after_json.at("degraded_from") == "cuda", "live /health must report degraded_from=cuda");
+        require_true(
+                after_json.at("degraded_reason").is_string() &&
+                after_json.at("degraded_reason").get<std::string>() == live_reason &&
+                !live_reason.empty(),
+                "live /health must expose exact non-empty degraded_reason"
+        );
+    }
+
+    require_true(baas::BAASOCR::shared().release("en-us"), "release fallback language");
+    const auto cleared_res = http.Get("/health", auth_headers);
+    require_true(cleared_res && cleared_res->status == 200, "/health after releasing degraded language");
+    const auto cleared_json = Json::parse(cleared_res->body);
+    require_true(cleared_json.at("degraded_from").is_null(), "degraded_from must clear live after release");
+    require_true(cleared_json.at("degraded_reason").is_null(), "degraded_reason must clear live after release");
+}
+
 void check_remote_client_503_backoff_and_disconnect_slot_replacement(
         const std::string& commit_hash,
         const cv::Mat& sample_image
@@ -484,6 +693,8 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
     std::mutex mock_mutex;
     std::map<std::string, std::shared_ptr<MockMapping>> mock_mappings;
     std::atomic<int> mode{0}; // 0 = normal 200, 1 = transient 503 x2 then 200, 2 = always 503, 3 = slow timeout
+    std::atomic<bool> stall_create{false};
+    std::atomic<bool> fail_release{false};
     std::atomic<int> infer_calls{0};
     std::atomic<int> create_shm_calls{0};
 
@@ -502,6 +713,9 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
         res.set_content(body.dump(), "application/json");
     });
     mock.Post("/create_shared_memory", [&](const httplib::Request& req, httplib::Response& res) {
+        if (stall_create.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        }
         const auto body = Json::parse(req.body);
         const auto name = body.at("shared_memory_name").get<std::string>();
         const auto size = body.at("size").get<std::size_t>();
@@ -511,6 +725,11 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
         res.set_content("Success.", "text/plain");
     });
     mock.Post("/release_shared_memory", [&](const httplib::Request& req, httplib::Response& res) {
+        if (fail_release.load(std::memory_order_acquire)) {
+            res.status = 500;
+            res.set_content(Json{{"error_code", "OCR_FAILURE"}}.dump(), "application/json");
+            return;
+        }
         const auto body = Json::parse(req.body);
         const auto name = body.value("name", body.value("shared_memory_name", ""));
         std::lock_guard<std::mutex> lock(mock_mutex);
@@ -597,8 +816,59 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
         require_true(client.retired_slot_count() == 0, "persistent 503 must still NOT retire slots");
         require_true(client.active_slot_names() == initial_slots, "slot names must stay intact after 503");
 
-        // Scenario B: 5 consecutive transport timeouts (!response) — MORE than the 4 initial slots!
-        // Each timeout must retire the stale slot name and allocate a fresh monotonically-numbered slot.
+        // Scenario B1 (P1-6 regression): Fast lazy ~Lease() retirement without blocking on allocate_slot(),
+        // plus recording and retrying failed /release_shared_memory calls to prevent 64-slot server leaks.
+        mode.store(3, std::memory_order_release);
+        stall_create.store(true, std::memory_order_release);
+        fail_release.store(true, std::memory_order_release);
+        {
+            const auto timeout_start = std::chrono::steady_clock::now();
+            bool threw_fast = false;
+            try {
+                (void)client.ocr_for_single_line("en-us", sample_image, "");
+            } catch (const std::runtime_error&) {
+                threw_fast = true;
+            }
+            const auto timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - timeout_start
+            ).count();
+            require_true(threw_fast, "timed-out inference must throw transport error");
+            require_true(
+                    timeout_ms < 1000,
+                    "~Lease() must retire slot lazily without blocking on stalled /create_shared_memory"
+            );
+            require_true(
+                    create_shm_calls.load() == initial_creates,
+                    "~Lease() must NOT synchronously call /create_shared_memory"
+            );
+            require_true(client.retired_slot_count() == 1, "first timeout must retire 1 slot");
+            require_true(client.active_slot_names().size() == 3, "lazy retirement leaves 3 active slots");
+            require_true(
+                    client.pending_release_count() == 1,
+                    "failed /release_shared_memory must be queued for retry"
+            );
+        }
+
+        // Recover server and verify queued failed release is retried and cleaned up on next call.
+        mode.store(0, std::memory_order_release);
+        stall_create.store(false, std::memory_order_release);
+        fail_release.store(false, std::memory_order_release);
+        {
+            const auto ok_line = client.ocr_for_single_line("en-us", sample_image, "");
+            require_true(ok_line.text == "I love Aris", "recovery call must succeed");
+            require_true(
+                    client.pending_release_count() == 0,
+                    "pending /release_shared_memory queue must drain after recovery"
+            );
+            std::lock_guard<std::mutex> lock(mock_mutex);
+            require_true(
+                    mock_mappings.size() == client.active_slot_names().size(),
+                    "retried /release_shared_memory must prevent leaked server mappings"
+            );
+        }
+
+        // Scenario B2: 5 consecutive transport timeouts (!response) -- more than the 4 initial slots!
+        // Each timeout retires lazily; on-demand Lease() allocates fresh monotonically-numbered slots.
         mode.store(3, std::memory_order_release);
         for (int attempt = 0; attempt < 5; ++attempt) {
             bool threw_transport = false;
@@ -610,16 +880,20 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
             require_true(threw_transport, "timed-out inference must throw transport error");
         }
         require_true(
-                client.retired_slot_count() >= 5,
-                "5 transport timeouts must retire 5 stale slots"
+                client.retired_slot_count() >= 6,
+                "1 + 5 transport timeouts must retire at least 6 stale slots"
         );
+
+        // After server recovers, client must lazily allocate fresh replacement slots on demand and succeed!
+        mode.store(0, std::memory_order_release);
+        const auto recovered = client.ocr_for_single_line("en-us", sample_image, "");
+        require_true(recovered.text == "I love Aris", "client must recover cleanly after slot retirements");
         const auto replaced_slots = client.active_slot_names();
-        require_true(replaced_slots.size() == 4, "client must maintain 4 active replacement slots");
+        require_true(!replaced_slots.empty(), "lazy recovery must allocate at least one fresh slot");
         require_true(
                 replaced_slots != initial_slots,
                 "replacement slots must have fresh monotonically-numbered names"
         );
-        // Verify replacement names include fresh sequence numbers beyond initial 0..3.
         const std::set<std::string> initial_set(initial_slots.begin(), initial_slots.end());
         std::size_t fresh_count = 0;
         for (const auto& name : replaced_slots) {
@@ -628,11 +902,6 @@ void check_remote_client_503_backoff_and_disconnect_slot_replacement(
             }
         }
         require_true(fresh_count >= 1, "at least one fresh replacement slot name must be active");
-
-        // After server recovers, client must succeed seamlessly on the fresh replacement slot!
-        mode.store(0, std::memory_order_release);
-        const auto recovered = client.ocr_for_single_line("en-us", sample_image, "");
-        require_true(recovered.text == "I love Aris", "client must recover cleanly after 5 slot retirements");
     } catch (...) {
         mock.stop();
         server_thread.join();
@@ -691,6 +960,8 @@ int main()
         }
 
         check_server_shm_reuse_resize_pin_and_pri(url, config.token, source);
+        check_server_concurrent_release_vs_anonymous_inference(url, config.token, dir / "en-us.png");
+        check_server_live_health_cpu_fallback(url, config.token);
         server.stop();
 
         check_remote_client_503_backoff_and_disconnect_slot_replacement(commit_hash, source);

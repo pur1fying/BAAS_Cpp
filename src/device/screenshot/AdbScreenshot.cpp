@@ -1,5 +1,6 @@
 #include "device/screenshot/AdbScreenshot.h"
 
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,7 +48,8 @@ bool AdbScreenshot::decode_png_bytes(
         cv::Mat& dst
 )
 {
-    if (raw_bytes.empty()) {
+    if (raw_bytes.empty() ||
+        raw_bytes.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
         dst.release();
         return false;
     }
@@ -65,8 +67,12 @@ bool AdbScreenshot::decode_png_bytes(
             normalized.push_back(static_cast<unsigned char>(raw_bytes[i]));
         }
         const cv::Mat norm_buf(1, static_cast<int>(normalized.size()), CV_8UC1, normalized.data());
-        cv::imdecode(norm_buf, cv::IMREAD_COLOR, &dst);
-        return !dst.empty();
+        const cv::Mat decoded = cv::imdecode(norm_buf, cv::IMREAD_COLOR, &dst);
+        if (decoded.empty()) {
+            dst.release();
+            return false;
+        }
+        return true;
     }
 
     const cv::Mat raw_buf(
@@ -75,8 +81,12 @@ bool AdbScreenshot::decode_png_bytes(
             CV_8UC1,
             const_cast<char*>(raw_bytes.data())
     );
-    cv::imdecode(raw_buf, cv::IMREAD_COLOR, &dst);
-    return !dst.empty();
+    const cv::Mat decoded = cv::imdecode(raw_buf, cv::IMREAD_COLOR, &dst);
+    if (decoded.empty()) {
+        dst.release();
+        return false;
+    }
+    return true;
 }
 
 ScreenshotFrame AdbScreenshot::capture(
@@ -136,6 +146,7 @@ void AdbScreenshot::screenshot(cv::Mat& img)
 
 void AdbScreenshot::exit()
 {
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
     BAAS_LOG_INFO(kLog, "screenshot.adb.exit");
 }
 

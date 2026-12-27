@@ -48,6 +48,7 @@ public:
 
     [[nodiscard]] std::vector<std::string> active_slot_names() const;
     [[nodiscard]] std::size_t retired_slot_count() const noexcept;
+    [[nodiscard]] std::size_t pending_release_count() const noexcept;
 
 private:
     struct Slot;
@@ -58,7 +59,9 @@ private:
             const cv::Mat& image,
             const std::string& candidates
     );
-    std::unique_ptr<Slot> allocate_slot(std::size_t sequence);
+    std::unique_ptr<Slot> allocate_slot(std::size_t sequence, int open_read_timeout_ms);
+    void record_unreleased_slot(std::string slot_name);
+    void drain_pending_releases(Slot& slot, int timeout_ms) noexcept;
 
     std::string url_;
     std::string token_;
@@ -69,6 +72,8 @@ private:
     std::array<std::unique_ptr<Slot>, 4> slots_;
     std::array<bool, 4> busy_{false, false, false, false};
     std::size_t next_slot_seq_ = 0;
+    std::vector<std::string> pending_release_slots_;
+    std::atomic<std::size_t> pending_release_count_{0};
     std::atomic<std::size_t> retired_slot_count_{0};
 };
 

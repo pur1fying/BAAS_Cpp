@@ -1599,29 +1599,32 @@ void test_yolo_statelessness_and_skill_name_cost(
         const char* argv0
 )
 {
-    // Non-square img_size (height=320, width=640) and concurrent const preprocess_input_image_with_scale.
+    // Atomic init_model rollback on failure and stateless concurrent const preprocess_input_image_with_scale.
     {
-        BAAS_Yolo_v8 non_square;
+        BAAS_Yolo_v8 uninited;
         yolo_d cfg;
         cfg.img_size = {320, 640};
         cfg.model_path = "nonexistent_non_square_yolo.onnx";
         bool threw = false;
         try {
-            non_square.init_model(cfg, {"boss", "student"});
+            uninited.init_model(cfg, {"boss", "student"});
         } catch (const RuntimeError&) {
             threw = true;
         }
-        require(threw, "missing model throws RuntimeError after storing valid img_size");
-        require(non_square.get_img_size() == std::pair<int, int>({320, 640}), "img_size stored");
+        require(threw, "missing model must throw RuntimeError");
+        require(uninited.get_img_size() == std::pair<int, int>({640, 640}),
+                "failed init_model must not mutate img_size");
+        require(uninited.get_classes().empty(),
+                "failed init_model must not mutate classes");
 
-        const BAAS_Yolo_v8& const_yolo = non_square;
+        const BAAS_Yolo_v8& const_yolo = uninited;
         cv::Mat wide_1280(720, 1280, CV_8UC3, cv::Scalar(10, 20, 30));
         cv::Mat canvas;
         const float scale = const_yolo.preprocess_input_image_with_scale(wide_1280, canvas);
-        require(canvas.rows == 320 && canvas.cols == 640 && canvas.type() == CV_8UC3,
-                "non-square letterbox must preserve rows=height, cols=width");
-        require(std::abs(scale - (720.0f / 320.0f)) <= 1e-6f,
-                "non-square scale must pick max(In.cols/width, In.rows/height)");
+        require(canvas.rows == 640 && canvas.cols == 640 && canvas.type() == CV_8UC3,
+                "default letterbox must produce 640x640 RGB canvas");
+        require(std::abs(scale - (1280.0f / 640.0f)) <= 1e-6f,
+                "letterbox scale must pick max(In.cols/width, In.rows/height)");
 
         // Empty and invalid channel/depth inputs must throw ValueError.
         for (const cv::Mat& bad : {cv::Mat(), cv::Mat(16, 16, CV_8UC4), cv::Mat(16, 16, CV_32FC3)}) {
@@ -1645,12 +1648,12 @@ void test_yolo_statelessness_and_skill_name_cost(
                 const cv::Mat img(rows, cols, t % 2 == 0 ? CV_8UC3 : CV_8UC1, cv::Scalar(40, 80, 120));
                 const float expected_scale = (std::max)(
                         static_cast<float>(cols) / 640.0f,
-                        static_cast<float>(rows) / 320.0f
+                        static_cast<float>(rows) / 640.0f
                 );
                 for (int iter = 0; iter < 10; ++iter) {
                     cv::Mat out;
                     const float got_scale = const_yolo.preprocess_input_image_with_scale(img, out);
-                    if (out.rows != 320 || out.cols != 640 || std::abs(got_scale - expected_scale) > 1e-6f) {
+                    if (out.rows != 640 || out.cols != 640 || std::abs(got_scale - expected_scale) > 1e-6f) {
                         ok.store(false);
                     }
                 }
@@ -1660,6 +1663,19 @@ void test_yolo_statelessness_and_skill_name_cost(
             w.join();
         }
         require(ok.load(), "concurrent const BAAS_Yolo_v8 preprocess must be stateless and deterministic");
+    }
+
+    // Verify packaged default_config.json preserves g2 YOLO defaults (6 threads, arena enabled).
+    {
+        const auto cfg_path = repo_root / "apps" / "BAAS" / "resource" / "config" / "default_config.json";
+        std::ifstream ifs(cfg_path);
+        require(ifs.is_open(), "failed to open apps/BAAS/resource/config/default_config.json");
+        const Json cfg_doc = Json::parse(ifs);
+        const auto& yolo_cfg = cfg_doc.at("auto_fight").at("yolo");
+        require(yolo_cfg.at("num_thread").get<int>() == 6,
+                "default_config.json auto_fight.yolo.num_thread must be 6");
+        require(yolo_cfg.at("enable_cpu_memory_arena").get<bool>() == true,
+                "default_config.json auto_fight.yolo.enable_cpu_memory_arena must be true");
     }
 
     // Vectorized fill_yolo_blob & decode_yolo_output bounds validation.
@@ -1705,6 +1721,70 @@ void test_yolo_statelessness_and_skill_name_cost(
             bad_scale_rejected = true;
         }
         require(bad_scale_rejected, "decode_yolo_output rejects non-positive scale");
+
+        // Adversarial non-finite (+Inf/NaN), huge overflow, and negative-dimension boxes must be rejected.
+        {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
+            cv::Mat adv(6, 7, CV_32F, cv::Scalar(0.0f));
+            // Col 0: +Inf score on class 0, finite 0.85 on class 1 -> class 1 wins cleanly.
+            adv.at<float>(0, 0) = 100.0f;
+            adv.at<float>(1, 0) = 100.0f;
+            adv.at<float>(2, 0) = 40.0f;
+            adv.at<float>(3, 0) = 40.0f;
+            adv.at<float>(4, 0) = pinf;
+            adv.at<float>(5, 0) = 0.85f;
+            // Col 1: +Inf score only -> must be skipped completely.
+            adv.at<float>(0, 1) = 100.0f;
+            adv.at<float>(1, 1) = 100.0f;
+            adv.at<float>(2, 1) = 40.0f;
+            adv.at<float>(3, 1) = 40.0f;
+            adv.at<float>(4, 1) = pinf;
+            // Col 2: NaN coord -> skipped.
+            adv.at<float>(0, 2) = qnan;
+            adv.at<float>(1, 2) = 100.0f;
+            adv.at<float>(2, 2) = 40.0f;
+            adv.at<float>(3, 2) = 40.0f;
+            adv.at<float>(4, 2) = 0.92f;
+            // Col 3: +Inf coord -> skipped.
+            adv.at<float>(0, 3) = pinf;
+            adv.at<float>(1, 3) = 100.0f;
+            adv.at<float>(2, 3) = 40.0f;
+            adv.at<float>(3, 3) = 40.0f;
+            adv.at<float>(4, 3) = 0.93f;
+            // Col 4: 1e30f huge coord -> skipped (no INT_MIN UB).
+            adv.at<float>(0, 4) = 1e30f;
+            adv.at<float>(1, 4) = 100.0f;
+            adv.at<float>(2, 4) = 40.0f;
+            adv.at<float>(3, 4) = 40.0f;
+            adv.at<float>(4, 4) = 0.94f;
+            // Col 5: negative width/height -> skipped.
+            adv.at<float>(0, 5) = 100.0f;
+            adv.at<float>(1, 5) = 100.0f;
+            adv.at<float>(2, 5) = -40.0f;
+            adv.at<float>(3, 5) = -40.0f;
+            adv.at<float>(4, 5) = 0.95f;
+            // Col 6: zero width -> skipped.
+            adv.at<float>(0, 6) = 100.0f;
+            adv.at<float>(1, 6) = 100.0f;
+            adv.at<float>(2, 6) = 0.0f;
+            adv.at<float>(3, 6) = 40.0f;
+            adv.at<float>(4, 6) = 0.96f;
+
+            for (const NMS_option mode : {NO_NMS, GROUP_NMS, WHOLE_NMS}) {
+                std::vector<yolo_single_res> adv_out;
+                decode_yolo_output(adv, 2, 1.0f, 0.5f, 0.5f, mode, adv_out);
+                require(adv_out.size() == 1 && adv_out[0].class_id == 1 &&
+                        std::abs(adv_out[0].confidence - 0.85f) <= 1e-6f &&
+                        adv_out[0].box == cv::Rect(80, 80, 40, 40),
+                        "decode_yolo_output must reject +Inf/NaN/overflow/non-positive proposals");
+            }
+
+            // Huge scale pushing valid coords over int32 bounds must skip cleanly without UB.
+            std::vector<yolo_single_res> scaled_out;
+            decode_yolo_output(rows, 2, 1e30f, 0.5f, 0.5f, GROUP_NMS, scaled_out);
+            require(scaled_out.empty(), "decode_yolo_output must skip proposals overflowing int bounds under huge scale");
+        }
     }
 
     // SkillNameUpdater::estimated_time_cost tmp_cnt += regression check.
@@ -1801,6 +1881,43 @@ void test_yolo_statelessness_and_skill_name_cost(
             w.join();
         }
         require(ok.load(), "concurrent const BAAS_Yolo_v8::run_session must be stateless and deterministic");
+
+        // Atomic re-init check: failed re-init must preserve loaded session, classes, and img_size intact.
+        {
+            const auto orig_classes = detector.get_classes();
+            const auto orig_img_size = detector.get_img_size();
+            yolo_d bad_reinit = cfg;
+            bad_reinit.model_path = yolo_dir / "nonexistent_reinit.onnx";
+            bad_reinit.img_size = {320, 320};
+            bool threw_reinit = false;
+            try {
+                detector.init_model(bad_reinit, {"bogus_class"});
+            } catch (const RuntimeError&) {
+                threw_reinit = true;
+            }
+            require(threw_reinit, "failed re-init must throw RuntimeError");
+            require(detector.get_classes() == orig_classes && detector.get_img_size() == orig_img_size,
+                    "failed re-init must not leave split-brain metadata");
+            yolo_res post_fail;
+            const_detector.run_session(frame_a, post_fail, GROUP_NMS);
+            require(post_fail.results.size() == ref_a.results.size(),
+                    "failed re-init must keep prior loaded session runnable");
+
+            // FP16 model file loaded as FP32 YOLO_DETECT_V8 must be rejected during init_model via dtype check.
+            if (std::filesystem::is_regular_file(yolo_dir / "best_fp16.onnx")) {
+                BAAS_Yolo_v8 dtype_mismatch;
+                yolo_d fp16_as_fp32 = cfg;
+                fp16_as_fp32.model_path = yolo_dir / "best_fp16.onnx";
+                fp16_as_fp32.modelType = YOLO_DETECT_V8;
+                bool threw_dtype = false;
+                try {
+                    dtype_mismatch.init_model(fp16_as_fp32);
+                } catch (const RuntimeError&) {
+                    threw_dtype = true;
+                }
+                require(threw_dtype, "FP16 ONNX model loaded as YOLO_DETECT_V8 must fail in init_model");
+            }
+        }
         std::cout << "Real YOLO ONNX concurrent stateless inference check PASSED.\n";
     }
 }

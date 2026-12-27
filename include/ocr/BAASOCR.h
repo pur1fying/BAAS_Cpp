@@ -22,6 +22,12 @@
 
 BAAS_NAMESPACE_BEGIN
 
+struct BAASOcrInitDefaults {
+    int gpu_id = -1;
+    int num_thread = 6;
+    bool enable_cpu_memory_arena = true;
+};
+
 class BAASOCR {
 public:
     BAASOCR();
@@ -35,6 +41,8 @@ public:
     void shutdown();
 
     void set_runtime_settings(const BAASOcrRuntimeSettings& settings);
+
+    [[nodiscard]] BAASOcrInitDefaults resolved_init_defaults() const;
 
     void update_valid_languages();
 
@@ -97,6 +105,8 @@ private:
     struct PendingModelBatch {
         std::vector<std::shared_ptr<CrnnNet>> crnn_nets;
     };
+
+    [[nodiscard]] BAASOcrInitDefaults resolved_init_defaults_locked() const;
 
     int init_single_locked(
             const std::string& language,

@@ -1,5 +1,6 @@
 #include "inference/OrtSessionRunner.h"
 
+#include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -18,9 +19,12 @@ BAAS_NAMESPACE_BEGIN
 
 struct OrtShutdownRegistry {
     std::mutex mutex;
+    std::condition_variable cv;
     std::uint64_t next_id = 0;
     std::vector<std::pair<std::uint64_t, std::function<void()>>> hooks;
     bool env_torn_down = false;
+    std::uint64_t running_hook_id = 0;
+    std::thread::id running_thread_id{};
 };
 
 namespace {
@@ -52,20 +56,7 @@ public:
     ~OrtEnvHolder()
     {
         // Drain registered session owners (e.g. BAASOCR) before Ort::Env teardown.
-        std::vector<std::pair<std::uint64_t, std::function<void()>>> pending_hooks;
-        if (registry_ != nullptr) {
-            std::lock_guard<std::mutex> lock(registry_->mutex);
-            registry_->env_torn_down = true;
-            pending_hooks.swap(registry_->hooks);
-        }
-        for (auto it = pending_hooks.rbegin(); it != pending_hooks.rend(); ++it) {
-            if (it->second) {
-                try {
-                    it->second();
-                } catch (...) {
-                }
-            }
-        }
+        drain_ort_shutdown_registry(registry_);
         env_.reset();
     }
 
@@ -131,13 +122,23 @@ void OrtShutdownHookGuard::reset() noexcept
 {
     if (registry_ != nullptr && id_ != 0) {
         try {
-            std::lock_guard<std::mutex> lock(registry_->mutex);
+            std::unique_lock<std::mutex> lock(registry_->mutex);
             auto& hooks = registry_->hooks;
+            bool removed = false;
             for (auto it = hooks.begin(); it != hooks.end(); ++it) {
                 if (it->first == id_) {
                     hooks.erase(it);
+                    removed = true;
                     break;
                 }
+            }
+            if (!removed) {
+                // Wait for any concurrent drain executing this hook on another thread.
+                const std::thread::id self = std::this_thread::get_id();
+                registry_->cv.wait(lock, [&]() {
+                    return registry_->running_hook_id != id_ ||
+                           registry_->running_thread_id == self;
+                });
             }
         } catch (...) {
         }
@@ -146,12 +147,19 @@ void OrtShutdownHookGuard::reset() noexcept
     id_ = 0;
 }
 
-OrtShutdownHookGuard register_ort_shutdown_hook(std::function<void()> hook)
+std::shared_ptr<OrtShutdownRegistry> create_ort_shutdown_registry()
 {
-    if (!hook) {
+    return std::make_shared<OrtShutdownRegistry>();
+}
+
+OrtShutdownHookGuard register_ort_shutdown_hook(
+        const std::shared_ptr<OrtShutdownRegistry>& registry,
+        std::function<void()> hook
+)
+{
+    if (!registry || !hook) {
         return {};
     }
-    auto registry = shutdown_registry();
     std::uint64_t id = 0;
     {
         std::lock_guard<std::mutex> lock(registry->mutex);
@@ -161,7 +169,48 @@ OrtShutdownHookGuard register_ort_shutdown_hook(std::function<void()> hook)
         id = ++registry->next_id;
         registry->hooks.emplace_back(id, std::move(hook));
     }
-    return OrtShutdownHookGuard(std::move(registry), id);
+    return OrtShutdownHookGuard(registry, id);
+}
+
+void drain_ort_shutdown_registry(const std::shared_ptr<OrtShutdownRegistry>& registry) noexcept
+{
+    if (!registry) {
+        return;
+    }
+    try {
+        std::unique_lock<std::mutex> lock(registry->mutex);
+        registry->env_torn_down = true;
+        while (!registry->hooks.empty()) {
+            const std::uint64_t id = registry->hooks.back().first;
+            std::function<void()> fn = std::move(registry->hooks.back().second);
+            registry->hooks.pop_back();
+            registry->running_hook_id = id;
+            registry->running_thread_id = std::this_thread::get_id();
+            lock.unlock();
+
+            if (fn) {
+                try {
+                    fn();
+                } catch (...) {
+                }
+            }
+            try {
+                fn = nullptr;
+            } catch (...) {
+            }
+
+            lock.lock();
+            registry->running_hook_id = 0;
+            registry->running_thread_id = std::thread::id{};
+            registry->cv.notify_all();
+        }
+    } catch (...) {
+    }
+}
+
+OrtShutdownHookGuard register_ort_shutdown_hook(std::function<void()> hook)
+{
+    return register_ort_shutdown_hook(shutdown_registry(), std::move(hook));
 }
 
 const Ort::Env& shared_ort_env(int num_thread)
@@ -366,6 +415,21 @@ std::vector<std::int64_t> OrtSessionRunner::input_shape(std::size_t index) const
         throw ValueError("OrtSessionRunner input index out of range.");
     }
     return session_->GetInputTypeInfo(index).GetTensorTypeAndShapeInfo().GetShape();
+}
+
+ONNXTensorElementDataType OrtSessionRunner::input_element_type(std::size_t index) const
+{
+    if (!session_) {
+        throw RuntimeError("OrtSessionRunner::input_element_type called before load_session.");
+    }
+    if (index >= input_count()) {
+        throw RuntimeError("OrtSessionRunner::input_element_type input index out of range.");
+    }
+    const Ort::TypeInfo type_info = session_->GetInputTypeInfo(index);
+    if (type_info.GetONNXType() != ONNX_TYPE_TENSOR) {
+        return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    }
+    return type_info.GetTensorTypeAndShapeInfo().GetElementType();
 }
 
 std::vector<std::int64_t> OrtSessionRunner::output_shape(std::size_t index) const

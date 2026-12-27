@@ -94,7 +94,7 @@ int run_ocr_serve(
             BAASRuntimeLockOptions{.expected_role = "ocr_serve", .expected_event = "ready"}
     );
 
-    if (host.ocr_runtime_settings().has_value()) {
+    if (host.ocr_runtime_settings().has_value() && host.ocr_runtime_settings()->loaded_from_file) {
         BAASOCR::shared().set_runtime_settings(*host.ocr_runtime_settings());
     }
 

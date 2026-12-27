@@ -13,16 +13,19 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <opencv2/imgproc.hpp>
@@ -460,6 +463,146 @@ void test_unclip_oob_and_edge_cases()
             std::isfinite(bowtie_res.size.width) && std::isfinite(bowtie_res.size.height),
             "unClip on self-intersecting quad must be finite and safe"
     );
+
+    // P1-3 regression: NaN/Inf/extreme coords/huge distances must return empty fast (<50ms) without hang/throw.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const auto make_square = [](float side) {
+        return std::vector<cv::Point2f>{
+                {0.0f, 0.0f}, {side, 0.0f}, {side, side}, {0.0f, side}
+        };
+    };
+    const std::vector<std::pair<std::vector<cv::Point2f>, float>> adversarial_cases = {
+            {{{qnan, 0.0f}, {10.0f, 0.0f}, {10.0f, 10.0f}, {0.0f, 10.0f}}, 1.6f},
+            {{{pinf, 0.0f}, {10.0f, 0.0f}, {10.0f, 10.0f}, {0.0f, 10.0f}}, 1.6f},
+            {{{ninf, 0.0f}, {10.0f, 0.0f}, {10.0f, 10.0f}, {0.0f, 10.0f}}, 1.6f},
+            {rect, qnan},
+            {rect, pinf},
+            {rect, ninf},
+            {make_square(4.0e18f), 1.6f},
+            {make_square(-4.0e18f), 1.6f},
+            {make_square(5.0e18f), 0.0f},
+            {make_square(1.0e11f), 1000.0f},
+            {make_square(1.0e5f), 1000.0f}
+    };
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& [pts, ratio] : adversarial_cases) {
+        const cv::RotatedRect res = baas::unClip(pts, ratio);
+        require_true(
+                std::isfinite(res.center.x) && std::isfinite(res.center.y) &&
+                std::isfinite(res.size.width) && std::isfinite(res.size.height) &&
+                res.size.width == 0.0f && res.size.height == 0.0f,
+                "unClip on adversarial NaN/Inf/extreme inputs must return empty finite RotatedRect"
+        );
+    }
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start
+    ).count();
+    require_true(
+            elapsed_ms < 50.0,
+            "unClip adversarial suite must complete in <50ms, took " + std::to_string(elapsed_ms) + "ms"
+    );
+}
+
+void test_ort_shutdown_hook_guard_barrier()
+{
+    // 1. Concurrent teardown barrier: reset() on another thread must wait until active hook finishes.
+    {
+        auto registry = baas::create_ort_shutdown_registry();
+        std::mutex sync_mutex;
+        std::condition_variable sync_cv;
+        bool hook_entered = false;
+        std::atomic<bool> hook_finished{false};
+        int owned_state = 42;
+
+        auto guard = baas::register_ort_shutdown_hook(registry, [&]() {
+            {
+                std::lock_guard<std::mutex> lock(sync_mutex);
+                hook_entered = true;
+            }
+            sync_cv.notify_all();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            owned_state = 99;
+            hook_finished.store(true, std::memory_order_release);
+        });
+
+        std::thread drainer([&]() {
+            baas::drain_ort_shutdown_registry(registry);
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(sync_mutex);
+            sync_cv.wait(lock, [&]() { return hook_entered; });
+        }
+
+        guard.reset();
+        require_true(
+                hook_finished.load(std::memory_order_acquire) && owned_state == 99,
+                "OrtShutdownHookGuard::reset() must wait for concurrent in-flight hook execution"
+        );
+        drainer.join();
+    }
+
+    // 2. Multi-hook LIFO cancellation: resetting hook 1 while hook 2 is running must not deadlock or run hook 1.
+    {
+        auto registry = baas::create_ort_shutdown_registry();
+        std::mutex sync_mutex;
+        std::condition_variable sync_cv;
+        bool hook2_entered = false;
+        bool release_hook2 = false;
+        std::atomic<bool> hook1_ran{false};
+        std::atomic<bool> hook2_ran{false};
+
+        auto guard1 = baas::register_ort_shutdown_hook(registry, [&]() {
+            hook1_ran.store(true, std::memory_order_release);
+        });
+        auto guard2 = baas::register_ort_shutdown_hook(registry, [&]() {
+            {
+                std::lock_guard<std::mutex> lock(sync_mutex);
+                hook2_entered = true;
+            }
+            sync_cv.notify_all();
+            std::unique_lock<std::mutex> lock(sync_mutex);
+            sync_cv.wait(lock, [&]() { return release_hook2; });
+            hook2_ran.store(true, std::memory_order_release);
+        });
+
+        std::thread drainer([&]() {
+            baas::drain_ort_shutdown_registry(registry);
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(sync_mutex);
+            sync_cv.wait(lock, [&]() { return hook2_entered; });
+        }
+
+        // Removing pending hook 1 must complete immediately without waiting for hook 2.
+        guard1.reset();
+        {
+            std::lock_guard<std::mutex> lock(sync_mutex);
+            release_hook2 = true;
+        }
+        sync_cv.notify_all();
+        drainer.join();
+        guard2.reset();
+
+        require_true(hook2_ran.load(std::memory_order_acquire), "hook 2 must execute");
+        require_true(!hook1_ran.load(std::memory_order_acquire), "cancelled hook 1 must not execute");
+    }
+
+    // 3. Self-reset inside the hook callback on the same thread must not self-deadlock.
+    {
+        auto registry = baas::create_ort_shutdown_registry();
+        baas::OrtShutdownHookGuard self_guard;
+        std::atomic<bool> self_ran{false};
+        self_guard = baas::register_ort_shutdown_hook(registry, [&]() {
+            self_ran.store(true, std::memory_order_release);
+            self_guard.reset();
+        });
+        baas::drain_ort_shutdown_registry(registry);
+        require_true(self_ran.load(std::memory_order_acquire), "self-resetting hook must execute cleanly");
+    }
 }
 
 void test_shared_model_cache_key_isolation()
@@ -571,7 +714,7 @@ void test_ort_and_yolo_safety()
         require_true(threw_half, "YOLO_DETECT_V8_HALF with gpu_id=-1 must throw RuntimeError");
     }
 
-    // Missing ONNX file with explicit classes reference must throw RuntimeError and preserve classes safely.
+    // Missing ONNX file with explicit classes reference must throw RuntimeError and keep state atomic.
     {
         BAAS_Yolo_v8 missing_yolo;
         yolo_d cfg;
@@ -585,7 +728,7 @@ void test_ort_and_yolo_safety()
             threw_missing = true;
         }
         require_true(threw_missing, "missing YOLO ONNX path must throw RuntimeError");
-        require_true(missing_yolo.get_classes() == classes, "classes passed by const reference must be stored");
+        require_true(missing_yolo.get_classes().empty(), "failed init_model must not partially mutate classes");
     }
 }
 
@@ -760,7 +903,15 @@ void test_ort_runner_reset_and_cuda_fallback(const std::filesystem::path& models
     require_true(!runner.degraded_to_cpu(), "reset() must clear degraded_to_cpu_");
     require_true(runner.degraded_reason().empty(), "reset() must clear degraded_reason_");
 
-    // Normal CPU load must not report degradation.
+    // Normal CPU load must not report degradation and must report FP32 input tensor dtype.
+    bool threw_unloaded_dtype = false;
+    try {
+        (void)runner.input_element_type(0);
+    } catch (const RuntimeError&) {
+        threw_unloaded_dtype = true;
+    }
+    require_true(threw_unloaded_dtype, "input_element_type before load_session must throw RuntimeError");
+
     OrtRunConfig cpu_cfg;
     cpu_cfg.gpu_id = -1;
     cpu_cfg.num_thread = 6;
@@ -768,8 +919,97 @@ void test_ort_runner_reset_and_cuda_fallback(const std::filesystem::path& models
     runner.load_session(digits_model, cpu_cfg);
     require_true(runner.is_loaded() && !runner.degraded_to_cpu() && runner.degraded_reason().empty(),
                  "normal CPU load must not be marked degraded");
+    require_true(
+            runner.input_element_type(0) == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            "digits ONNX model input 0 must report ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT"
+    );
+    bool threw_oob_dtype = false;
+    try {
+        (void)runner.input_element_type(runner.input_count());
+    } catch (const RuntimeError&) {
+        threw_oob_dtype = true;
+    }
+    require_true(threw_oob_dtype, "input_element_type with out-of-range index must throw RuntimeError");
     runner.reset();
     require_true(runner.model_path().empty(), "second reset() must clear model_path_");
+}
+
+void test_baasocr_g2_defaults_and_uninitialized_rejection()
+{
+    BAASOCR engine;
+    engine.update_valid_languages();
+
+    // Temp test dir has no global_setting.json: g2 defaults (gpu_id=-1, num_thread=6, arena=true) must apply.
+    const baas::BAASOcrInitDefaults fresh_defaults = engine.resolved_init_defaults();
+    require_true(
+            fresh_defaults.gpu_id == -1 &&
+            fresh_defaults.num_thread == 6 &&
+            fresh_defaults.enable_cpu_memory_arena,
+            "BAASOCR must default to g2 (gpu_id=-1, num_thread=6, enable_cpu_memory_arena=true)"
+    );
+
+    // Passing default BAASOcrRuntimeSettings with loaded_from_file=false must NOT override g2 defaults.
+    baas::BAASOcrRuntimeSettings unloaded_settings;
+    require_true(
+            !unloaded_settings.loaded_from_file &&
+            unloaded_settings.num_thread == 4 &&
+            !unloaded_settings.enable_cpu_memory_arena,
+            "sanity check default BAASOcrRuntimeSettings struct fields"
+    );
+    engine.set_runtime_settings(unloaded_settings);
+    const baas::BAASOcrInitDefaults preserved_defaults = engine.resolved_init_defaults();
+    require_true(
+            preserved_defaults.gpu_id == -1 &&
+            preserved_defaults.num_thread == 6 &&
+            preserved_defaults.enable_cpu_memory_arena,
+            "set_runtime_settings with loaded_from_file=false must preserve g2 (6, true) defaults"
+    );
+
+    // Passing settings loaded from a real file must override g2 defaults.
+    baas::BAASOcrRuntimeSettings file_settings;
+    file_settings.gpu_id = -1;
+    file_settings.num_thread = 3;
+    file_settings.enable_cpu_memory_arena = false;
+    file_settings.loaded_from_file = true;
+    engine.set_runtime_settings(file_settings);
+    const baas::BAASOcrInitDefaults loaded_defaults = engine.resolved_init_defaults();
+    require_true(
+            loaded_defaults.gpu_id == -1 &&
+            loaded_defaults.num_thread == 3 &&
+            !loaded_defaults.enable_cpu_memory_arena,
+            "loaded settings file must override g2 defaults"
+    );
+
+    // P1-2 defense-in-depth: calling OCR methods on an uninitialized language must throw RuntimeError.
+    const cv::Mat line_img = make_single_line_image();
+    bool threw_line = false;
+    try {
+        TextLine out;
+        engine.ocr_for_single_line("en-us", line_img, out);
+    } catch (const RuntimeError&) {
+        threw_line = true;
+    }
+    require_true(threw_line, "ocr_for_single_line on uninitialized language must throw RuntimeError");
+
+    bool threw_ocr = false;
+    try {
+        OcrResult out;
+        engine.ocr("en-us", line_img, out);
+    } catch (const RuntimeError&) {
+        threw_ocr = true;
+    }
+    require_true(threw_ocr, "ocr on uninitialized language must throw RuntimeError");
+
+    bool threw_boxes = false;
+    try {
+        std::vector<TextBox> out;
+        engine.get_text_boxes("en-us", line_img, out);
+    } catch (const RuntimeError&) {
+        threw_boxes = true;
+    }
+    require_true(threw_boxes, "get_text_boxes on uninitialized language must throw RuntimeError");
+
+    engine.shutdown();
 }
 
 void test_shared_pool_concurrent_inference(const std::filesystem::path& models)
@@ -1048,6 +1288,7 @@ int main(int argc, char** argv)
     test_image_tensor_equivalence();
     test_detection_mask_equivalence();
     test_unclip_oob_and_edge_cases();
+    test_ort_shutdown_hook_guard_barrier();
     test_shared_model_cache_key_isolation();
     test_ort_and_yolo_safety();
 
@@ -1058,6 +1299,7 @@ int main(int argc, char** argv)
     configure_ocr_test_environment(temp_dir.path(), ocr_models_dir);
 
     test_ort_runner_reset_and_cuda_fallback(ocr_models_dir);
+    test_baasocr_g2_defaults_and_uninitialized_rejection();
     test_shared_pool_concurrent_inference(ocr_models_dir);
     test_lazy_dbnet_not_loaded_on_init_or_single_line();
     test_lazy_dbnet_first_detection_and_concurrent_load(ocr_models_dir);

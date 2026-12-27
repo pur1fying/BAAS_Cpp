@@ -4,6 +4,7 @@
 
 #include <utility>
 
+#include "BAASExceptions.h"
 #include "utils/BAASChronoUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -15,6 +16,10 @@ LDOpenGLScreenshot::LDOpenGLScreenshot(BAASConnection* connection)
 
 void LDOpenGLScreenshot::init()
 {
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
+    if (connection == nullptr) {
+        throw ValueError("LDOpenGLScreenshot has null BAASConnection.");
+    }
     ldopengl_connection = BAASLdopengl::get_instance(connection);
     instance_id = ldopengl_connection->get_instance_id();
 }
@@ -26,6 +31,9 @@ ScreenshotFrame LDOpenGLScreenshot::capture(
 )
 {
     std::lock_guard<std::mutex> lock(screenshot_mtx);
+    if (!ldopengl_connection) {
+        throw RuntimeError("LDOpenGLScreenshot is not initialized.");
+    }
     // BAASLdopengl::resolution stores {height, width}.
     const auto [rows, cols] = ldopengl_connection->get_screen_resolution();
     cv::Mat slot = (rows > 0 && cols > 0)
@@ -43,6 +51,9 @@ ScreenshotFrame LDOpenGLScreenshot::capture(
 void LDOpenGLScreenshot::screenshot(cv::Mat& output)
 {
     std::lock_guard<std::mutex> lock(screenshot_mtx);
+    if (!ldopengl_connection) {
+        throw RuntimeError("LDOpenGLScreenshot is not initialized.");
+    }
     if (!output.empty() && output.u != nullptr && output.u->refcount > 1) {
         output.release();
     }
@@ -51,6 +62,7 @@ void LDOpenGLScreenshot::screenshot(cv::Mat& output)
 
 void LDOpenGLScreenshot::exit()
 {
+    std::lock_guard<std::mutex> lock(screenshot_mtx);
     ldopengl_connection.reset();
     if (instance_id >= 0) {
         BAASLdopengl::release(instance_id);

@@ -43,13 +43,25 @@ public:
     void reset() noexcept;
 
 private:
-    friend OrtShutdownHookGuard register_ort_shutdown_hook(std::function<void()> hook);
+    friend OrtShutdownHookGuard register_ort_shutdown_hook(
+            const std::shared_ptr<OrtShutdownRegistry>& registry,
+            std::function<void()> hook
+    );
 
     OrtShutdownHookGuard(std::shared_ptr<OrtShutdownRegistry> registry, std::uint64_t id) noexcept;
 
     std::shared_ptr<OrtShutdownRegistry> registry_;
     std::uint64_t id_ = 0;
 };
+
+[[nodiscard]] std::shared_ptr<OrtShutdownRegistry> create_ort_shutdown_registry();
+
+[[nodiscard]] OrtShutdownHookGuard register_ort_shutdown_hook(
+        const std::shared_ptr<OrtShutdownRegistry>& registry,
+        std::function<void()> hook
+);
+
+void drain_ort_shutdown_registry(const std::shared_ptr<OrtShutdownRegistry>& registry) noexcept;
 
 [[nodiscard]] OrtShutdownHookGuard register_ort_shutdown_hook(std::function<void()> hook);
 
@@ -86,6 +98,8 @@ public:
     [[nodiscard]] std::size_t output_count() const noexcept;
 
     [[nodiscard]] std::vector<std::int64_t> input_shape(std::size_t index = 0) const;
+
+    [[nodiscard]] ONNXTensorElementDataType input_element_type(std::size_t index = 0) const;
 
     [[nodiscard]] std::vector<std::int64_t> output_shape(std::size_t index = 0) const;
 

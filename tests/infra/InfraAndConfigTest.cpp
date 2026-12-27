@@ -789,6 +789,62 @@ void test_external_ipc_raii_no_truncate_and_pinning()
         th.join();
     }
     REQUIRE(race_errors.load() == 0, "Concurrent shm_core open/close must never corrupt or throw unexpected errors");
+    // 5. Embedded NUL in shared memory name must be rejected cleanly.
+    const std::string nul_name("baas_ipc_foo\0bar", 16);
+    REQUIRE_THROWS(
+            baas::Shared_Memory_Error,
+            [&]() {
+                baas::shm_core bad_nul(nul_name, 64, nullptr, true);
+                (void)bad_nul;
+            },
+            "shm_core with embedded NUL must throw Shared_Memory_Error"
+    );
+    REQUIRE(
+            baas::Shared_Memory::get_shared_memory(nul_name, 64, nullptr) == nullptr,
+            "Shared_Memory::get_shared_memory with embedded NUL must return nullptr"
+    );
+
+    // 6. Concurrent multi-segment set/get_shared_memory_data outside global lock.
+    constexpr int kSegCount = 8;
+    constexpr std::size_t kSegBytes = 4096;
+    std::vector<std::string> seg_names;
+    seg_names.reserve(kSegCount);
+    for (int s = 0; s < kSegCount; ++s) {
+        seg_names.push_back(make_name("mt_seg_" + std::to_string(s)));
+        REQUIRE(
+                baas::Shared_Memory::get_shared_memory(seg_names.back(), kSegBytes, nullptr) != nullptr,
+                "Failed to create multi-segment test SHM"
+        );
+    }
+    std::atomic<int> multi_seg_errors{0};
+    std::vector<std::thread> seg_workers;
+    seg_workers.reserve(kSegCount);
+    for (int s = 0; s < kSegCount; ++s) {
+        seg_workers.emplace_back([&, s]() {
+            std::vector<unsigned char> wbuf(kSegBytes);
+            std::vector<unsigned char> rbuf(kSegBytes);
+            for (int iter = 0; iter < 50; ++iter) {
+                const auto fill_val = static_cast<unsigned char>((s * 31 + iter * 7) & 0xFF);
+                std::fill(wbuf.begin(), wbuf.end(), fill_val);
+                if (baas::Shared_Memory::set_shared_memory_data(seg_names[static_cast<std::size_t>(s)], kSegBytes, wbuf.data()) != 0 ||
+                    baas::Shared_Memory::get_shared_memory_data(seg_names[static_cast<std::size_t>(s)], rbuf.data(), kSegBytes) != 0 ||
+                    rbuf != wbuf) {
+                    multi_seg_errors.fetch_add(1);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& th : seg_workers) {
+        th.join();
+    }
+    for (const auto& sname : seg_names) {
+        REQUIRE(
+                baas::Shared_Memory::release_shared_memory(sname) == 0,
+                "Failed to release multi-segment test SHM"
+        );
+    }
+    REQUIRE(multi_seg_errors.load() == 0, "Concurrent multi-segment set/get_shared_memory_data failed");
 }
 
 void test_image_resource_concurrency_non_poisoning_and_clear()
@@ -913,6 +969,62 @@ void test_image_resource_concurrency_non_poisoning_and_clear()
         th.join();
     }
     REQUIRE(mt_failures.load() == 0, "Concurrent load() and readers must see atomic scope visibility without races");
+
+    // 5. Concurrent load() + load_from_json() + clear() stress test:
+    //    invariant: is_scope_loaded("CN", "zh-cn") => is_scope_loaded("shared") must ALWAYS hold.
+    const auto good_json = cn_root / "image_info" / "01_good.json";
+    for (int round = 0; round < 20; ++round) {
+        res->clear();
+        std::atomic<int> round_errors{0};
+        std::vector<std::thread> stress_threads;
+        stress_threads.reserve(6);
+        for (int i = 0; i < 3; ++i) {
+            stress_threads.emplace_back([&]() {
+                try {
+                    for (int iter = 0; iter < 10; ++iter) {
+                        res->load("CN", "zh-cn");
+                    }
+                } catch (...) {
+                    round_errors.fetch_add(1);
+                }
+            });
+        }
+        stress_threads.emplace_back([&]() {
+            try {
+                for (int iter = 0; iter < 10; ++iter) {
+                    (void)res->load_from_json("CN", "zh-cn", good_json);
+                }
+            } catch (...) {
+                round_errors.fetch_add(1);
+            }
+        });
+        for (int i = 0; i < 2; ++i) {
+            stress_threads.emplace_back([&]() {
+                try {
+                    for (int iter = 0; iter < 10; ++iter) {
+                        res->clear();
+                        std::this_thread::yield();
+                    }
+                } catch (...) {
+                    round_errors.fetch_add(1);
+                }
+            });
+        }
+        for (auto& th : stress_threads) {
+            th.join();
+        }
+        REQUIRE(round_errors.load() == 0, "Concurrent load/load_from_json/clear must not throw");
+        if (res->is_scope_loaded("CN", "zh-cn")) {
+            REQUIRE(
+                    res->is_scope_loaded("shared"),
+                    "Invariant violated: CN.zh-cn scope loaded while shared scope is missing"
+            );
+            REQUIRE(
+                    res->is_loaded("shared.common.shared_ok"),
+                    "Invariant violated: CN.zh-cn scope loaded while shared image is missing"
+            );
+        }
+    }
 
     res->clear();
     baas::apply_runtime_paths(prev_paths);
@@ -1057,6 +1169,126 @@ void test_image_util_bounds_validation()
             baas::ValueError,
             [&]() { (void)baas::BAASImageUtil::get_region_mean_rgb(sample, cv::Rect(15, 0, 10, 5)); },
             "get_region_mean_rgb out-of-bounds rect"
+    );
+
+    // 4. Signed int overflow rejection in get_region_mean_rgb(cv::Rect).
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() {
+                (void)baas::BAASImageUtil::get_region_mean_rgb(
+                        sample,
+                        cv::Rect(10, 0, (std::numeric_limits<int>::max)(), 5)
+                );
+            },
+            "get_region_mean_rgb INT_MAX width overflow"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() {
+                (void)baas::BAASImageUtil::get_region_mean_rgb(
+                        sample,
+                        cv::Rect(-100, 0, (std::numeric_limits<int>::min)(), 5)
+                );
+            },
+            "get_region_mean_rgb INT_MIN width underflow"
+    );
+
+    // 5. CV_8UC1 grayscale, CV_16UC3 / CV_32FC3 clamping, and CV_8UC4 alpha handling.
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(gray_img) == cv::Vec3b(128, 128, 128),
+            "get_mean_rgb on CV_8UC1 must return {v, v, v}"
+    );
+    const cv::Mat u16_img(4, 4, CV_16UC3, cv::Scalar(1000, 50, 65535));
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(u16_img) == cv::Vec3b(255, 50, 255),
+            "get_mean_rgb on CV_16UC3 must clamp channels to [0, 255]"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::get_region_not_black_mean_rgb(u16_img) == cv::Vec3b(255, 50, 255),
+            "get_region_not_black_mean_rgb on CV_16UC3 must clamp channels to [0, 255]"
+    );
+    const cv::Mat f32_img(4, 4, CV_32FC3, cv::Scalar(-10.0f, 123.0f, 500.0f));
+    REQUIRE(
+            baas::BAASImageUtil::get_mean_rgb(f32_img) == cv::Vec3b(255, 123, 0),
+            "get_mean_rgb on CV_32FC3 must clamp negative and >255 channels to [0, 255]"
+    );
+    REQUIRE(
+            baas::BAASImageUtil::get_region_not_black_mean_rgb(f32_img) == cv::Vec3b(255, 123, 0),
+            "get_region_not_black_mean_rgb on CV_32FC3 must clamp channels to [0, 255]"
+    );
+
+    cv::Mat bgra_img(2, 2, CV_8UC4, cv::Scalar(0, 0, 0, 255));
+    bgra_img.at<cv::Vec4b>(0, 1) = cv::Vec4b(30, 60, 90, 255); // RGB=(90, 60, 30), A=255
+    cv::Mat bgra_mask;
+    baas::BAASImageUtil::gen_not_black_region_mask(bgra_img, bgra_mask);
+    REQUIRE(
+            bgra_mask.at<unsigned char>(0, 0) == 0 && bgra_mask.at<unsigned char>(0, 1) == 255,
+            "gen_not_black_region_mask on CV_8UC4 must treat opaque black as black and keep non-black"
+    );
+    cv::Mat bgra_filtered = bgra_img.clone();
+    baas::BAASImageUtil::filter_rgb(bgra_filtered, cv::Scalar(80, 50, 20), cv::Scalar(100, 70, 40));
+    REQUIRE(
+            bgra_filtered.at<cv::Vec4b>(0, 1) == cv::Vec4b(30, 60, 90, 255) &&
+            bgra_filtered.at<cv::Vec4b>(0, 0) == cv::Vec4b(0, 0, 0, 0),
+            "filter_rgb on CV_8UC4 must filter BGR channels regardless of alpha"
+    );
+
+    // 6. resize() rejects 3D Mats, unsupported depths (CV_8S), and oversized target dimensions with ValueError.
+    cv::Mat resized;
+    const int dims_3d[3] = {2, 2, 2};
+    const cv::Mat mat_3d(3, dims_3d, CV_8UC1, cv::Scalar(1));
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(mat_3d, resized, 4, 4); },
+            "resize on 3D Mat must throw ValueError"
+    );
+    const cv::Mat mat_s8(4, 4, CV_8SC3, cv::Scalar(1, 2, 3));
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(mat_s8, resized, 8, 8); },
+            "resize on CV_8S Mat must throw ValueError"
+    );
+    REQUIRE_THROWS(
+            baas::ValueError,
+            [&]() { baas::BAASImageUtil::resize(sample, resized, 100000, 100000); },
+            "resize with huge dimensions must throw ValueError"
+    );
+    baas::BAASImageUtil::resize(sample, resized, 40, 20);
+    REQUIRE(resized.cols == 40 && resized.rows == 20, "Valid resize must produce expected dimensions");
+
+    // 7. judge_rgb_range(..., checkAround=true) row-major scan parity vs reference brute-force check.
+    cv::Mat grid(32, 48, CV_8UC3, cv::Scalar(20, 40, 60)); // RGB=(60, 40, 20)
+    grid.at<cv::Vec3b>(13, 17) = cv::Vec3b(12, 200, 240); // RGB=(240, 200, 12)
+    grid.at<cv::Vec3b>(31, 47) = cv::Vec3b(90, 180, 15);  // RGB=(15, 180, 90)
+    const auto ref_around = [](const cv::Mat& img, baas::BAASPoint pos, cv::Vec3b lo, cv::Vec3b hi, int r) {
+        const int radius = (std::max)(0, r);
+        for (int y = (std::max)(0, pos.y - radius); y <= (std::min)(img.rows - 1, pos.y + radius); ++y) {
+            for (int x = (std::max)(0, pos.x - radius); x <= (std::min)(img.cols - 1, pos.x + radius); ++x) {
+                if (baas::BAASImageUtil::judge_rgb_range(img, {x, y}, lo, hi)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const std::vector<baas::BAASPoint> probe_pts = {
+            {17, 13}, {15, 11}, {19, 15}, {14, 13}, {47, 31}, {45, 29}, {0, 0}, {46, 30}
+    };
+    const std::vector<int> radii = {-1, 0, 1, 2, 3, 5};
+    for (const auto& pt : probe_pts) {
+        for (int r : radii) {
+            const bool got1 = baas::BAASImageUtil::judge_rgb_range(grid, pt, {235, 195, 10}, {245, 205, 15}, true, r);
+            const bool exp1 = ref_around(grid, pt, {235, 195, 10}, {245, 205, 15}, r);
+            REQUIRE(got1 == exp1, "judge_rgb_range checkAround row-major parity mismatch (target 1)");
+
+            const bool got2 = baas::BAASImageUtil::judge_rgb_range(grid, pt, {10, 175, 85}, {20, 185, 95}, true, r);
+            const bool exp2 = ref_around(grid, pt, {10, 175, 85}, {20, 185, 95}, r);
+            REQUIRE(got2 == exp2, "judge_rgb_range checkAround row-major parity mismatch (target 2)");
+        }
+    }
+    REQUIRE(
+            !baas::BAASImageUtil::judge_rgb_range(grid, {17, 13}, {250, 195, 10}, {240, 205, 15}, true, 2),
+            "judge_rgb_range checkAround with inverted min > max must return false"
     );
 }
 

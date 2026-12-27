@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 
@@ -62,7 +63,7 @@ public:
 
     [[nodiscard]] inline int get_interval() const noexcept
     {
-        return interval;
+        return interval.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] inline const FramePool& native_pool() const noexcept
@@ -80,11 +81,16 @@ public:
     void set_canonical_pool_capacity(std::size_t max_idle_buffers);
 
 private:
+    void init_locked();
+
+    void exit_locked();
+
+    mutable std::mutex screenshot_mutex_;
     std::unique_ptr<BaseScreenshot> screenshot_instance;
     std::string screenshot_method;
     BAASConnection* connection = nullptr;
-    int interval = 300;
-    std::int64_t last_screenshot_time = 0;
+    std::atomic<int> interval{300};
+    std::atomic<std::int64_t> last_screenshot_time{0};
     bool exited_ = true;
 
     FramePool native_pool_{4};

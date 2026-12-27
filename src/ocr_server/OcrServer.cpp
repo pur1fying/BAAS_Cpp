@@ -42,6 +42,26 @@ const auto kLog = baas_get_logger("ocr.server");
 
 constexpr int max_image_bytes = 32 * 1024 * 1024;
 
+class ActiveInferenceCounterGuard {
+public:
+    explicit ActiveInferenceCounterGuard(std::atomic<std::size_t>& counter) noexcept
+        : counter_(counter)
+    {
+        counter_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    ~ActiveInferenceCounterGuard() noexcept
+    {
+        counter_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    ActiveInferenceCounterGuard(const ActiveInferenceCounterGuard&) = delete;
+    ActiveInferenceCounterGuard& operator=(const ActiveInferenceCounterGuard&) = delete;
+
+private:
+    std::atomic<std::size_t>& counter_;
+};
+
 bool is_inference_route(const std::string& path) noexcept
 {
     return path == "/ocr" || path == "/ocr_for_single_line" || path == "/get_text_boxes";
@@ -271,8 +291,6 @@ void OcrServer::stop()
         std::lock_guard<std::mutex> lock(status_mutex_);
         loaded_.clear();
         active_gpu_ = -1;
-        degraded_from_.clear();
-        degraded_reason_.clear();
     }
 }
 
@@ -284,6 +302,8 @@ bool OcrServer::running() const
 Json OcrServer::health() const
 {
     const auto state = scheduler_.status();
+    std::string degraded_reason;
+    const bool degraded = BAASOCR::shared().any_degraded_to_cpu(degraded_reason);
     std::lock_guard<std::mutex> lock(status_mutex_);
     Json capabilities = {"ocr.serve.v1", "ocr.http.v1", "ocr.health.v1", "ocr.priority.v1"};
 #ifndef __ANDROID__
@@ -297,7 +317,6 @@ Json OcrServer::health() const
 #else
     const auto pid = getpid();
 #endif
-    const bool degraded = !degraded_from_.empty();
     return {
         {"pid", pid},
         {"instance_id", config_.instance_id},
@@ -312,8 +331,8 @@ Json OcrServer::health() const
         {"active_requests", state.active_count},
         {"queue_depth", {{"high", state.high}, {"normal", state.normal}}},
         {"provider", (active_gpu_ < 0 || degraded) ? "cpu" : "cuda"},
-        {"degraded_from", degraded ? Json(degraded_from_) : Json(nullptr)},
-        {"degraded_reason", degraded ? Json(degraded_reason_) : Json(nullptr)}
+        {"degraded_from", degraded ? Json("cuda") : Json(nullptr)},
+        {"degraded_reason", degraded ? Json(degraded_reason) : Json(nullptr)}
     };
 }
 
@@ -369,6 +388,7 @@ void OcrServer::handle(const httplib::Request& request, httplib::Response& respo
                 throw std::invalid_argument("Expected JSON object");
             }
             const int priority = resolve_request_priority(request, body);
+            ActiveInferenceCounterGuard counter_guard(active_inferences_);
             if (!scheduler_.run_with_priority(priority, [&]() {
                     handle_inference(request, body, response);
                 })) {
@@ -420,7 +440,10 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
 
     if (route == "/release_all") {
         std::lock_guard<std::mutex> model_lock(model_mutex_);
-        if (has_active_client_leases()) {
+        std::unique_lock<std::shared_mutex> release_guard(inference_mutex_, std::try_to_lock);
+        if (!release_guard.owns_lock() ||
+            active_inferences_.load(std::memory_order_acquire) > 0 ||
+            has_active_client_leases()) {
             reply(response, 409, {{"error_code", "OCR_IN_USE"}});
             return;
         }
@@ -433,8 +456,6 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             loaded_.clear();
             active_gpu_ = -1;
-            degraded_from_.clear();
-            degraded_reason_.clear();
         }
         response.set_content(std::to_string(elapsed()), "text/plain");
         return;
@@ -451,8 +472,12 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
             throw std::invalid_argument("Invalid language list");
         }
         std::lock_guard<std::mutex> model_lock(model_mutex_);
+        std::unique_lock<std::shared_mutex> release_guard;
         if (route == "/release_model") {
-            if (has_active_client_leases()) {
+            release_guard = std::unique_lock<std::shared_mutex>(inference_mutex_, std::try_to_lock);
+            if (!release_guard.owns_lock() ||
+                active_inferences_.load(std::memory_order_acquire) > 0 ||
+                has_active_client_leases()) {
                 reply(response, 409, {{"error_code", "OCR_IN_USE"}});
                 return;
             }
@@ -471,30 +496,41 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
         }
 
         Json result;
-        const int gpu = route == "/init_model"
-                ? option(body, "gpu_id", current_gpu, -1, 65535)
-                : current_gpu;
+        int effective_gpu = current_gpu;
         if (route == "/init_model") {
-            if (has_loaded && gpu != current_gpu) {
+            std::optional<int> requested_gpu;
+            if (body.contains("gpu_id")) {
+                requested_gpu = checked_number(body.at("gpu_id"), -1, 65535);
+            }
+            std::optional<int> requested_threads;
+            if (body.contains("num_thread")) {
+                requested_threads = checked_number(body.at("num_thread"), 1, 64);
+            }
+            std::optional<bool> requested_arena;
+            if (body.contains("EnableCpuMemoryArena")) {
+                requested_arena = body.at("EnableCpuMemoryArena").get<bool>();
+            }
+
+            // Precedence: explicit request field -> active loaded GPU / loaded settings file -> g2 defaults.
+            if (requested_gpu.has_value()) {
+                effective_gpu = *requested_gpu;
+            } else if (!has_loaded) {
+                effective_gpu = engine.resolved_init_defaults().gpu_id;
+            }
+            if (has_loaded && effective_gpu != current_gpu) {
                 reply(response, 409, {{"error_code", "OCR_PROVIDER_CONFLICT"}});
                 return;
             }
 #ifndef __CUDA__
-            if (gpu != -1) {
+            if (effective_gpu != -1) {
                 throw std::invalid_argument("GPU unavailable");
             }
 #endif
-            std::optional<bool> arena;
-            if (body.contains("EnableCpuMemoryArena")) {
-                arena = body.at("EnableCpuMemoryArena").get<bool>();
-            }
-            result = engine.init(languages, gpu, option(body, "num_thread", 6, 1, 64), arena);
+            result = engine.init(languages, effective_gpu, requested_threads, requested_arena);
         } else {
             result = engine.release(languages);
         }
 
-        std::string degrade_reason;
-        const bool degraded = engine.any_degraded_to_cpu(degrade_reason);
         {
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             for (const auto& lang : languages) {
@@ -504,14 +540,7 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
                     loaded_.erase(lang);
                 }
             }
-            active_gpu_ = loaded_.empty() ? -1 : gpu;
-            if (loaded_.empty() || !degraded) {
-                degraded_from_.clear();
-                degraded_reason_.clear();
-            } else {
-                degraded_from_ = "cuda";
-                degraded_reason_ = std::move(degrade_reason);
-            }
+            active_gpu_ = loaded_.empty() ? -1 : effective_gpu;
         }
         reply(response, 200, {{"ret", result}, {"time", elapsed()}});
         return;
@@ -545,10 +574,35 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
                     reply(response, 409, {{"error_code", "OCR_IN_USE"}});
                     return;
                 }
-                mappings_.erase(it);
+                const std::size_t old_capacity = it->second->capacity;
+                it->second->block.safe_release();
                 try {
-                    mappings_.emplace(name, std::make_shared<Mapping>(name, bytes, owner, pid));
+                    shm_core replacement(name, bytes, nullptr, true);
+                    it->second->block = std::move(replacement);
+                    it->second->capacity = bytes;
                 } catch (const Shared_Memory_Error&) {
+#ifdef _WIN32
+                    // On Windows, a client still holding an open handle keeps the named section alive.
+                    // Re-attach so the valid existing slot is preserved instead of permanently lost.
+                    try {
+                        shm_core restored(name, 0, nullptr, false);
+                        it->second->block = std::move(restored);
+                        it->second->capacity = (std::min)(old_capacity, it->second->block.size);
+                    } catch (const Shared_Memory_Error&) {
+                        try {
+                            shm_core retry(name, bytes, nullptr, true);
+                            it->second->block = std::move(retry);
+                            it->second->capacity = bytes;
+                            response.set_content("Success.", "text/plain");
+                            return;
+                        } catch (const Shared_Memory_Error&) {
+                            mappings_.erase(it);
+                        }
+                    }
+#else
+                    (void)old_capacity;
+                    mappings_.erase(it);
+#endif
                     reply(response, 409, {{"error_code", "OCR_IN_USE"}});
                     return;
                 }
@@ -556,7 +610,12 @@ void OcrServer::handle_control(const httplib::Request& request, httplib::Respons
                 if (mappings_.size() >= 64) {
                     throw std::invalid_argument("Duplicate or exhausted mapping");
                 }
-                mappings_.emplace(name, std::make_shared<Mapping>(name, bytes, owner, pid));
+                try {
+                    mappings_.emplace(name, std::make_shared<Mapping>(name, bytes, owner, pid));
+                } catch (const Shared_Memory_Error&) {
+                    reply(response, 409, {{"error_code", "OCR_IN_USE"}});
+                    return;
+                }
             }
         } else {
             auto it = mappings_.find(name);
@@ -580,6 +639,8 @@ void OcrServer::handle_inference(
         httplib::Response& response
 )
 {
+    // Hold shared inference gate so concurrent /release_model or /release_all cannot unload mid-request.
+    std::shared_lock<std::shared_mutex> infer_guard(inference_mutex_);
     const auto start = Clock::now();
     const auto elapsed = [&]() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();

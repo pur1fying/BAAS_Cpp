@@ -31,6 +31,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -702,6 +703,56 @@ void test_paced_frame_stream_rapid_start_stop_no_lost_wakeup()
             !failing_stream.stats().last_error.empty(),
             "failing stream stats must record worker error message"
     );
+
+    // Tiny positive target_fps (e.g., 1e-12) must clamp period_ns cleanly and never spin unthrottled.
+    {
+        BackendCounters tiny_counters;
+        BAASScreenshot tiny_ss(std::make_unique<FakeScreenshot>(tiny_counters, 32, 32), 0.0);
+        baas::PacedFrameStreamConfig tiny_cfg;
+        tiny_cfg.target_fps = 1e-12;
+        tiny_cfg.queue_capacity = 4;
+        tiny_cfg.spin_tail_us = 0;
+        baas::BAASPacedFrameStream tiny_stream(tiny_ss, tiny_cfg);
+        tiny_stream.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto stop_begin = std::chrono::steady_clock::now();
+        tiny_stream.stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - stop_begin
+        ).count();
+        require_true(
+                tiny_stream.stats().emitted_frames <= 2,
+                "BAASPacedFrameStream tiny target_fps=1e-12 overflowed into unthrottled spin (emitted=" +
+                        std::to_string(tiny_stream.stats().emitted_frames) + ")"
+        );
+        require_true(stop_ms < 1500, "BAASPacedFrameStream tiny target_fps stop() must interrupt cleanly");
+    }
+
+    // Concurrent start()/stop() calls from multiple threads must never race or terminate.
+    {
+        BackendCounters life_counters;
+        BAASScreenshot life_ss(std::make_unique<FakeScreenshot>(life_counters, 32, 32), 0.0);
+        baas::BAASPacedFrameStream life_stream(life_ss, cfg);
+        std::vector<std::thread> callers;
+        callers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            callers.emplace_back([&, t]() {
+                for (int i = 0; i < 20; ++i) {
+                    if ((t + i) % 2 == 0) {
+                        life_stream.start();
+                    } else {
+                        life_stream.stop();
+                    }
+                    std::this_thread::yield();
+                }
+            });
+        }
+        for (auto& th : callers) {
+            th.join();
+        }
+        life_stream.stop();
+        require_true(!life_stream.is_running(), "stream must not be running after concurrent start/stop");
+    }
 }
 
 #ifdef BAAS_DEVICE_ENABLE_SCRCPY
@@ -751,6 +802,112 @@ void test_scrcpy_client_abrupt_eof_no_deadlock()
     waiter.join();
     require_true(!client->get_alive(), "BAASScrcpyClient must mark alive=false on EOF");
     client->stop();
+
+    // Verify get_clipboard(): fragmented TCP reply, >1 MiB length cap, and stop() waking blocked recv.
+    auto connect_pair = [&listener]() -> std::pair<baas::BAASSocket_t, baas::BAASSocket_t> {
+        baas::BAASSocket_t cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        require_true(cli != INVALID_SOCKET, "failed to create scrcpy clipboard test client socket");
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(listener.port);
+        inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr);
+        require_true(
+                connect(cli, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != SOCKET_ERROR,
+                "failed to connect scrcpy clipboard test client socket"
+        );
+        baas::BAASSocket_t srv = listener.accept_one();
+        require_true(srv != INVALID_SOCKET, "failed to accept scrcpy clipboard test server socket");
+        return {cli, srv};
+    };
+
+    // 1. Fragmented multi-segment clipboard reply must reassemble exact payload.
+    {
+        auto [cli, srv] = connect_pair();
+        auto clip_client = baas::BAASScrcpyClient::create_for_socket(INVALID_SOCKET, cli, "test_clip_frag");
+        std::thread srv_thread([srv]() {
+            char req = 0;
+            if (recv(srv, &req, 1, 0) == 1) {
+                const unsigned char part1[3] = {0x00, 0x00, 0x00};
+                const unsigned char part2[7] = {0x00, 0x0B, 'h', 'e', 'l', 'l', 'o'};
+                const char part3[6] = {' ', 'w', 'o', 'r', 'l', 'd'};
+                send(srv, reinterpret_cast<const char*>(part1), sizeof(part1), 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                send(srv, reinterpret_cast<const char*>(part2), sizeof(part2), 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                send(srv, part3, sizeof(part3), 0);
+            }
+            baas::close_socket(srv);
+        });
+        const std::string text = clip_client->get_clipboard();
+        srv_thread.join();
+        clip_client->stop();
+        require_true(text == "hello world", "get_clipboard must reassemble fragmented TCP payload");
+    }
+
+    // 2. Oversized (>1 MiB) clipboard header must be rejected safely.
+    {
+        auto [cli, srv] = connect_pair();
+        auto clip_client = baas::BAASScrcpyClient::create_for_socket(INVALID_SOCKET, cli, "test_clip_cap");
+        std::thread srv_thread([srv]() {
+            char req = 0;
+            if (recv(srv, &req, 1, 0) == 1) {
+                const unsigned char huge_hdr[5] = {0x00, 0x01, 0x00, 0x00, 0x00}; // 16 MiB
+                send(srv, reinterpret_cast<const char*>(huge_hdr), sizeof(huge_hdr), 0);
+            }
+            baas::close_socket(srv);
+        });
+        const std::string text = clip_client->get_clipboard();
+        srv_thread.join();
+        clip_client->stop();
+        require_true(text.empty(), "get_clipboard must reject payload size > 1 MiB");
+    }
+
+    // 3. stop() must wake a blocked get_clipboard() promptly without deadlocking.
+    {
+        auto [cli, srv] = connect_pair();
+        auto clip_client = baas::BAASScrcpyClient::create_for_socket(INVALID_SOCKET, cli, "test_clip_stop");
+        std::atomic<bool> req_received{false};
+        std::thread srv_thread([srv, &req_received]() {
+            char req = 0;
+            if (recv(srv, &req, 1, 0) == 1) {
+                req_received.store(true, std::memory_order_release);
+            }
+            // Hold socket open until client shuts down so recv would block without stop().
+            char drain = 0;
+            (void)recv(srv, &drain, 1, 0);
+            baas::close_socket(srv);
+        });
+
+        std::promise<std::string> clip_promise;
+        auto clip_future = clip_promise.get_future();
+        std::thread caller([&]() {
+            clip_promise.set_value(clip_client->get_clipboard());
+        });
+
+        const auto wait_req_start = std::chrono::steady_clock::now();
+        while (!req_received.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() - wait_req_start < std::chrono::milliseconds(1000)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        const auto stop_begin = std::chrono::steady_clock::now();
+        clip_client->stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - stop_begin
+        ).count();
+        require_true(
+                clip_future.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready,
+                "get_clipboard must exit promptly when stop() is called"
+        );
+        require_true(clip_future.get().empty(), "Interrupted get_clipboard must return empty string");
+        require_true(
+                stop_ms < 800,
+                "BAASScrcpyClient::stop() deadlocked or stalled waiting on get_clipboard (ms=" +
+                        std::to_string(stop_ms) + ")"
+        );
+        caller.join();
+        srv_thread.join();
+    }
 }
 #endif
 
@@ -810,6 +967,42 @@ void test_adb_screenshot_png_preservation_and_configurable_port()
                 std::memcmp(decoded_crlf.data, expected.data, expected.total() * expected.elemSize()) == 0,
                 "Legacy PTY CRLF-normalized PNG must match original losslessly"
         );
+    }
+
+    // 1b. Corrupt/truncated PNG decoded into a non-empty recycled FramePool slot must return false
+    //     and clear dst so stale pixels are never published.
+    {
+        FramePool recycle_pool(2);
+        {
+            cv::Mat first_slot = recycle_pool.acquire_any();
+            require_true(
+                    baas::AdbScreenshot::decode_png_bytes(base_png, first_slot),
+                    "Initial decode into fresh slot must succeed"
+            );
+            (void)recycle_pool.publish(std::move(first_slot));
+        }
+        require_true(recycle_pool.idle_count() == 1, "First decoded slot must recycle into pool");
+
+        const std::vector<std::string> bad_payloads = {
+                base_png.substr(0, base_png.size() / 2),
+                std::string("screencap: error writing png"),
+                crlf_mangled.substr(0, crlf_mangled.size() / 2)
+        };
+        for (const auto& bad : bad_payloads) {
+            cv::Mat slot = recycle_pool.acquire_any();
+            if (slot.empty()) {
+                slot = expected.clone();
+            }
+            require_true(!slot.empty(), "Test precondition: slot must contain stale pixels before bad decode");
+            require_true(
+                    !baas::AdbScreenshot::decode_png_bytes(bad, slot),
+                    "decode_png_bytes must return false for corrupt/truncated PNG even on non-empty recycled slot"
+            );
+            require_true(
+                    slot.empty(),
+                    "decode_png_bytes must release dst on failure so stale pixels are never retained"
+            );
+        }
     }
 
     // 2. Spin up a loopback mock ADB server on an ephemeral (non-5037) port to verify:
@@ -1177,6 +1370,343 @@ void test_control_concurrency_and_nemu_bounds()
 #endif
 }
 
+class FailInitScreenshot final : public BaseScreenshot {
+public:
+    FailInitScreenshot()
+        : BaseScreenshot(nullptr)
+    {
+    }
+
+    void init() override
+    {
+        throw baas::RuntimeError("simulated screenshot init failure");
+    }
+
+    ScreenshotFrame capture(
+            FramePool&,
+            const std::shared_ptr<FramePool>&,
+            std::uint64_t
+    ) override
+    {
+        return ScreenshotFrame{};
+    }
+
+    void screenshot(cv::Mat&) override {}
+
+    void exit() override {}
+
+    bool is_lossy() override
+    {
+        return false;
+    }
+};
+
+class FailInitControl final : public BaseControl {
+public:
+    FailInitControl()
+        : BaseControl(nullptr)
+    {
+    }
+
+    void init() override
+    {
+        throw baas::RuntimeError("simulated control init failure");
+    }
+
+    void click(
+            int,
+            int
+    ) override
+    {
+    }
+
+    void long_click(
+            int,
+            int,
+            double
+    ) override
+    {
+    }
+
+    void swipe(
+            int,
+            int,
+            int,
+            int,
+            double
+    ) override
+    {
+    }
+
+    void exit() override {}
+};
+
+void test_control_screenshot_validation_and_adb_edge_cases()
+{
+    // 1. BAASControl invalid screen_ratio & duration rejection.
+    const std::vector<double> bad_ratios = {
+            0.0,
+            -1.0,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity()
+    };
+    for (double bad_ratio : bad_ratios) {
+        BackendCounters c;
+        bool threw = false;
+        try {
+            BAASControl bad(std::make_unique<FakeControl>(c), bad_ratio);
+            (void)bad;
+        } catch (const baas::ValueError&) {
+            threw = true;
+        }
+        require_true(threw, "BAASControl must reject non-finite or <= 0 screen_ratio");
+    }
+
+    {
+        BackendCounters c;
+        BAASControl ctrl(std::make_unique<FakeControl>(c), 1.0);
+        const std::vector<double> bad_durations = {
+                -0.1,
+                std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::infinity()
+        };
+        for (double bad_dur : bad_durations) {
+            bool long_threw = false;
+            try {
+                ctrl.long_click(10, 10, bad_dur, OFFSET_TYPE_NOCHANGE, 0);
+            } catch (const baas::ValueError&) {
+                long_threw = true;
+            }
+            require_true(long_threw, "BAASControl::long_click must reject invalid duration");
+
+            bool swipe_threw = false;
+            try {
+                ctrl.swipe(10, 10, 20, 20, bad_dur);
+            } catch (const baas::ValueError&) {
+                swipe_threw = true;
+            }
+            require_true(swipe_threw, "BAASControl::swipe must reject invalid duration");
+
+            bool multi_threw = false;
+            try {
+                ctrl.click(10, 10, 1, OFFSET_TYPE_NOCHANGE, 0, bad_dur, 0.0, 0.0);
+            } catch (const baas::ValueError&) {
+                multi_threw = true;
+            }
+            require_true(multi_threw, "BAASControl::click must reject invalid click_interval");
+        }
+
+        // Failed init() on set_backend() must roll back cleanly so subsequent calls do not dereference null.
+        bool init_threw = false;
+        try {
+            ctrl.set_backend(std::make_unique<FailInitControl>(), true);
+        } catch (const baas::RuntimeError&) {
+            init_threw = true;
+        }
+        require_true(init_threw, "BAASControl::set_backend must propagate init() error");
+        bool after_fail_threw = false;
+        try {
+            ctrl.click(10, 10, static_cast<std::uint8_t>(OFFSET_TYPE_NOCHANGE), 0);
+        } catch (const baas::RuntimeError&) {
+            after_fail_threw = true;
+        }
+        require_true(after_fail_threw, "BAASControl after failed init() must have cleared active backend");
+        BackendCounters recovered_c;
+        ctrl.set_backend(std::make_unique<FakeControl>(recovered_c), true);
+        ctrl.click(10, 10, static_cast<std::uint8_t>(OFFSET_TYPE_NOCHANGE), 0);
+        require_true(recovered_c.action_calls.load() == 1, "BAASControl must recover on subsequent set_backend()");
+    }
+
+    // 2. BAASScreenshot::set_interval noexcept & clamping + failed init() rollback.
+    {
+        BackendCounters c;
+        BAASScreenshot ss(std::make_unique<FakeScreenshot>(c, 64, 64), 0.25);
+        static_assert(noexcept(ss.set_interval(0.3)), "BAASScreenshot::set_interval must be noexcept");
+        require_true(ss.get_interval() == 250, "BAASScreenshot 0.25s interval must equal 250ms");
+
+        ss.set_interval(-0.5);
+        require_true(ss.get_interval() == 300, "Negative interval must fall back to 300ms");
+        ss.set_interval(std::numeric_limits<double>::quiet_NaN());
+        require_true(ss.get_interval() == 300, "NaN interval must fall back to 300ms");
+        ss.set_interval(std::numeric_limits<double>::infinity());
+        require_true(ss.get_interval() == 300, "+inf interval must fall back to 300ms");
+        ss.set_interval(1e20);
+        require_true(ss.get_interval() == 3600000, "Huge finite interval must clamp to 3600000ms");
+        ss.set_interval(0.0);
+        require_true(ss.get_interval() == 0, "Zero interval must remain 0ms");
+
+        bool shot_init_threw = false;
+        try {
+            ss.set_backend(std::make_unique<FailInitScreenshot>(), true);
+        } catch (const baas::RuntimeError&) {
+            shot_init_threw = true;
+        }
+        require_true(shot_init_threw, "BAASScreenshot::set_backend must propagate init() error");
+        bool cap_after_fail_threw = false;
+        try {
+            (void)ss.immediate_capture();
+        } catch (const baas::RuntimeError&) {
+            cap_after_fail_threw = true;
+        }
+        require_true(cap_after_fail_threw, "BAASScreenshot after failed init() must have cleared active backend");
+    }
+
+    // 3. BAASAdbBaseClient IPv6 [::1]:5037 & hostname parsing + invalid serial rejection.
+    {
+        baas::BAASAdbBaseClient ipv6_client("[::1]:5037");
+        require_true(
+                ipv6_client.getHost() == "::1" &&
+                ipv6_client.getPort() == "5037" &&
+                ipv6_client.getSerial() == "[::1]:5037",
+                "BAASAdbBaseClient must parse bracketed IPv6 [::1]:5037"
+        );
+        baas::BAASAdbBaseClient ipv6_parts("::1", "5037");
+        require_true(
+                ipv6_parts.getHost() == "::1" &&
+                ipv6_parts.getPort() == "5037" &&
+                ipv6_parts.getSerial() == "[::1]:5037",
+                "BAASAdbBaseClient(host, port) must format IPv6 serial with brackets"
+        );
+        baas::BAASAdbBaseClient host_client("adb.example.local:5037");
+        require_true(
+                host_client.getHost() == "adb.example.local" && host_client.getPort() == "5037",
+                "BAASAdbBaseClient must accept hostname:port"
+        );
+
+        const std::vector<std::string> bad_serials = {
+                "",
+                ":5037",
+                "127.0.0.1:",
+                "[::1]",
+                "[::1]:",
+                "[]:5037",
+                "::1:5037",
+                "127.0.0.1:70000"
+        };
+        for (const auto& s : bad_serials) {
+            bool threw = false;
+            try {
+                baas::BAASAdbBaseClient bad(s);
+                (void)bad;
+            } catch (const baas::ValueError&) {
+                threw = true;
+            }
+            require_true(threw, "BAASAdbBaseClient must reject invalid serial: " + s);
+        }
+    }
+
+    // 4. BAASAdbBaseDevice::getCommandResult() single-send & readUntilClose() timeout -> false.
+    {
+        LoopbackListener mock_adb;
+        auto read_pkt = [](baas::BAASSocket_t s, std::string& out) -> bool {
+            char hdr[4];
+            int got = 0;
+            while (got < 4) {
+                const int n = recv(s, hdr + got, 4 - got, 0);
+                if (n <= 0) {
+                    return false;
+                }
+                got += n;
+            }
+            const int len = baas::BAASStringUtil::hex2int(std::string(hdr, 4), 4);
+            out.assign(static_cast<std::size_t>(len), '\0');
+            int r = 0;
+            while (r < len) {
+                const int n = recv(s, out.data() + r, len - r, 0);
+                if (n <= 0) {
+                    return false;
+                }
+                r += n;
+            }
+            return true;
+        };
+
+        std::atomic<int> stray_bytes_seen{0};
+        std::atomic<bool> release_req2{false};
+        std::atomic<bool> release_req3{false};
+        std::thread srv([&]() {
+            // Request 1: getCommandResult("get-state") must NOT double-send command.
+            {
+                baas::BAASSocket_t cli = mock_adb.accept_one();
+                std::string cmd;
+                if (cli != INVALID_SOCKET && read_pkt(cli, cmd)) {
+                    if (cmd == "host-serial:emulator-5554:get-state") {
+                        const std::string reply = "OKAY0006device";
+                        send(cli, reply.data(), static_cast<int>(reply.size()), 0);
+                        char extra[64];
+                        const int extra_n = recv(cli, extra, sizeof(extra), 0);
+                        if (extra_n > 0) {
+                            stray_bytes_seen.fetch_add(extra_n);
+                        }
+                    }
+                }
+                baas::close_socket(cli);
+            }
+            // Request 2: shellBytes with 150ms timeout must return false when peer stalls after partial data.
+            {
+                baas::BAASSocket_t cli = mock_adb.accept_one();
+                std::string cmd;
+                if (cli != INVALID_SOCKET && read_pkt(cli, cmd)) {
+                    send(cli, "OKAY", 4, 0);
+                    std::string sub;
+                    if (read_pkt(cli, sub)) {
+                        send(cli, "OKAY", 4, 0);
+                        const char partial[] = "PARTIAL";
+                        send(cli, partial, sizeof(partial) - 1, 0);
+                        while (!release_req2.load(std::memory_order_acquire)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
+                }
+                baas::close_socket(cli);
+            }
+            // Request 3: raw BAASAdbConnection with sub-ms timeout (0.5ms -> clamped to >=1ms on Windows).
+            {
+                baas::BAASSocket_t cli = mock_adb.accept_one();
+                if (cli != INVALID_SOCKET) {
+                    while (!release_req3.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    baas::close_socket(cli);
+                }
+            }
+        });
+
+        baas::BAASAdbClient cli("127.0.0.1", std::to_string(mock_adb.port), 2000.0);
+        auto dev = cli.device("emulator-5554");
+        const std::string state = dev->getState(2000.0);
+        require_true(state == "device", "getState() must return 'device'");
+
+        std::string out_partial;
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool ok_150ms = dev->shellBytes("hang_150ms", out_partial, 150.0);
+        const auto dt1 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t1
+        ).count();
+        release_req2.store(true, std::memory_order_release);
+        require_true(!ok_150ms, "shellBytes/readUntilClose must return false on socket recv timeout");
+        require_true(dt1 < 1500, "shellBytes 150ms timeout took too long: " + std::to_string(dt1));
+
+        std::string out_subms;
+        baas::BAASAdbConnection subms_conn("127.0.0.1", std::to_string(mock_adb.port), 0.5);
+        const auto t2 = std::chrono::steady_clock::now();
+        const bool ok_subms = subms_conn.readUntilClose(out_subms);
+        const auto dt2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t2
+        ).count();
+        release_req3.store(true, std::memory_order_release);
+        require_true(!ok_subms, "readUntilClose with 0.5ms timeout must clamp to >=1ms and return false on timeout");
+        require_true(dt2 < 1500, "readUntilClose 0.5ms timeout must not turn into infinite wait");
+
+        srv.join();
+        require_true(
+                stray_bytes_seen.load() == 0,
+                "getCommandResult() double-sent command bytes (" + std::to_string(stray_bytes_seen.load()) + ")"
+        );
+    }
+}
+
 } // namespace
 
 int main()
@@ -1195,6 +1725,7 @@ int main()
     test_adb_screenshot_png_preservation_and_configurable_port();
     test_connection_attr_unicode_path_roundtrip();
     test_control_concurrency_and_nemu_bounds();
+    test_control_screenshot_validation_and_adb_edge_cases();
 
     std::cout << "DeviceLayerTest PASSED all checks." << std::endl;
     return 0;

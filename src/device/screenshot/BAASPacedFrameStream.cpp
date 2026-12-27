@@ -41,6 +41,7 @@ BAASPacedFrameStream::~BAASPacedFrameStream()
 
 void BAASPacedFrameStream::start()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (running_.load(std::memory_order_acquire)) {
         return;
     }
@@ -67,11 +68,22 @@ void BAASPacedFrameStream::start()
         running_.store(true, std::memory_order_release);
     }
 
-    worker_ = std::thread(&BAASPacedFrameStream::capture_loop, this);
+    try {
+        worker_ = std::thread(&BAASPacedFrameStream::capture_loop, this);
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_requested_.store(true, std::memory_order_release);
+            running_.store(false, std::memory_order_release);
+        }
+        cv_.notify_all();
+        throw;
+    }
 }
 
 void BAASPacedFrameStream::stop()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_requested_.store(true, std::memory_order_release);
@@ -185,13 +197,27 @@ void BAASPacedFrameStream::sleep_interruptible(
 
 void BAASPacedFrameStream::capture_loop()
 {
+    constexpr double kMinPeriodNs = 1.0;
+    constexpr double kMaxPeriodNs = 3600.0 * 1e9;
+    constexpr std::int64_t kMinPeriodNsInt = 1LL;
+    constexpr std::int64_t kMaxPeriodNsInt = 3600LL * 1000000000LL;
+
     BAASWaitTimer timer;
     const bool paced = std::isfinite(config_.target_fps) && config_.target_fps > 0.0;
-    const auto period_ns = paced
-            ? std::chrono::nanoseconds(
-                      (std::max)(1LL, static_cast<long long>(std::llround(1e9 / config_.target_fps)))
-              )
-            : std::chrono::nanoseconds(0);
+    std::chrono::nanoseconds period_ns(0);
+    if (paced) {
+        const double raw_period_ns = 1e9 / config_.target_fps;
+        if (!std::isfinite(raw_period_ns) || raw_period_ns >= kMaxPeriodNs) {
+            period_ns = std::chrono::nanoseconds(kMaxPeriodNsInt);
+        } else if (raw_period_ns <= kMinPeriodNs) {
+            period_ns = std::chrono::nanoseconds(kMinPeriodNsInt);
+        } else {
+            const auto rounded = static_cast<std::int64_t>(std::llround(raw_period_ns));
+            period_ns = std::chrono::nanoseconds(
+                    std::clamp<std::int64_t>(rounded, kMinPeriodNsInt, kMaxPeriodNsInt)
+            );
+        }
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     std::uint64_t slot = 0;
@@ -201,9 +227,19 @@ void BAASPacedFrameStream::capture_loop()
 
     try {
         while (!stop_requested_.load(std::memory_order_acquire)) {
-            const auto deadline = paced
-                    ? (t0 + std::chrono::nanoseconds(period_ns.count() * static_cast<long long>(slot)))
-                    : std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point deadline;
+            if (paced) {
+                const std::int64_t max_ns = (std::numeric_limits<std::int64_t>::max)() / 2;
+                const std::int64_t step = period_ns.count();
+                const std::uint64_t max_slots =
+                        (step > 0) ? static_cast<std::uint64_t>(max_ns / step) : 0ULL;
+                const std::int64_t offset_ns = (slot <= max_slots)
+                        ? (step * static_cast<std::int64_t>(slot))
+                        : max_ns;
+                deadline = t0 + std::chrono::nanoseconds(offset_ns);
+            } else {
+                deadline = std::chrono::steady_clock::now();
+            }
 
             if (paced && slot > 0) {
                 sleep_interruptible(deadline, timer);

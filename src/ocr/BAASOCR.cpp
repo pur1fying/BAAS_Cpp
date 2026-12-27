@@ -1,7 +1,5 @@
 #include "ocr/BAASOCR.h"
 
-#include "utils/BAASImageUtil.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -10,11 +8,13 @@
 #include <mutex>
 #include <utility>
 
+#include "BAASExceptions.h"
 #include "BAASGlobals.h"
 #include "config/BAASOcrRuntimeSettings.h"
 #include "config/BAASStaticConfig.h"
 #include "log/BAASModuleLogger.h"
 #include "ocr/OcrUtils.h"
+#include "utils/BAASImageUtil.h"
 #include "utils/BAASStringUtil.h"
 
 BAAS_NAMESPACE_BEGIN
@@ -75,6 +75,32 @@ void BAASOCR::set_runtime_settings(const BAASOcrRuntimeSettings& settings)
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     runtime_settings_ = settings;
+}
+
+BAASOcrInitDefaults BAASOCR::resolved_init_defaults_locked() const
+{
+    BAASOcrInitDefaults defaults;
+    if (runtime_settings_.has_value()) {
+        if (runtime_settings_->loaded_from_file) {
+            defaults.gpu_id = runtime_settings_->gpu_id;
+            defaults.num_thread = runtime_settings_->num_thread;
+            defaults.enable_cpu_memory_arena = runtime_settings_->enable_cpu_memory_arena;
+        }
+        return defaults;
+    }
+    const BAASOcrRuntimeSettings loaded = BAASOcrRuntimeSettings::load_or_default(runtime_paths());
+    if (loaded.loaded_from_file) {
+        defaults.gpu_id = loaded.gpu_id;
+        defaults.num_thread = loaded.num_thread;
+        defaults.enable_cpu_memory_arena = loaded.enable_cpu_memory_arena;
+    }
+    return defaults;
+}
+
+BAASOcrInitDefaults BAASOCR::resolved_init_defaults() const
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return resolved_init_defaults_locked();
 }
 
 void BAASOCR::update_valid_languages()
@@ -249,29 +275,15 @@ std::vector<int> BAASOCR::init(
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (!gpu_id.has_value() || !num_thread.has_value() || !enable_cpu_memory_arena.has_value()) {
-        int default_gpu = -1;
-        int default_threads = 6;
-        bool default_arena = true;
-        if (runtime_settings_.has_value()) {
-            default_gpu = runtime_settings_->gpu_id;
-            default_threads = runtime_settings_->num_thread;
-            default_arena = runtime_settings_->enable_cpu_memory_arena;
-        } else {
-            const BAASOcrRuntimeSettings loaded = BAASOcrRuntimeSettings::load_or_default(runtime_paths());
-            if (loaded.loaded_from_file) {
-                default_gpu = loaded.gpu_id;
-                default_threads = loaded.num_thread;
-                default_arena = loaded.enable_cpu_memory_arena;
-            }
-        }
+        const BAASOcrInitDefaults defaults = resolved_init_defaults_locked();
         if (!gpu_id.has_value()) {
-            gpu_id = default_gpu;
+            gpu_id = defaults.gpu_id;
         }
         if (!num_thread.has_value()) {
-            num_thread = default_threads;
+            num_thread = defaults.num_thread;
         }
         if (!enable_cpu_memory_arena.has_value()) {
-            enable_cpu_memory_arena = default_arena;
+            enable_cpu_memory_arena = defaults.enable_cpu_memory_arena;
         }
     }
 
@@ -383,7 +395,7 @@ void BAASOCR::get_text_boxes(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     res->second->get_text_boxes(img, result);
 }
@@ -399,7 +411,7 @@ void BAASOCR::ocr(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);
@@ -433,7 +445,7 @@ void BAASOCR::ocr_for_single_line(
     auto res = ocr_map_.find(language);
     if (res == ocr_map_.end()) {
         BAAS_LOG_ERROR(kLog, "ocr.not_inited", "lang", language);
-        return;
+        throw RuntimeError("OCR language not initialized: " + language);
     }
     std::vector<std::string> unique_candidates;
     string_unique_utf8_characters(candidates, unique_candidates);

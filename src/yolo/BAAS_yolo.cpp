@@ -62,6 +62,52 @@ YoloThreadScratch& thread_scratch() noexcept
     return scratch;
 }
 
+std::vector<std::string> parse_yaml_classes(const std::filesystem::path& yaml_file)
+{
+    std::ifstream file(yaml_file);
+    if (!file.is_open()) {
+        throw PathError("Yolo Config File Not Found: " + BAASTextUtil::path_to_utf8(yaml_file));
+    }
+
+    std::string line;
+    std::vector<std::string> lines;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(line);
+    }
+
+    std::size_t start = 0;
+    std::size_t end = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find("names:") != std::string::npos) {
+            start = i + 1;
+        } else if (start > 0 && lines[i].find(':') == std::string::npos) {
+            end = i;
+            break;
+        }
+        if (i == lines.size() - 1) {
+            end = lines.size();
+        }
+    }
+
+    std::vector<std::string> names;
+    for (std::size_t i = start; i < end; ++i) {
+        std::stringstream ss(lines[i]);
+        std::string name;
+        std::getline(ss, name, ':');
+        std::getline(ss, name);
+        if (!name.empty() && name.front() == ' ') {
+            name.erase(0, 1);
+        }
+        if (!name.empty()) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
 } // namespace
 
 void fill_yolo_blob(const cv::Mat& rgb, std::vector<float>& blob)
@@ -151,22 +197,9 @@ void BAAS_Yolo_v8::init_model(
             throw ValueError("YOLO thresholds must be finite values in [0, 1].");
         }
 
-        rect_confidence_threshold = d.rect_threshold;
-        iou_threshold = d.iou_threshold;
-        img_size = d.img_size;
-        inputNodeDims = {1, 3, img_size.first, img_size.second};
-        tensor_size = 3ULL * static_cast<std::size_t>(pixel_count);
-
-        type = d.modelType;
-        model_path = d.model_path;
-        yaml_path = d.yaml_path;
-
-        if (!model_classes.empty()) {
-            classes = model_classes;
-        } else {
-            _init_yaml();
-        }
-        if (classes.empty()) {
+        std::vector<std::string> candidate_classes =
+                !model_classes.empty() ? model_classes : parse_yaml_classes(d.yaml_path);
+        if (candidate_classes.empty()) {
             throw ValueError("YOLO model classes must not be empty.");
         }
 
@@ -175,32 +208,56 @@ void BAAS_Yolo_v8::init_model(
         ort_cfg.num_thread = (std::max)(1, d.num_thread);
         ort_cfg.enable_cpu_memory_arena = d.enable_cpu_memory_arena;
         ort_cfg.component_tag = "YOLO";
-        runner_.load_session(model_path, ort_cfg);
 
-        if (runner_.input_count() < 1 || runner_.output_count() < 1) {
-            runner_.reset();
-            throw RuntimeError("YOLO ONNX model must expose at least one input and one output.");
+        OrtSessionRunner candidate_runner;
+        candidate_runner.load_session(d.model_path, ort_cfg);
+
+        if (d.modelType == YOLO_DETECT_V8_HALF && candidate_runner.degraded_to_cpu()) {
+            throw RuntimeError("Fp16 model must use GPU Infer (CUDA unavailable).");
         }
-        const auto model_in_shape = runner_.input_shape(0);
-        if (model_in_shape.size() == 4) {
-            if (model_in_shape[1] > 0 && model_in_shape[1] != 3) {
-                runner_.reset();
-                throw RuntimeError("YOLO ONNX model input channel dimension must be 3.");
-            }
-            if ((model_in_shape[2] > 0 && model_in_shape[2] != img_size.first) ||
-                (model_in_shape[3] > 0 && model_in_shape[3] != img_size.second)) {
-                runner_.reset();
-                throw RuntimeError("YOLO ONNX model input dimensions do not match configured img_size.");
-            }
+        if (candidate_runner.input_count() != 1 || candidate_runner.output_count() < 1) {
+            throw RuntimeError("YOLO ONNX model must expose exactly one input and at least one output.");
         }
-        const auto model_out_shape = runner_.output_shape(0);
+        const auto expected_elem_type = d.modelType == YOLO_DETECT_V8_HALF
+                ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        const auto actual_elem_type = candidate_runner.input_element_type(0);
+        if (actual_elem_type != expected_elem_type) {
+            throw RuntimeError("YOLO ONNX model input tensor element type does not match configured modelType.");
+        }
+        const auto model_in_shape = candidate_runner.input_shape(0);
+        if (model_in_shape.size() != 4) {
+            throw RuntimeError("YOLO ONNX model input tensor must have rank 4 [N, C, H, W].");
+        }
+        if (model_in_shape[0] > 0 && model_in_shape[0] != 1) {
+            throw RuntimeError("YOLO ONNX model input batch dimension must be 1.");
+        }
+        if (model_in_shape[1] > 0 && model_in_shape[1] != 3) {
+            throw RuntimeError("YOLO ONNX model input channel dimension must be 3.");
+        }
+        if ((model_in_shape[2] > 0 && model_in_shape[2] != d.img_size.first) ||
+            (model_in_shape[3] > 0 && model_in_shape[3] != d.img_size.second)) {
+            throw RuntimeError("YOLO ONNX model input dimensions do not match configured img_size.");
+        }
+        const auto model_out_shape = candidate_runner.output_shape(0);
         if (model_out_shape.size() == 3 && model_out_shape[1] > 0) {
             if (model_out_shape[1] <= 4 ||
-                static_cast<std::size_t>(model_out_shape[1] - 4) != classes.size()) {
-                runner_.reset();
+                static_cast<std::size_t>(model_out_shape[1] - 4) != candidate_classes.size()) {
                 throw RuntimeError("YOLO ONNX model class count does not match configured classes.");
             }
         }
+
+        // Atomic commit: preserve prior state intact if any validation or load step fails.
+        runner_ = std::move(candidate_runner);
+        classes = std::move(candidate_classes);
+        model_path = d.model_path;
+        yaml_path = d.yaml_path;
+        type = d.modelType;
+        img_size = d.img_size;
+        inputNodeDims = {1, 3, d.img_size.first, d.img_size.second};
+        tensor_size = 3ULL * static_cast<std::size_t>(pixel_count);
+        rect_confidence_threshold = d.rect_threshold;
+        iou_threshold = d.iou_threshold;
     } catch (const BAASException& e) {
         BAAS_LOG_ERROR(kLog, "yolo.init_failed", "error", e.what());
         throw RuntimeError(std::string("Failed to Init YOLO Model: ") + e.what());
@@ -336,52 +393,6 @@ void BAAS_Yolo_v8::_tensor_process(
     Out.time_info.post_t = t_end - Out.time_info.post_t;
 }
 
-void BAAS_Yolo_v8::_init_yaml()
-{
-    std::ifstream file(yaml_path);
-    if (!file.is_open()) {
-        throw PathError("Yolo Config File Not Found: " + BAASTextUtil::path_to_utf8(yaml_path));
-    }
-
-    std::string line;
-    std::vector<std::string> lines;
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        lines.push_back(line);
-    }
-
-    std::size_t start = 0;
-    std::size_t end = 0;
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (lines[i].find("names:") != std::string::npos) {
-            start = i + 1;
-        } else if (start > 0 && lines[i].find(':') == std::string::npos) {
-            end = i;
-            break;
-        }
-        if (i == lines.size() - 1) {
-            end = lines.size();
-        }
-    }
-
-    std::vector<std::string> names;
-    for (std::size_t i = start; i < end; ++i) {
-        std::stringstream ss(lines[i]);
-        std::string name;
-        std::getline(ss, name, ':');
-        std::getline(ss, name);
-        if (!name.empty() && name.front() == ' ') {
-            name.erase(0, 1);
-        }
-        if (!name.empty()) {
-            names.push_back(name);
-        }
-    }
-    classes = std::move(names);
-}
-
 void decode_yolo_output(
         const cv::Mat& output,
         std::size_t class_count,
@@ -414,16 +425,23 @@ void decode_yolo_output(
         output.convertTo(rows, CV_32F);
     }
 
-    // Scan contiguous class rows. Strict comparison preserves the first class on ties.
+    // Scan contiguous class rows. Strict comparison preserves the first class on ties
+    // while excluding non-finite (+Inf / NaN) confidence scores.
     cv::Mat scores(1, rows.cols, CV_32F, cv::Scalar(confidence_threshold));
     cv::Mat classes(1, rows.cols, CV_32S, cv::Scalar(-1));
     cv::Mat better;
+    cv::Mat finite_mask;
+    const float pos_inf = std::numeric_limits<float>::infinity();
     for (int row = 4; row < rows.rows; ++row) {
         const cv::Mat values = rows.row(row);
         cv::compare(values, scores, better, cv::CMP_GT);
         if (cv::hasNonZero(better)) {
-            values.copyTo(scores, better);
-            classes.setTo(row - 4, better);
+            cv::compare(values, pos_inf, finite_mask, cv::CMP_LT);
+            cv::bitwise_and(better, finite_mask, better);
+            if (cv::hasNonZero(better)) {
+                values.copyTo(scores, better);
+                classes.setTo(row - 4, better);
+            }
         }
     }
 
@@ -433,17 +451,40 @@ void decode_yolo_output(
     const auto* ys = rows.ptr<float>(1);
     const auto* widths = rows.ptr<float>(2);
     const auto* heights = rows.ptr<float>(3);
+    // Keep coordinates and derived x+w / y+h well inside signed int32_t bounds (2^28 = INT_MAX/8 + 0.125).
+    constexpr float kMaxCoord = 268435456.0f;
     std::map<int, NmsGroup> groups;
     for (int i = 0; i < rows.cols; ++i) {
         const int id = ids[i];
-        if (id < 0) {
+        if (id < 0 || !std::isfinite(best[i])) {
+            continue;
+        }
+        if (!std::isfinite(xs[i]) || !std::isfinite(ys[i]) ||
+            !std::isfinite(widths[i]) || !std::isfinite(heights[i]) ||
+            widths[i] <= 0.0f || heights[i] <= 0.0f) {
+            continue;
+        }
+        const float left_f = (xs[i] - 0.5f * widths[i]) * scale;
+        const float top_f = (ys[i] - 0.5f * heights[i]) * scale;
+        const float width_f = widths[i] * scale;
+        const float height_f = heights[i] * scale;
+        if (!std::isfinite(left_f) || !std::isfinite(top_f) ||
+            !std::isfinite(width_f) || !std::isfinite(height_f) ||
+            std::abs(left_f) > kMaxCoord || std::abs(top_f) > kMaxCoord ||
+            width_f <= 0.0f || width_f > kMaxCoord ||
+            height_f <= 0.0f || height_f > kMaxCoord) {
+            continue;
+        }
+        const int box_w = static_cast<int>(width_f);
+        const int box_h = static_cast<int>(height_f);
+        if (box_w <= 0 || box_h <= 0) {
             continue;
         }
         const cv::Rect box(
-                static_cast<int>((xs[i] - 0.5f * widths[i]) * scale),
-                static_cast<int>((ys[i] - 0.5f * heights[i]) * scale),
-                static_cast<int>(widths[i] * scale),
-                static_cast<int>(heights[i] * scale)
+                static_cast<int>(left_f),
+                static_cast<int>(top_f),
+                box_w,
+                box_h
         );
         if (mode == NO_NMS) {
             results.push_back({id, best[i], box});

@@ -21,6 +21,20 @@ namespace {
 
 const auto kLog = baas_get_logger("util.image");
 
+constexpr int kMaxResizeDim = 32768;
+constexpr std::uint64_t kMaxResizeBytes = 512ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] unsigned char clamp_to_u8(double value) noexcept
+{
+    if (!std::isfinite(value) || value <= 0.0) {
+        return 0;
+    }
+    if (value >= 255.0) {
+        return 255;
+    }
+    return static_cast<unsigned char>(value);
+}
+
 [[nodiscard]] bool scale_point_safe(
         const BAASPoint& position,
         double ratio,
@@ -94,8 +108,8 @@ cv::Mat BAASImageUtil::crop(
         int y2
 )
 {
-    if (src.empty()) {
-        throw ValueError("Invalid Crop Image Region: source image is empty.");
+    if (src.empty() || src.dims != 2) {
+        throw ValueError("Invalid Crop Image Region: source image must be a non-empty 2D Mat.");
     }
     if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2 || x2 > src.cols || y2 > src.rows) {
         throw ValueError(
@@ -114,10 +128,31 @@ void BAASImageUtil::resize(
         int height
 )
 {
-    if (src.empty() || width <= 0 || height <= 0) {
-        throw ValueError("Invalid resize parameters: source must be non-empty and target size positive.");
+    if (src.empty() || src.dims != 2 || width <= 0 || height <= 0) {
+        throw ValueError("Invalid resize parameters: source must be a non-empty 2D Mat and target size positive.");
     }
-    cv::resize(src, dst, cv::Size(width, height), 0, 0, cv::INTER_CUBIC);
+    const int depth = src.depth();
+    if (depth != CV_8U && depth != CV_16U && depth != CV_16S && depth != CV_32F && depth != CV_64F) {
+        throw ValueError("Invalid resize source depth: unsupported cv::Mat depth.");
+    }
+    if (width > kMaxResizeDim || height > kMaxResizeDim) {
+        throw ValueError(
+                "Invalid resize target dimensions (" + std::to_string(width) + "x" +
+                std::to_string(height) + "): exceeds maximum dimension limit."
+        );
+    }
+    const std::uint64_t out_bytes =
+            static_cast<std::uint64_t>(width) *
+            static_cast<std::uint64_t>(height) *
+            static_cast<std::uint64_t>(src.elemSize());
+    if (out_bytes == 0 || out_bytes > kMaxResizeBytes) {
+        throw ValueError("Invalid resize target size: output allocation exceeds safety limit.");
+    }
+    try {
+        cv::resize(src, dst, cv::Size(width, height), 0, 0, cv::INTER_CUBIC);
+    } catch (const cv::Exception& ex) {
+        throw ValueError(std::string("Image resize failed: ") + ex.what());
+    }
 }
 
 void BAASImageUtil::filter_rgb(
@@ -126,7 +161,7 @@ void BAASImageUtil::filter_rgb(
         const cv::Scalar& max_scalar
 )
 {
-    if (src.empty()) {
+    if (src.empty() || src.dims != 2) {
         return;
     }
     cv::Mat mask;
@@ -135,7 +170,19 @@ void BAASImageUtil::filter_rgb(
     cv::Scalar max_bgr = max_scalar;
     std::swap(min_bgr[0], min_bgr[2]);
     std::swap(max_bgr[0], max_bgr[2]);
-    cv::inRange(src, min_bgr, max_bgr, mask);
+    if (src.channels() == 4) {
+        if (src.depth() == CV_8U) {
+            min_bgr[3] = 0.0;
+            max_bgr[3] = 255.0;
+            cv::inRange(src, min_bgr, max_bgr, mask);
+        } else {
+            cv::Mat bgr;
+            cv::cvtColor(src, bgr, cv::COLOR_BGRA2BGR);
+            cv::inRange(bgr, min_bgr, max_bgr, mask);
+        }
+    } else {
+        cv::inRange(src, min_bgr, max_bgr, mask);
+    }
     src.copyTo(output, mask);
     src = output;
 }
@@ -261,7 +308,7 @@ bool BAASImageUtil::judge_rgb_range(
         const cv::Vec3b& max
 )
 {
-    if (target.empty() || target.type() != CV_8UC3) {
+    if (target.empty() || target.dims != 2 || target.type() != CV_8UC3) {
         return false;
     }
     if (position.x < 0 || position.y < 0 ||
@@ -302,7 +349,7 @@ bool BAASImageUtil::judge_rgb_range(
         int aroundRange
 )
 {
-    if (target.empty() || target.type() != CV_8UC3) {
+    if (target.empty() || target.dims != 2 || target.type() != CV_8UC3) {
         return false;
     }
     if (!checkAround) {
@@ -330,14 +377,28 @@ bool BAASImageUtil::judge_rgb_range(
         return false;
     }
 
-    for (std::int64_t x = x_min; x <= x_max; ++x) {
-        for (std::int64_t y = y_min; y <= y_max; ++y) {
-            if (judge_rgb_range(
-                        target,
-                        BAASPoint{static_cast<int>(x), static_cast<int>(y)},
-                        min,
-                        max
-                )) {
+    // Hoist RGB->BGR bounds once and scan row-major via contiguous row pointers.
+    const unsigned char min_b = min[2];
+    const unsigned char max_b = max[2];
+    const unsigned char min_g = min[1];
+    const unsigned char max_g = max[1];
+    const unsigned char min_r = min[0];
+    const unsigned char max_r = max[0];
+    if (min_b > max_b || min_g > max_g || min_r > max_r) {
+        return false;
+    }
+
+    const int y_begin = static_cast<int>(y_min);
+    const int y_end = static_cast<int>(y_max);
+    const int x_begin = static_cast<int>(x_min);
+    const int x_end = static_cast<int>(x_max);
+    for (int y = y_begin; y <= y_end; ++y) {
+        const auto* row = target.ptr<cv::Vec3b>(y);
+        for (int x = x_begin; x <= x_end; ++x) {
+            const cv::Vec3b& pixel = row[x];
+            if (pixel[0] >= min_b && pixel[0] <= max_b &&
+                pixel[1] >= min_g && pixel[1] <= max_g &&
+                pixel[2] >= min_r && pixel[2] <= max_r) {
                 return true;
             }
         }
@@ -376,12 +437,28 @@ cv::Vec3b BAASImageUtil::get_region_mean_rgb(
         const cv::Rect& region
 )
 {
+    if (target.empty() || target.dims != 2) {
+        throw ValueError("Invalid Crop Image Region: source image must be a non-empty 2D Mat.");
+    }
+    const std::int64_t x1 = static_cast<std::int64_t>(region.x);
+    const std::int64_t y1 = static_cast<std::int64_t>(region.y);
+    const std::int64_t x2 = x1 + static_cast<std::int64_t>(region.width);
+    const std::int64_t y2 = y1 + static_cast<std::int64_t>(region.height);
+    if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2 ||
+        x2 > static_cast<std::int64_t>(target.cols) ||
+        y2 > static_cast<std::int64_t>(target.rows)) {
+        throw ValueError(
+                "Invalid Crop Image Region (" + std::to_string(x1) + ", " + std::to_string(y1) +
+                ", " + std::to_string(x2) + ", " + std::to_string(y2) +
+                ") for image size " + std::to_string(target.cols) + "x" + std::to_string(target.rows)
+        );
+    }
     const cv::Mat roi = crop(
             target,
-            region.x,
-            region.y,
-            region.x + region.width,
-            region.y + region.height
+            static_cast<int>(x1),
+            static_cast<int>(y1),
+            static_cast<int>(x2),
+            static_cast<int>(y2)
     );
     return get_mean_rgb(roi);
 }
@@ -412,9 +489,29 @@ cv::Vec3b BAASImageUtil::calc_abs_diff(
     return diff;
 }
 
+cv::Vec3b BAASImageUtil::get_mean_rgb(const cv::Mat& target)
+{
+    if (target.empty() || target.dims != 2) {
+        return cv::Vec3b{0, 0, 0};
+    }
+    const cv::Scalar m = cv::mean(target);
+    if (target.channels() == 1) {
+        const unsigned char v = clamp_to_u8(m[0]);
+        return cv::Vec3b{v, v, v};
+    }
+    if (target.channels() < 3) {
+        return cv::Vec3b{0, 0, 0};
+    }
+    return cv::Vec3b{
+            clamp_to_u8(m[2]),
+            clamp_to_u8(m[1]),
+            clamp_to_u8(m[0])
+    };
+}
+
 cv::Vec3b BAASImageUtil::get_region_not_black_mean_rgb(const cv::Mat& target)
 {
-    if (target.empty() || target.channels() < 3) {
+    if (target.empty() || target.dims != 2 || target.channels() < 3) {
         return cv::Vec3b{0, 0, 0};
     }
     std::vector<cv::Mat> channels(static_cast<std::size_t>(target.channels()));
@@ -430,9 +527,9 @@ cv::Vec3b BAASImageUtil::get_region_not_black_mean_rgb(const cv::Mat& target)
         }
     }
     return cv::Vec3b{
-            static_cast<unsigned char>(sum[2]),
-            static_cast<unsigned char>(sum[1]),
-            static_cast<unsigned char>(sum[0])
+            clamp_to_u8(sum[2]),
+            clamp_to_u8(sum[1]),
+            clamp_to_u8(sum[0])
     };
 }
 
@@ -441,11 +538,21 @@ void BAASImageUtil::gen_not_black_region_mask(
         cv::Mat& mask
 )
 {
-    if (src.empty()) {
+    if (src.empty() || src.dims != 2) {
         mask.release();
         return;
     }
-    cv::inRange(src, cv::Scalar(0, 0, 0), cv::Scalar(0, 0, 0), mask);
+    if (src.channels() == 4) {
+        if (src.depth() == CV_8U) {
+            cv::inRange(src, cv::Scalar(0, 0, 0, 0), cv::Scalar(0, 0, 0, 255), mask);
+        } else {
+            cv::Mat bgr;
+            cv::cvtColor(src, bgr, cv::COLOR_BGRA2BGR);
+            cv::inRange(bgr, cv::Scalar(0, 0, 0), cv::Scalar(0, 0, 0), mask);
+        }
+    } else {
+        cv::inRange(src, cv::Scalar(0, 0, 0), cv::Scalar(0, 0, 0), mask);
+    }
     cv::bitwise_not(mask, mask);
 }
 

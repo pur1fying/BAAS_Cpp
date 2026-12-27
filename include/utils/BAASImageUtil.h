@@ -145,18 +145,7 @@ public:
             const cv::Vec3b& b
     );
 
-    inline static cv::Vec3b get_mean_rgb(const cv::Mat& target)
-    {
-        if (target.empty()) {
-            return cv::Vec3b{0, 0, 0};
-        }
-        const cv::Scalar m = cv::mean(target);
-        return cv::Vec3b{
-                static_cast<unsigned char>(m[2]),
-                static_cast<unsigned char>(m[1]),
-                static_cast<unsigned char>(m[0])
-        };
-    }
+    static cv::Vec3b get_mean_rgb(const cv::Mat& target);
 };
 
 BAAS_NAMESPACE_END

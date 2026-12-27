@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
+#include <iterator>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -29,12 +31,39 @@ using Json = nlohmann::json;
 constexpr std::size_t capacity = 512 * 1024;
 constexpr int kDefaultRetryAfterMs = 100;
 constexpr int kMinRetryAfterMs = 10;
+constexpr int kReleaseTimeoutMs = 150;
 const httplib::Headers inference_headers{{"X-BAAS-Priority", "high"}};
 
-void set_client_read_timeout_ms(httplib::Client& client, int timeout_ms)
+void set_client_timeouts_ms(
+        httplib::Client& client,
+        int read_timeout_ms,
+        int max_connect_ms = 1000,
+        int max_write_ms = 2000
+)
 {
-    const int clamped = (std::max)(timeout_ms, 50);
-    client.set_read_timeout(clamped / 1000, (clamped % 1000) * 1000);
+    const int read_ms = (std::max)(read_timeout_ms, 50);
+    const int connect_ms = (std::min)(read_ms, max_connect_ms);
+    const int write_ms = (std::min)(read_ms, max_write_ms);
+    client.set_connection_timeout(connect_ms / 1000, (connect_ms % 1000) * 1000);
+    client.set_read_timeout(read_ms / 1000, (read_ms % 1000) * 1000);
+    client.set_write_timeout(write_ms / 1000, (write_ms % 1000) * 1000);
+}
+
+bool try_release_remote_slot(
+        httplib::Client& client,
+        const std::string& slot_name,
+        int timeout_ms
+) noexcept
+{
+    try {
+        const Json data = {{"name", slot_name}};
+        set_client_timeouts_ms(client, timeout_ms, timeout_ms, timeout_ms);
+        const auto res = client.Post("/release_shared_memory", data.dump(), "application/json");
+        // HTTP 200 means released; HTTP 400 means the mapping is already gone on the server.
+        return res && (res->status == 200 || res->status == 400);
+    } catch (...) {
+        return false;
+    }
 }
 
 int parse_retry_after_ms(const std::string& body, int max_retry_after_ms) noexcept
@@ -95,6 +124,28 @@ Json read_response(const httplib::Result& result)
     return Json::parse(result->body);
 }
 
+template <typename RequestFn>
+httplib::Result send_with_503_backoff(
+        bool& retire_slot,
+        const RemoteOcrClientOptions& options,
+        RequestFn&& send_request
+)
+{
+    for (int attempt = 0; ; ++attempt) {
+        auto response = send_request();
+        if (!response) {
+            retire_slot = true;
+            check_response(response, "Remote OCR request failed");
+        }
+        if (response->status == 503 && attempt < options.max_503_retries) {
+            const int delay_ms = parse_retry_after_ms(response->body, options.max_retry_after_ms);
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            continue;
+        }
+        return response;
+    }
+}
+
 } // namespace
 
 struct RemoteOcrClient::Slot {
@@ -102,15 +153,13 @@ struct RemoteOcrClient::Slot {
             const std::string& url,
             const std::string& token,
             const std::string& owner,
-            std::size_t sequence
+            std::size_t sequence,
+            int open_read_timeout_ms
     )
         : client(url),
           name(build_slot_name(owner, sequence))
     {
-        client.set_connection_timeout(1, 0);
-        // Slot setup may queue behind a cold model load. Only inference uses the high-priority lane.
-        client.set_read_timeout(8, 0);
-        client.set_write_timeout(2, 0);
+        set_client_timeouts_ms(client, open_read_timeout_ms);
         client.set_keep_alive(true);
         client.set_follow_location(false);
         client.set_default_headers({
@@ -136,21 +185,25 @@ struct RemoteOcrClient::Slot {
         }
     }
 
+    bool release_remote_best_effort(int timeout_ms = kReleaseTimeoutMs) noexcept
+    {
+        if (block) {
+            block->safe_release();
+        }
+        if (!created) {
+            return true;
+        }
+        created = false;
+        return try_release_remote_slot(client, name, timeout_ms);
+    }
+
     ~Slot()
     {
         if (block) {
             block->safe_release();
         }
         if (created) {
-            try {
-                const Json data = {{"name", name}};
-                client.set_connection_timeout(0, 200000);
-                client.set_read_timeout(0, 200000);
-                client.set_write_timeout(0, 200000);
-                client.Post("/release_shared_memory", data.dump(), "application/json");
-            } catch (...) {
-                // A disconnected server releases its own mappings on shutdown.
-            }
+            (void)release_remote_best_effort(kReleaseTimeoutMs);
         }
     }
 
@@ -161,7 +214,7 @@ struct RemoteOcrClient::Slot {
 };
 
 struct RemoteOcrClient::Lease {
-    explicit Lease(RemoteOcrClient& owner_pool)
+    Lease(RemoteOcrClient& owner_pool, int open_read_timeout_ms)
         : pool(owner_pool)
     {
         std::size_t seq_to_open = 0;
@@ -169,12 +222,18 @@ struct RemoteOcrClient::Lease {
         {
             std::unique_lock<std::mutex> lock(pool.mutex_);
             const auto find_idle = [&]() -> std::size_t {
+                std::size_t empty_idle = pool.slots_.size();
                 for (std::size_t i = 0; i < pool.slots_.size(); ++i) {
                     if (!pool.busy_[i]) {
-                        return i;
+                        if (pool.slots_[i] != nullptr) {
+                            return i;
+                        }
+                        if (empty_idle == pool.slots_.size()) {
+                            empty_idle = i;
+                        }
                     }
                 }
-                return pool.slots_.size();
+                return empty_idle;
             };
             if (!pool.available_.wait_for(lock, std::chrono::milliseconds(500), [&]() {
                     return find_idle() < pool.slots_.size();
@@ -191,7 +250,7 @@ struct RemoteOcrClient::Lease {
 
         if (need_replacement) {
             try {
-                auto replacement = pool.allocate_slot(seq_to_open);
+                auto replacement = pool.allocate_slot(seq_to_open, open_read_timeout_ms);
                 std::lock_guard<std::mutex> lock(pool.mutex_);
                 pool.slots_[slot_index] = std::move(replacement);
             } catch (...) {
@@ -201,54 +260,118 @@ struct RemoteOcrClient::Lease {
                 throw;
             }
         }
+    }
 
-        slot = pool.slots_[slot_index].get();
+    [[nodiscard]] Slot& slot() const noexcept
+    {
+        return *pool.slots_[slot_index];
     }
 
     ~Lease()
     {
         std::unique_ptr<Slot> stale_slot;
-        std::size_t replacement_seq = 0;
         {
             std::lock_guard<std::mutex> lock(pool.mutex_);
             if (retire_slot) {
                 stale_slot = std::move(pool.slots_[slot_index]);
                 pool.retired_slot_count_.fetch_add(1, std::memory_order_relaxed);
-                replacement_seq = pool.next_slot_seq_++;
-            } else {
-                pool.busy_[slot_index] = false;
-                pool.available_.notify_one();
-                return;
             }
-        }
-
-        // Destroy the retired slot outside the pool lock, then eagerly allocate a fresh slot.
-        stale_slot.reset();
-        std::unique_ptr<Slot> replacement;
-        try {
-            replacement = pool.allocate_slot(replacement_seq);
-        } catch (...) {
-            // Leave the slot empty so a subsequent request allocates a fresh slot once recovered.
-        }
-        {
-            std::lock_guard<std::mutex> lock(pool.mutex_);
-            pool.slots_[slot_index] = std::move(replacement);
+            // Release busy immediately; replacement happens lazily on the next Lease().
             pool.busy_[slot_index] = false;
             pool.available_.notify_one();
+        }
+
+        if (stale_slot) {
+            const std::string stale_name = stale_slot->name;
+            const bool released = stale_slot->release_remote_best_effort(kReleaseTimeoutMs);
+            stale_slot.reset();
+            if (!released) {
+                pool.record_unreleased_slot(stale_name);
+            }
         }
     }
 
     RemoteOcrClient& pool;
     std::size_t slot_index = 0;
-    Slot* slot = nullptr;
     bool retire_slot = false;
 };
 
-std::unique_ptr<RemoteOcrClient::Slot> RemoteOcrClient::allocate_slot(std::size_t sequence)
+std::unique_ptr<RemoteOcrClient::Slot> RemoteOcrClient::allocate_slot(
+        std::size_t sequence,
+        int open_read_timeout_ms
+)
 {
-    auto slot = std::make_unique<Slot>(url_, token_, client_id_, sequence);
-    slot->open();
+    auto slot = std::make_unique<Slot>(url_, token_, client_id_, sequence, open_read_timeout_ms);
+    if (pending_release_count_.load(std::memory_order_acquire) > 0) {
+        drain_pending_releases(*slot, (std::min)(open_read_timeout_ms, kReleaseTimeoutMs));
+        set_client_timeouts_ms(slot->client, open_read_timeout_ms);
+    }
+    try {
+        slot->open();
+    } catch (...) {
+        if (slot->created) {
+            const std::string failed_name = slot->name;
+            const bool released = slot->release_remote_best_effort(kReleaseTimeoutMs);
+            if (!released) {
+                record_unreleased_slot(failed_name);
+            }
+        }
+        throw;
+    }
     return slot;
+}
+
+void RemoteOcrClient::record_unreleased_slot(std::string slot_name)
+{
+    if (slot_name.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (std::find(pending_release_slots_.begin(), pending_release_slots_.end(), slot_name) ==
+        pending_release_slots_.end()) {
+        pending_release_slots_.push_back(std::move(slot_name));
+        pending_release_count_.store(pending_release_slots_.size(), std::memory_order_release);
+    }
+}
+
+void RemoteOcrClient::drain_pending_releases(Slot& slot, int timeout_ms) noexcept
+{
+    std::vector<std::string> to_release;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_release_slots_.empty()) {
+            pending_release_count_.store(0, std::memory_order_release);
+            return;
+        }
+        to_release.swap(pending_release_slots_);
+        pending_release_count_.store(0, std::memory_order_release);
+    }
+
+    std::vector<std::string> remaining;
+    for (std::size_t i = 0; i < to_release.size(); ++i) {
+        if (!try_release_remote_slot(slot.client, to_release[i], timeout_ms)) {
+            remaining.insert(
+                    remaining.end(),
+                    std::make_move_iterator(to_release.begin() + static_cast<std::ptrdiff_t>(i)),
+                    std::make_move_iterator(to_release.end())
+            );
+            break;
+        }
+    }
+
+    if (!remaining.empty()) {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& name : remaining) {
+                if (std::find(pending_release_slots_.begin(), pending_release_slots_.end(), name) ==
+                    pending_release_slots_.end()) {
+                    pending_release_slots_.push_back(std::move(name));
+                }
+            }
+            pending_release_count_.store(pending_release_slots_.size(), std::memory_order_release);
+        } catch (...) {
+        }
+    }
 }
 
 RemoteOcrClient::RemoteOcrClient(
@@ -276,7 +399,13 @@ RemoteOcrClient::RemoteOcrClient(
         throw std::invalid_argument("Invalid OCR port");
     }
     for (std::size_t i = 0; i < slots_.size(); ++i) {
-        slots_[i] = std::make_unique<Slot>(url_, token_, client_id_, next_slot_seq_++);
+        slots_[i] = std::make_unique<Slot>(
+                url_,
+                token_,
+                client_id_,
+                next_slot_seq_++,
+                options_.init_read_timeout_ms
+        );
         if (i == 0) {
             const auto health = read_response(slots_[i]->client.Get("/health"));
             if (!expected.is_null()) {
@@ -300,7 +429,51 @@ RemoteOcrClient::RemoteOcrClient(
     }
 }
 
-RemoteOcrClient::~RemoteOcrClient() = default;
+RemoteOcrClient::~RemoteOcrClient()
+{
+    std::array<std::unique_ptr<Slot>, 4> owned_slots;
+    std::vector<std::string> pending;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        owned_slots = std::move(slots_);
+        pending.swap(pending_release_slots_);
+        pending_release_count_.store(0, std::memory_order_release);
+    }
+
+    bool server_reachable = true;
+    for (auto& slot : owned_slots) {
+        if (!slot) {
+            continue;
+        }
+        if (slot->block) {
+            slot->block->safe_release();
+        }
+        if (slot->created) {
+            if (server_reachable) {
+                server_reachable = slot->release_remote_best_effort(kReleaseTimeoutMs);
+            } else {
+                slot->created = false;
+            }
+        }
+        slot.reset();
+    }
+
+    if (server_reachable && !pending.empty()) {
+        try {
+            httplib::Client cleanup_client(url_);
+            cleanup_client.set_default_headers({
+                {"Authorization", "Bearer " + token_},
+                {"X-BAAS-Client", client_id_}
+            });
+            for (const auto& name : pending) {
+                if (!try_release_remote_slot(cleanup_client, name, kReleaseTimeoutMs)) {
+                    break;
+                }
+            }
+        } catch (...) {
+        }
+    }
+}
 
 std::vector<std::string> RemoteOcrClient::active_slot_names() const
 {
@@ -320,27 +493,27 @@ std::size_t RemoteOcrClient::retired_slot_count() const noexcept
     return retired_slot_count_.load(std::memory_order_relaxed);
 }
 
+std::size_t RemoteOcrClient::pending_release_count() const noexcept
+{
+    return pending_release_count_.load(std::memory_order_acquire);
+}
+
 void RemoteOcrClient::init_languages(const std::vector<std::string>& languages)
 {
-    Lease lease(*this);
+    Lease lease(*this, options_.init_read_timeout_ms);
+    auto& slot = lease.slot();
     const Json data = {{"language", languages}};
-    set_client_read_timeout_ms(lease.slot->client, options_.init_read_timeout_ms);
-    for (int attempt = 0; ; ++attempt) {
-        const auto response = lease.slot->client.Post("/init_model", data.dump(), "application/json");
-        if (!response) {
-            lease.retire_slot = true;
-            check_response(response, "Remote OCR request failed");
-        }
-        if (response->status == 503 && attempt < options_.max_503_retries) {
-            const int delay_ms = parse_retry_after_ms(response->body, options_.max_retry_after_ms);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-            continue;
-        }
-        const auto codes = read_response(response).at("ret").get<std::vector<int>>();
-        if (codes.size() != languages.size() || std::find(codes.begin(), codes.end(), 0) != codes.end()) {
-            throw std::runtime_error("Remote OCR initialization failed");
-        }
-        return;
+    const std::string payload = data.dump();
+    set_client_timeouts_ms(slot.client, options_.init_read_timeout_ms);
+    const auto response = send_with_503_backoff(lease.retire_slot, options_, [&]() {
+        return slot.client.Post("/init_model", payload, "application/json");
+    });
+    const auto codes = read_response(response).at("ret").get<std::vector<int>>();
+    if (pending_release_count_.load(std::memory_order_acquire) > 0) {
+        drain_pending_releases(slot, kReleaseTimeoutMs);
+    }
+    if (codes.size() != languages.size() || std::find(codes.begin(), codes.end(), 0) != codes.end()) {
+        throw std::runtime_error("Remote OCR initialization failed");
     }
 }
 
@@ -354,10 +527,11 @@ Json RemoteOcrClient::infer(
     if (image.empty() || image.type() != CV_8UC3) {
         throw std::invalid_argument("Expected a non-empty BGR image");
     }
-    Lease lease(*this);
-    auto& slot = *lease.slot;
-    set_client_read_timeout_ms(slot.client, options_.infer_read_timeout_ms);
+    Lease lease(*this, options_.infer_read_timeout_ms);
+    auto& slot = lease.slot();
+    set_client_timeouts_ms(slot.client, options_.infer_read_timeout_ms);
     Json data = {{"language", language}, {"candidates", candidates}, {"pri", 9}};
+    Json parsed;
     if (image.total() > capacity / 3) {
         std::vector<unsigned char> png;
         if (!cv::imencode(".png", image, png)) {
@@ -368,42 +542,28 @@ Json RemoteOcrClient::infer(
             {"data", data.dump(), "", "application/json"},
             {"image", std::string(png.begin(), png.end()), "image.png", "image/png"}
         };
-        for (int attempt = 0; ; ++attempt) {
-            const auto response = slot.client.Post(route, inference_headers, files);
-            if (!response) {
-                lease.retire_slot = true;
-                check_response(response, "Remote OCR request failed");
-            }
-            if (response->status == 503 && attempt < options_.max_503_retries) {
-                const int delay_ms = parse_retry_after_ms(response->body, options_.max_retry_after_ms);
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-                continue;
-            }
-            return read_response(response);
-        }
+        const auto response = send_with_503_backoff(lease.retire_slot, options_, [&]() {
+            return slot.client.Post(route, inference_headers, files);
+        });
+        parsed = read_response(response);
+    } else {
+        cv::Mat compact(image.rows, image.cols, CV_8UC3, slot.block->get_data());
+        image.copyTo(compact);
+        data["image"] = {
+            {"pass_method", 0},
+            {"resolution", {image.cols, image.rows}},
+            {"shared_memory_name", slot.name}
+        };
+        const std::string payload = data.dump();
+        const auto response = send_with_503_backoff(lease.retire_slot, options_, [&]() {
+            return slot.client.Post(route, inference_headers, payload, "application/json");
+        });
+        parsed = read_response(response);
     }
-
-    cv::Mat compact(image.rows, image.cols, CV_8UC3, slot.block->get_data());
-    image.copyTo(compact);
-    data["image"] = {
-        {"pass_method", 0},
-        {"resolution", {image.cols, image.rows}},
-        {"shared_memory_name", slot.name}
-    };
-    const std::string payload = data.dump();
-    for (int attempt = 0; ; ++attempt) {
-        const auto response = slot.client.Post(route, inference_headers, payload, "application/json");
-        if (!response) {
-            lease.retire_slot = true;
-            check_response(response, "Remote OCR request failed");
-        }
-        if (response->status == 503 && attempt < options_.max_503_retries) {
-            const int delay_ms = parse_retry_after_ms(response->body, options_.max_retry_after_ms);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-            continue;
-        }
-        return read_response(response);
+    if (pending_release_count_.load(std::memory_order_acquire) > 0) {
+        drain_pending_releases(slot, kReleaseTimeoutMs);
     }
+    return parsed;
 }
 
 TextLine RemoteOcrClient::ocr_for_single_line(

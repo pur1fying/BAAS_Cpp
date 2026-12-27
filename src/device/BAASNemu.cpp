@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <new>
 #include <thread>
 
@@ -267,8 +268,14 @@ void BAASNemu::ensure_pixel_capacity_locked(
     if (width <= 0 || height <= 0) {
         throw NemuIpcError("Invalid Nemu resolution: " + std::to_string(width) + "x" + std::to_string(height));
     }
-    const std::size_t required =
-            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4ULL;
+    constexpr std::uint64_t kMaxRgbaPixels =
+            static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) / 4ULL;
+    const std::uint64_t pixel_count =
+            static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    if (pixel_count > kMaxRgbaPixels) {
+        throw NemuIpcError("Nemu resolution exceeds RGBA buffer size limit");
+    }
+    const std::size_t required = static_cast<std::size_t>(pixel_count * 4ULL);
     pixels_->resize(required);
 }
 
@@ -416,8 +423,14 @@ void BAASNemu::screenshot_into(cv::Mat& dst_bgr)
         throw NemuIpcError("Nemu capture display failed");
     }
 
-    const std::size_t required_bytes =
-            static_cast<std::size_t>(cap_w) * static_cast<std::size_t>(cap_h) * 4ULL;
+    constexpr std::uint64_t kMaxRgbaPixels =
+            static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) / 4ULL;
+    const std::uint64_t initial_pixels =
+            static_cast<std::uint64_t>(cap_w) * static_cast<std::uint64_t>(cap_h);
+    if (initial_pixels > kMaxRgbaPixels) {
+        throw NemuIpcError("Nemu capture display returned oversized dimensions");
+    }
+    const std::size_t required_bytes = static_cast<std::size_t>(initial_pixels * 4ULL);
     if (required_bytes > pixels_->size()) {
         resolution = {cap_w, cap_h};
         ensure_pixel_capacity_locked(cap_w, cap_h);
@@ -431,6 +444,16 @@ void BAASNemu::screenshot_into(cv::Mat& dst_bgr)
             ) != 0) {
             throw NemuIpcError("Nemu capture display failed after buffer resize");
         }
+        if (cap_w <= 0 || cap_h <= 0) {
+            throw NemuIpcError("Nemu capture display returned invalid dimensions after buffer resize");
+        }
+        const std::uint64_t retry_pixels =
+                static_cast<std::uint64_t>(cap_w) * static_cast<std::uint64_t>(cap_h);
+        if (retry_pixels > kMaxRgbaPixels ||
+            static_cast<std::size_t>(retry_pixels * 4ULL) > pixels_->size()) {
+            throw NemuIpcError("Nemu capture display exceeded allocated pixel buffer after resize");
+        }
+        resolution = {cap_w, cap_h};
     } else if (cap_w != resolution.first || cap_h != resolution.second) {
         resolution = {cap_w, cap_h};
     }
@@ -494,13 +517,37 @@ void BAASNemu::long_click(
         double duration
 )
 {
+    struct TouchUpGuard {
+        const BAASNemu* owner = nullptr;
+        bool active = false;
+
+        ~TouchUpGuard() noexcept
+        {
+            if (active && owner != nullptr) {
+                try {
+                    owner->up_locked();
+                } catch (...) {
+                }
+            }
+        }
+    };
+
+    constexpr double kMaxHoldDurationSec = 600.0;
+    std::chrono::nanoseconds wait_ns(0);
+    if (std::isfinite(duration) && duration > 0.0) {
+        const double clamped_sec = (std::min)(duration, kMaxHoldDurationSec);
+        wait_ns = std::chrono::nanoseconds(static_cast<long long>(std::llround(clamped_sec * 1e9)));
+    }
+
     BAASWaitTimer timer;
     std::lock_guard<std::mutex> lock(ipc_mtx_);
+    TouchUpGuard touch_guard{this, false};
     down_locked(x, y);
-    if (duration > 0.0) {
-        const auto wait_ns = std::chrono::nanoseconds(static_cast<long long>(duration * 1e9));
+    touch_guard.active = true;
+    if (wait_ns.count() > 0) {
         timer.wait_until(std::chrono::steady_clock::now() + wait_ns);
     }
+    touch_guard.active = false;
     up_locked();
 }
 
@@ -521,6 +568,21 @@ void BAASNemu::swipe(
         double step_duration
 )
 {
+    struct TouchUpGuard {
+        const BAASNemu* owner = nullptr;
+        bool active = false;
+
+        ~TouchUpGuard() noexcept
+        {
+            if (active && owner != nullptr) {
+                try {
+                    owner->up_locked();
+                } catch (...) {
+                }
+            }
+        }
+    };
+
     const int clamped_step_len = (std::max)(1, step_len);
     const int dis_sq = squared_distance(start_x, start_y, end_x, end_y);
     const int step_num = (dis_sq < clamped_step_len * clamped_step_len)
@@ -529,14 +591,19 @@ void BAASNemu::swipe(
                     std::sqrt(static_cast<double>(dis_sq)) / static_cast<double>(clamped_step_len))));
     const double dx = static_cast<double>(end_x - start_x) / static_cast<double>(step_num);
     const double dy = static_cast<double>(end_y - start_y) / static_cast<double>(step_num);
-    const auto step_ns = step_duration > 0.0
-            ? std::chrono::nanoseconds(static_cast<long long>(step_duration * 1e9))
-            : std::chrono::nanoseconds(0);
+    constexpr double kMaxStepDurationSec = 60.0;
+    std::chrono::nanoseconds step_ns(0);
+    if (std::isfinite(step_duration) && step_duration > 0.0) {
+        const double clamped_sec = (std::min)(step_duration, kMaxStepDurationSec);
+        step_ns = std::chrono::nanoseconds(static_cast<long long>(std::llround(clamped_sec * 1e9)));
+    }
 
     BAASWaitTimer timer;
     std::lock_guard<std::mutex> lock(ipc_mtx_);
     auto next_deadline = std::chrono::steady_clock::now();
+    TouchUpGuard touch_guard{this, false};
     down_locked(start_x, start_y);
+    touch_guard.active = true;
     for (int i = 1; i <= step_num; ++i) {
         if (step_ns.count() > 0) {
             next_deadline += step_ns;
@@ -550,6 +617,7 @@ void BAASNemu::swipe(
                 : (start_y + static_cast<int>(std::lround(static_cast<double>(i) * dy)));
         down_locked(px, py);
     }
+    touch_guard.active = false;
     up_locked();
 }
 

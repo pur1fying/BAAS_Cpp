@@ -1,10 +1,11 @@
 #include "ocr/OcrUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
-#include <numeric>
+#include <cstddef>
 
-#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
@@ -173,6 +174,9 @@ cv::Mat getRotateCropImage(
 
 namespace {
 
+constexpr float kMaxUnClipCoord = 1.0e6f;
+constexpr double kMaxUnClipDistance = 1.0e6;
+
 bool cv_point_x_less(
         const cv::Point2f& a,
         const cv::Point2f& b
@@ -181,29 +185,33 @@ bool cv_point_x_less(
     return a.x < b.x;
 }
 
-float get_contour_offset_distance(
+double get_contour_offset_distance(
         const std::vector<cv::Point2f>& box,
         float unClipRatio
 )
 {
     const std::size_t size = box.size();
-    if (size < 3) {
-        return 0.0f;
+    if (size < 3 || !std::isfinite(unClipRatio)) {
+        return 0.0;
     }
-    float area = 0.0f;
-    float dist = 0.0f;
+    double area = 0.0;
+    double dist = 0.0;
     for (std::size_t i = 0; i < size; ++i) {
         const std::size_t next = (i + 1) % size;
-        area += box[i].x * box[next].y - box[i].y * box[next].x;
-        const float dx = box[i].x - box[next].x;
-        const float dy = box[i].y - box[next].y;
+        const double x1 = static_cast<double>(box[i].x);
+        const double y1 = static_cast<double>(box[i].y);
+        const double x2 = static_cast<double>(box[next].x);
+        const double y2 = static_cast<double>(box[next].y);
+        area += x1 * y2 - y1 * x2;
+        const double dx = x1 - x2;
+        const double dy = y1 - y2;
         dist += std::sqrt(dx * dx + dy * dy);
     }
-    area = std::fabs(area * 0.5f);
-    if (dist <= 0.0f) {
-        return 0.0f;
+    area = std::fabs(area * 0.5);
+    if (!std::isfinite(area) || !std::isfinite(dist) || dist <= 0.0) {
+        return 0.0;
     }
-    return area * unClipRatio / dist;
+    return (area * static_cast<double>(unClipRatio)) / dist;
 }
 
 } // namespace
@@ -280,25 +288,37 @@ cv::RotatedRect unClip(
         float unClipRatio
 )
 {
-    if (box.size() < 3) {
-        return cv::RotatedRect(cv::Point2f(0.0f, 0.0f), cv::Size2f(1.0f, 1.0f), 0.0f);
+    if (box.size() < 3 || !std::isfinite(unClipRatio)) {
+        return cv::RotatedRect{};
     }
-
-    const float distance = get_contour_offset_distance(box, unClipRatio);
-
-    ClipperLib::ClipperOffset offset;
-    ClipperLib::Path p;
-    p.reserve(box.size());
     for (const auto& pt : box) {
-        p.emplace_back(
-                static_cast<ClipperLib::cInt>(pt.x),
-                static_cast<ClipperLib::cInt>(pt.y)
-        );
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) ||
+            std::fabs(pt.x) > kMaxUnClipCoord || std::fabs(pt.y) > kMaxUnClipCoord) {
+            return cv::RotatedRect{};
+        }
     }
-    offset.AddPath(p, ClipperLib::jtRound, ClipperLib::etClosedPolygon);
+
+    const double distance = get_contour_offset_distance(box, unClipRatio);
+    if (!std::isfinite(distance) || std::fabs(distance) > kMaxUnClipDistance) {
+        return cv::RotatedRect{};
+    }
 
     ClipperLib::Paths soln;
-    offset.Execute(soln, static_cast<double>(distance));
+    try {
+        ClipperLib::ClipperOffset offset;
+        ClipperLib::Path p;
+        p.reserve(box.size());
+        for (const auto& pt : box) {
+            p.emplace_back(
+                    static_cast<ClipperLib::cInt>(pt.x),
+                    static_cast<ClipperLib::cInt>(pt.y)
+            );
+        }
+        offset.AddPath(p, ClipperLib::jtRound, ClipperLib::etClosedPolygon);
+        offset.Execute(soln, distance);
+    } catch (const ClipperLib::clipperException&) {
+        return cv::RotatedRect{};
+    }
 
     std::size_t total_points = 0;
     for (const auto& path : soln) {
@@ -313,7 +333,7 @@ cv::RotatedRect unClip(
     }
 
     if (points.empty()) {
-        return cv::RotatedRect(cv::Point2f(0.0f, 0.0f), cv::Size2f(1.0f, 1.0f), 0.0f);
+        return cv::RotatedRect{};
     }
     return cv::minAreaRect(points);
 }

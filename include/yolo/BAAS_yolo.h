@@ -73,8 +73,6 @@ public:
     }
 
 private:
-    void _init_yaml();
-
     template <typename Scalar>
     void _tensor_process(
             std::vector<Scalar>& blob,

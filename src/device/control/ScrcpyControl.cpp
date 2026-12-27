@@ -1,6 +1,8 @@
 #include "device/control/ScrcpyControl.h"
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <thread>
 
 #include "BAASExceptions.h"
@@ -32,7 +34,9 @@ void ScrcpyControl::init()
         BAAS_LOG_INFO(kLog, "control.scrcpy.already_running");
     } else {
         BAAS_LOG_INFO(kLog, "control.scrcpy.starting");
-        client->start();
+        if (!client->start()) {
+            throw ScrcpyError("Failed to start Scrcpy client for control.");
+        }
     }
 }
 
@@ -58,6 +62,9 @@ void ScrcpyControl::swipe(
         double duration
 )
 {
+    if (!std::isfinite(duration) || duration < 0.0) {
+        throw ValueError("ScrcpyControl swipe duration must be finite and >= 0.");
+    }
     std::lock_guard<std::mutex> lock(control_mtx);
     if (!client) {
         throw ScrcpyError("ScrcpyControl has no client instance.");
@@ -81,13 +88,22 @@ void ScrcpyControl::long_click(
         double duration
 )
 {
+    if (!std::isfinite(duration) || duration < 0.0) {
+        throw ValueError("ScrcpyControl long_click duration must be finite and >= 0.");
+    }
+    const double duration_ms = duration * 1000.0;
+    const double max_ms = static_cast<double>((std::numeric_limits<int>::max)());
+    if (!std::isfinite(duration_ms) || duration_ms > max_ms) {
+        throw ValueError("ScrcpyControl long_click duration overflows millisecond range.");
+    }
     std::lock_guard<std::mutex> lock(control_mtx);
     if (!client) {
         throw ScrcpyError("ScrcpyControl has no client instance.");
     }
     client->touch(x, y);
-    if (duration > 0.0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(duration * 1000.0)));
+    const int hold_ms = static_cast<int>(duration_ms);
+    if (hold_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
     }
     client->touch(x, y, ScrcpyConst::ACTION_UP);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

@@ -170,6 +170,8 @@ public:
     );
 
 private:
+    void load_shared_locked();
+
     static int load_from_json_root(
             const std::string& key_prefix,
             const std::string& log_scope,

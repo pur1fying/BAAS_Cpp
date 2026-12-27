@@ -29,6 +29,9 @@ BAAS_NAMESPACE_BEGIN
 #ifdef _WIN32
 static std::wstring mapping_name(const std::string& value)
 {
+    if (value.find('\0') != std::string::npos) {
+        throw Shared_Memory_Error("Shared memory name must not contain embedded NUL characters.");
+    }
     std::u16string utf16;
     const BAASUtfValidationResult conv = BAASTextUtil::utf8_to_utf16le(value, utf16);
     if (!conv.ok) {
@@ -154,6 +157,9 @@ bool ShmMappingHandle::valid() const noexcept
 #ifdef _WIN32
 void ShmMappingHandle::set_handle(void* handle) noexcept
 {
+    if (handle == h_map_file_) {
+        return;
+    }
     if (mapped_view_ != nullptr) {
         UnmapViewOfFile(mapped_view_);
         mapped_view_ = nullptr;
@@ -166,6 +172,9 @@ void ShmMappingHandle::set_handle(void* handle) noexcept
 
 void ShmMappingHandle::set_view(void* view) noexcept
 {
+    if (view == mapped_view_) {
+        return;
+    }
     if (mapped_view_ != nullptr) {
         UnmapViewOfFile(mapped_view_);
     }
@@ -174,6 +183,9 @@ void ShmMappingHandle::set_view(void* view) noexcept
 #elif UNIX_LIKE_PLATFORM
 void ShmMappingHandle::set_fd(int fd) noexcept
 {
+    if (fd == shm_fd_) {
+        return;
+    }
     if (shm_fd_ >= 0) {
         close(shm_fd_);
     }
@@ -185,6 +197,9 @@ void ShmMappingHandle::set_mapping(
         std::size_t length
 ) noexcept
 {
+    if (addr == mapped_addr_ && length == mapped_size_) {
+        return;
+    }
     if (mapped_addr_ != nullptr && mapped_addr_ != MAP_FAILED && mapped_size_ > 0) {
         munmap(mapped_addr_, mapped_size_);
     }
@@ -205,6 +220,9 @@ shm_core::shm_core(
 {
     if (name.empty()) {
         throw Shared_Memory_Error("Shared memory name must not be empty.");
+    }
+    if (name.find('\0') != std::string::npos) {
+        throw Shared_Memory_Error("Shared memory name must not contain embedded NUL characters.");
     }
     this->shm_name = name;
 
@@ -292,7 +310,12 @@ shm_core::shm_core(
         mapping_.set_fd(fd);
         this->created_by_self = false;
         try {
-            this->size = query_shm_size(fd);
+            std::size_t existing_size = query_shm_size(fd);
+            for (int wait_step = 0; existing_size == 0 && wait_step < 16; ++wait_step) {
+                std::this_thread::yield();
+                existing_size = query_shm_size(fd);
+            }
+            this->size = existing_size;
         } catch (...) {
             safe_release();
             throw;
@@ -540,12 +563,16 @@ int Shared_Memory::set_shared_memory_data(
         std::size_t offset
 ) noexcept
 {
-    std::lock_guard<std::mutex> lock(shm_map_mutex);
-    auto it = shm_map.find(name);
-    if (it == shm_map.end() || it->second == nullptr) {
-        return 1;
+    std::shared_ptr<Shared_Memory> entry;
+    {
+        std::lock_guard<std::mutex> lock(shm_map_mutex);
+        auto it = shm_map.find(name);
+        if (it == shm_map.end() || it->second == nullptr) {
+            return 1;
+        }
+        entry = it->second;
     }
-    return it->second->put_data(data, size, offset);
+    return entry->put_data(data, size, offset);
 }
 
 int Shared_Memory::get_shared_memory_data(
@@ -555,12 +582,16 @@ int Shared_Memory::get_shared_memory_data(
         std::size_t offset
 ) noexcept
 {
-    std::lock_guard<std::mutex> lock(shm_map_mutex);
-    auto it = shm_map.find(name);
-    if (it == shm_map.end() || it->second == nullptr) {
-        return 1;
+    std::shared_ptr<Shared_Memory> entry;
+    {
+        std::lock_guard<std::mutex> lock(shm_map_mutex);
+        auto it = shm_map.find(name);
+        if (it == shm_map.end() || it->second == nullptr) {
+            return 1;
+        }
+        entry = it->second;
     }
-    if (offset > it->second->shm.size || size > it->second->shm.size - offset) {
+    if (offset > entry->shm.size || size > entry->shm.size - offset) {
         return -2;
     }
     if (size == 0) {
@@ -569,7 +600,7 @@ int Shared_Memory::get_shared_memory_data(
     if (put_data_ptr == nullptr) {
         return -1;
     }
-    unsigned char* src = it->second->shm.get_data();
+    unsigned char* src = entry->shm.get_data();
     if (src == nullptr) {
         return -1;
     }

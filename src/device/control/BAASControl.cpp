@@ -1,6 +1,7 @@
 #include "device/control/BAASControl.h"
 
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <utility>
 
@@ -22,6 +23,51 @@ BAAS_NAMESPACE_BEGIN
 namespace {
 
 const auto kLog = baas_get_logger("device.control");
+
+void validate_screen_ratio(double screen_ratio)
+{
+    if (!std::isfinite(screen_ratio) || screen_ratio <= 0.0) {
+        throw ValueError("BAASControl screen_ratio must be finite and > 0.");
+    }
+}
+
+void validate_non_negative_duration(
+        double seconds,
+        const char* field_name
+)
+{
+    if (!std::isfinite(seconds) || seconds < 0.0) {
+        throw ValueError(std::string("BAASControl ") + field_name + " must be finite and >= 0.");
+    }
+}
+
+[[nodiscard]] int scale_coord_checked(
+        int coord,
+        double ratio
+)
+{
+    const double scaled = static_cast<double>(coord) * ratio;
+    const double min_i = static_cast<double>((std::numeric_limits<int>::min)());
+    const double max_i = static_cast<double>((std::numeric_limits<int>::max)());
+    if (!std::isfinite(scaled) || scaled < min_i || scaled > max_i) {
+        throw ValueError("Scaled control coordinate overflows 32-bit int range.");
+    }
+    return static_cast<int>(scaled);
+}
+
+[[nodiscard]] int seconds_to_ms_checked(
+        double seconds,
+        const char* field_name
+)
+{
+    validate_non_negative_duration(seconds, field_name);
+    const double ms = seconds * 1000.0;
+    const double max_ms = static_cast<double>((std::numeric_limits<int>::max)());
+    if (!std::isfinite(ms) || ms > max_ms) {
+        throw ValueError(std::string("BAASControl ") + field_name + " overflows millisecond range.");
+    }
+    return static_cast<int>(ms);
+}
 
 } // namespace
 
@@ -48,6 +94,7 @@ BAASControl::BAASControl(
     if (connection == nullptr) {
         throw ValueError("BAASControl received null BAASConnection pointer.");
     }
+    validate_screen_ratio(screen_ratio);
     BAAS_LOG_DEBUG(kLog, "control.available_methods", "count", available_methods.size());
     set_control_method(method);
 }
@@ -58,6 +105,7 @@ BAASControl::BAASControl(
 )
     : ratio(screen_ratio)
 {
+    validate_screen_ratio(screen_ratio);
     set_backend(std::move(custom_backend), false);
 }
 
@@ -78,8 +126,15 @@ void BAASControl::init_locked()
     if (control == nullptr) {
         throw RuntimeError("BAASControl has no active control backend.");
     }
-    control->init();
-    exited_ = false;
+    try {
+        control->init();
+        exited_ = false;
+    } catch (...) {
+        control.reset();
+        control_method.clear();
+        exited_ = true;
+        throw;
+    }
 }
 
 void BAASControl::exit_locked()
@@ -117,8 +172,8 @@ void BAASControl::click(
         throw RuntimeError("BAASControl has no active control backend.");
     }
     set_x_y_offset(x, y, type, offset);
-    x = static_cast<int>(static_cast<double>(x) * ratio);
-    y = static_cast<int>(static_cast<double>(y) * ratio);
+    x = scale_coord_checked(x, ratio);
+    y = scale_coord_checked(y, ratio);
     gen_click_log(x, y, 1, description);
     control->click(x, y);
 }
@@ -153,20 +208,23 @@ void BAASControl::click(
     if (control == nullptr) {
         throw RuntimeError("BAASControl has no active control backend.");
     }
+    const int pre_wait_ms = seconds_to_ms_checked(pre_wait, "pre_wait");
+    const int itv = seconds_to_ms_checked(click_interval, "click_interval");
+    const int post_wait_ms = seconds_to_ms_checked(post_wait, "post_wait");
+
     gen_click_log(x, y, count, description);
 
     if (offset > 0) {
         set_x_y_offset(x, y, type, offset);
     }
 
-    x = static_cast<int>(static_cast<double>(x) * ratio);
-    y = static_cast<int>(static_cast<double>(y) * ratio);
+    x = scale_coord_checked(x, ratio);
+    y = scale_coord_checked(y, ratio);
 
-    if (pre_wait > 0.0) {
-        BAASChronoUtil::sleepMS(static_cast<int>(pre_wait * 1000.0));
+    if (pre_wait_ms > 0) {
+        BAASChronoUtil::sleepMS(pre_wait_ms);
     }
 
-    const int itv = static_cast<int>(click_interval * 1000.0);
     for (int i = 0; i < count; ++i) {
         control->click(x, y);
         if (i < count - 1 && itv > 0) {
@@ -174,8 +232,8 @@ void BAASControl::click(
         }
     }
 
-    if (post_wait > 0.0) {
-        BAASChronoUtil::sleepMS(static_cast<int>(post_wait * 1000.0));
+    if (post_wait_ms > 0) {
+        BAASChronoUtil::sleepMS(post_wait_ms);
     }
 }
 
@@ -197,13 +255,14 @@ void BAASControl::long_click(
         int offset
 )
 {
+    validate_non_negative_duration(duration, "duration");
     std::lock_guard<std::mutex> lock(action_mutex_);
     if (control == nullptr) {
         throw RuntimeError("BAASControl has no active control backend.");
     }
     set_x_y_offset(x, y, type, offset);
-    x = static_cast<int>(static_cast<double>(x) * ratio);
-    y = static_cast<int>(static_cast<double>(y) * ratio);
+    x = scale_coord_checked(x, ratio);
+    y = scale_coord_checked(y, ratio);
     BAAS_LOG_INFO(kLog, "control.long_click", "x", x, "y", y, "duration_sec", duration);
     control->long_click(x, y, duration);
 }
@@ -225,15 +284,16 @@ void BAASControl::swipe(
         double duration
 )
 {
+    validate_non_negative_duration(duration, "duration");
     std::lock_guard<std::mutex> lock(action_mutex_);
     if (control == nullptr) {
         throw RuntimeError("BAASControl has no active control backend.");
     }
     gen_swipe_log(x1, y1, x2, y2, duration);
-    x1 = static_cast<int>(static_cast<double>(x1) * ratio);
-    y1 = static_cast<int>(static_cast<double>(y1) * ratio);
-    x2 = static_cast<int>(static_cast<double>(x2) * ratio);
-    y2 = static_cast<int>(static_cast<double>(y2) * ratio);
+    x1 = scale_coord_checked(x1, ratio);
+    y1 = scale_coord_checked(y1, ratio);
+    x2 = scale_coord_checked(x2, ratio);
+    y2 = scale_coord_checked(y2, ratio);
     control->swipe(x1, y1, x2, y2, duration);
 }
 
@@ -246,9 +306,13 @@ void BAASControl::set_backend(
         throw ValueError("BAASControl::set_backend received null backend.");
     }
     std::lock_guard<std::mutex> lock(action_mutex_);
-    if (control != nullptr && exit_previous && !exited_) {
-        control->exit();
-        exited_ = true;
+    if (control != nullptr) {
+        if (exit_previous && !exited_) {
+            control->exit();
+            exited_ = true;
+        }
+        control.reset();
+        control_method.clear();
     }
     control_method = "custom";
     control = std::move(custom_backend);
@@ -266,7 +330,7 @@ void BAASControl::set_control_method(
     }
 
     std::lock_guard<std::mutex> lock(action_mutex_);
-    if (method == control_method && control != nullptr) {
+    if (method == control_method && control != nullptr && !exited_) {
         BAAS_LOG_DEBUG(kLog, "control.method_unchanged", "method", method);
         return;
     }
@@ -278,6 +342,7 @@ void BAASControl::set_control_method(
             exited_ = true;
         }
         control.reset();
+        control_method.clear();
     }
 
     control_method = method;
@@ -304,6 +369,9 @@ void BAASControl::set_x_y_offset(
         int size
 )
 {
+    if (size <= 0) {
+        return;
+    }
     switch (type) {
         case OFFSET_TYPE_NOCHANGE:
             break;

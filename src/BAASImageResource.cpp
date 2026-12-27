@@ -215,16 +215,8 @@ bool BAASImageResource::resolve_key(
     return false;
 }
 
-void BAASImageResource::load_shared()
+void BAASImageResource::load_shared_locked()
 {
-    {
-        std::shared_lock<std::shared_mutex> lock(resource_mutex);
-        if (loaded_scopes_.find(kSharedScope) != loaded_scopes_.end()) {
-            return;
-        }
-    }
-
-    std::lock_guard<std::mutex> load_lock(load_mutex_);
     {
         std::shared_lock<std::shared_mutex> lock(resource_mutex);
         if (loaded_scopes_.find(kSharedScope) != loaded_scopes_.end()) {
@@ -266,23 +258,40 @@ void BAASImageResource::load_shared()
     BAAS_LOG_INFO(kLog, "resource.image.shared_loaded", "count", total_loaded);
 }
 
-void BAASImageResource::load(
-        const std::string& server,
-        const std::string& language
-)
+void BAASImageResource::load_shared()
 {
-    load_shared();
-    const std::string scope_key = make_scope_key(server, language);
-
     {
         std::shared_lock<std::shared_mutex> lock(resource_mutex);
-        if (loaded_scopes_.find(scope_key) != loaded_scopes_.end()) {
-            BAAS_LOG_DEBUG(kLog, "resource.image.already_loaded", "server", server, "language", language);
+        if (loaded_scopes_.find(kSharedScope) != loaded_scopes_.end()) {
             return;
         }
     }
 
     std::lock_guard<std::mutex> load_lock(load_mutex_);
+    load_shared_locked();
+}
+
+void BAASImageResource::load(
+        const std::string& server,
+        const std::string& language
+)
+{
+    const std::string scope_key = make_scope_key(server, language);
+
+    {
+        std::shared_lock<std::shared_mutex> lock(resource_mutex);
+        if (loaded_scopes_.find(kSharedScope) != loaded_scopes_.end() &&
+            loaded_scopes_.find(scope_key) != loaded_scopes_.end()) {
+            BAAS_LOG_DEBUG(kLog, "resource.image.already_loaded", "server", server, "language", language);
+            return;
+        }
+    }
+
+    // Hold load_mutex_ across both shared and scope loading so concurrent clear()
+    // can never remove "shared" between the two commits.
+    std::lock_guard<std::mutex> load_lock(load_mutex_);
+    load_shared_locked();
+
     {
         std::shared_lock<std::shared_mutex> lock(resource_mutex);
         if (loaded_scopes_.find(scope_key) != loaded_scopes_.end()) {
@@ -357,6 +366,7 @@ int BAASImageResource::load_from_json(
         const std::filesystem::path& json_path
 )
 {
+    std::lock_guard<std::mutex> load_lock(load_mutex_);
     std::filesystem::path base_dir;
     resource_path(server, language, "", base_dir);
     const std::string scope_key = make_scope_key(server, language);

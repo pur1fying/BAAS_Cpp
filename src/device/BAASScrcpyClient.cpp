@@ -1,9 +1,13 @@
 #include "device/BAASScrcpyClient.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <utility>
 
 #if UNIX_LIKE_PLATFORM
@@ -60,6 +64,58 @@ void wait_video_readable(
 #endif
 }
 
+void shutdown_socket_both(BAASSocket_t sock) noexcept
+{
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+#ifdef _WIN32
+    (void)::shutdown(sock, SD_BOTH);
+#elif UNIX_LIKE_PLATFORM
+    (void)::shutdown(sock, SHUT_RDWR);
+#endif
+}
+
+bool set_socket_recv_timeout_ms(
+        BAASSocket_t sock,
+        int timeout_ms
+) noexcept
+{
+    if (sock == INVALID_SOCKET) {
+        return false;
+    }
+    const int clamped = timeout_ms > 0 ? timeout_ms : 1;
+#ifdef _WIN32
+    const DWORD tv = static_cast<DWORD>(clamped);
+    return setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&tv),
+            sizeof(tv)
+    ) == 0;
+#elif UNIX_LIKE_PLATFORM
+    struct timeval tv{};
+    tv.tv_sec = clamped / 1000;
+    tv.tv_usec = (clamped % 1000) * 1000;
+    return setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+#else
+    (void)clamped;
+    return false;
+#endif
+}
+
+bool is_eintr_error() noexcept
+{
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEINTR;
+#elif UNIX_LIKE_PLATFORM
+    return errno == EINTR;
+#else
+    return false;
+#endif
+}
+
 bool send_all_bytes(
         BAASSocket_t sock,
         const char* data,
@@ -69,11 +125,18 @@ bool send_all_bytes(
     if (sock == INVALID_SOCKET) {
         return false;
     }
+    constexpr std::size_t kMaxChunk = static_cast<std::size_t>((std::numeric_limits<int>::max)());
     std::size_t total_sent = 0;
     while (total_sent < length) {
-        const int chunk = static_cast<int>(length - total_sent);
+        const int chunk = static_cast<int>((std::min)(length - total_sent, kMaxChunk));
         const int sent = send(sock, data + total_sent, chunk, 0);
-        if (sent <= 0) {
+        if (sent < 0) {
+            if (is_eintr_error()) {
+                continue;
+            }
+            return false;
+        }
+        if (sent == 0) {
             return false;
         }
         total_sent += static_cast<std::size_t>(sent);
@@ -81,10 +144,43 @@ bool send_all_bytes(
     return true;
 }
 
+bool recv_exact_bounded(
+        BAASSocket_t sock,
+        char* dst,
+        std::size_t length,
+        const std::atomic<bool>& stopping,
+        std::chrono::steady_clock::time_point deadline
+) noexcept
+{
+    if (sock == INVALID_SOCKET) {
+        return false;
+    }
+    std::size_t received = 0;
+    while (received < length) {
+        if (stopping.load(std::memory_order_acquire) ||
+            std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        const int chunk = static_cast<int>(length - received);
+        const int n = recv(sock, dst + received, chunk, 0);
+        if (n == 0) {
+            return false;
+        }
+        if (n < 0) {
+            if (is_eintr_error() && !stopping.load(std::memory_order_acquire)) {
+                continue;
+            }
+            return false;
+        }
+        received += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
 } // namespace
 
 std::mutex BAASScrcpyClient::clients_mutex;
-std::map<std::string, std::shared_ptr<BAASScrcpyClient>> BAASScrcpyClient::clients;
+std::map<std::string, std::weak_ptr<BAASScrcpyClient>> BAASScrcpyClient::clients;
 
 BAASScrcpyClient::BAASScrcpyClient(
         PassKey,
@@ -112,6 +208,13 @@ BAASScrcpyClient::~BAASScrcpyClient()
     try {
         stop();
     } catch (...) {
+    }
+    if (!client_serial_.empty()) {
+        std::lock_guard<std::mutex> lock(clients_mutex);
+        auto it = clients.find(client_serial_);
+        if (it != clients.end() && it->second.expired()) {
+            clients.erase(it);
+        }
     }
 }
 
@@ -175,8 +278,16 @@ void BAASScrcpyClient::set_resolution(
 
 void BAASScrcpyClient::control_socket_send_locked(const std::string& msg)
 {
-    if (controlSocket != INVALID_SOCKET && !msg.empty()) {
-        (void)send_all_bytes(controlSocket, msg.data(), msg.size());
+    if (msg.empty()) {
+        return;
+    }
+    BAASSocket_t sock = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+        sock = controlSocket;
+    }
+    if (sock != INVALID_SOCKET) {
+        (void)send_all_bytes(sock, msg.data(), msg.size());
     }
 }
 
@@ -342,11 +453,20 @@ bool BAASScrcpyClient::init_socket()
     const auto resol = get_resolution();
     BAAS_LOG_INFO(kLog, "scrcpy.resolution", "width", resol.first, "height", resol.second);
 
-    const bool nonblocking_ok = set_nonblocking(video_stream->getConnection(), true);
-    BAAS_LOG_DEBUG(kLog, "scrcpy.video_nonblocking", "ok", nonblocking_ok);
+    if (!set_nonblocking(video_stream->getConnection(), true)) {
+        BAAS_LOG_ERROR(kLog, "scrcpy.video_nonblocking_failed", "serial", client_serial_);
+        return false;
+    }
 
-    videoSocket = video_stream->releaseSocket();
-    controlSocket = control_stream->releaseSocket();
+    {
+        std::lock_guard<std::mutex> video_lock(video_socket_mutex_);
+        videoSocket = video_stream->releaseSocket();
+    }
+    {
+        std::lock_guard<std::mutex> ctrl_lock(control_socket_mutex);
+        std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+        controlSocket = control_stream->releaseSocket();
+    }
     return true;
 }
 
@@ -355,13 +475,35 @@ bool BAASScrcpyClient::screenshot_loop()
     try {
         ffmpeg_init();
         while (get_alive()) {
-            if (videoSocket == INVALID_SOCKET) {
-                BAAS_LOG_ERROR(kLog, "scrcpy.invalid_video_socket", "serial", client_serial_);
+            char* rawH264 = ret_buffer_.data();
+            int dataSize = -1;
+            int recv_err = 0;
+            bool transient = false;
+            bool invalid_sock = false;
+            {
+                std::lock_guard<std::mutex> sock_lock(video_socket_mutex_);
+                if (videoSocket == INVALID_SOCKET) {
+                    invalid_sock = true;
+                } else if (get_alive()) {
+                    dataSize = recv(videoSocket, rawH264, static_cast<int>(kRecvPayloadCap), 0);
+                    if (dataSize < 0) {
+                        transient = is_transient_recv_error(recv_err);
+                        if (transient && get_alive()) {
+                            wait_video_readable(videoSocket, 5);
+                        }
+                    }
+                }
+            }
+            if (invalid_sock) {
+                if (get_alive()) {
+                    BAAS_LOG_ERROR(kLog, "scrcpy.invalid_video_socket", "serial", client_serial_);
+                }
                 set_alive(false);
                 break;
             }
-            char* rawH264 = ret_buffer_.data();
-            int dataSize = recv(videoSocket, rawH264, static_cast<int>(ret_buffer_.size()), 0);
+            if (!get_alive()) {
+                break;
+            }
             if (dataSize == 0) {
                 // Server closed the video stream (EOF): stop loop and wake all frame waiters.
                 BAAS_LOG_WARN(kLog, "scrcpy.video_eof", "serial", client_serial_);
@@ -369,9 +511,7 @@ bool BAASScrcpyClient::screenshot_loop()
                 break;
             }
             if (dataSize < 0) {
-                int err = 0;
-                if (is_transient_recv_error(err)) {
-                    wait_video_readable(videoSocket, 5);
+                if (transient) {
                     continue;
                 }
                 BAAS_LOG_ERROR(
@@ -380,16 +520,23 @@ bool BAASScrcpyClient::screenshot_loop()
                         "serial",
                         client_serial_,
                         "error_code",
-                        err
+                        recv_err
                 );
                 set_alive(false);
                 break;
             }
-            while (dataSize > 0) {
+
+            // Guarantee trailing AV_INPUT_BUFFER_PADDING_SIZE zeroed bytes for FFmpeg bitstream reader.
+            std::memset(rawH264 + dataSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+            int zero_parse_streak = 0;
+            while (dataSize > 0 && get_alive()) {
                 if (packet == nullptr || frame == nullptr) {
                     ffmpeg_release_resource();
                     throw ScrcpyError("Cannot allocate packet or frame");
                 }
+                packet->data = nullptr;
+                packet->size = 0;
                 const int parsed = av_parser_parse2(
                         parser,
                         codecContext,
@@ -401,8 +548,15 @@ bool BAASScrcpyClient::screenshot_loop()
                         AV_NOPTS_VALUE,
                         0
                 );
-                if (parsed <= 0) {
+                if (parsed < 0 || (parsed == 0 && packet->size == 0)) {
                     break;
+                }
+                if (parsed == 0) {
+                    if (++zero_parse_streak > 4) {
+                        break;
+                    }
+                } else {
+                    zero_parse_streak = 0;
                 }
                 dataSize -= parsed;
                 rawH264 += parsed;
@@ -415,6 +569,21 @@ bool BAASScrcpyClient::screenshot_loop()
                 while (avcodec_receive_frame(codecContext, frame) == 0) {
                     const int width = frame->width;
                     const int height = frame->height;
+                    if (width <= 0 || height <= 0 || frame->format < 0 ||
+                        width > 65535 || height > 65535) {
+                        BAAS_LOG_WARN(
+                                kLog,
+                                "scrcpy.invalid_decoded_frame",
+                                "width",
+                                width,
+                                "height",
+                                height,
+                                "format",
+                                frame->format
+                        );
+                        continue;
+                    }
+
                     const auto resol = get_resolution();
                     if (static_cast<std::uint16_t>(width) != resol.first ||
                         static_cast<std::uint16_t>(height) != resol.second) {
@@ -462,6 +631,10 @@ bool BAASScrcpyClient::screenshot_loop()
                     }
 
                     cv::Mat slot = frame_pool_.acquire(height, width, CV_8UC3);
+                    if (slot.empty() || slot.data == nullptr) {
+                        BAAS_LOG_WARN(kLog, "scrcpy.empty_frame_slot", "width", width, "height", height);
+                        continue;
+                    }
                     int cv_line_size[1] = {static_cast<int>(slot.step1())};
                     sws_scale(
                             sws_ctx_,
@@ -529,6 +702,7 @@ bool BAASScrcpyClient::screenshot(cv::Mat& output)
 
 bool BAASScrcpyClient::start()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (get_alive()) {
         BAAS_LOG_INFO(kLog, "scrcpy.already_started", "serial", client_serial_);
         return true;
@@ -542,6 +716,7 @@ bool BAASScrcpyClient::start()
         screenshotThread.join();
     }
 
+    stopping_.store(false, std::memory_order_release);
     device = connection->adb_device();
     if (!deploy_server()) {
         device.reset();
@@ -557,49 +732,105 @@ bool BAASScrcpyClient::start()
     }
 
     set_alive(true);
-    screenshotThread = std::thread(&BAASScrcpyClient::screenshot_loop, this);
+    try {
+        screenshotThread = std::thread(&BAASScrcpyClient::screenshot_loop, this);
+    } catch (...) {
+        set_alive(false);
+        {
+            std::lock_guard<std::mutex> video_lock(video_socket_mutex_);
+            const BAASSocket_t vs = std::exchange(videoSocket, INVALID_SOCKET);
+            shutdown_socket_both(vs);
+            close_socket(vs);
+        }
+        {
+            std::lock_guard<std::mutex> ctrl_lock(control_socket_mutex);
+            std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+            const BAASSocket_t cs = std::exchange(controlSocket, INVALID_SOCKET);
+            shutdown_socket_both(cs);
+            close_socket(cs);
+        }
+        serverStream.reset();
+        device.reset();
+        throw;
+    }
     return true;
 }
 
 bool BAASScrcpyClient::start_from_connected_socket()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (get_alive()) {
         return true;
-    }
-    if (videoSocket == INVALID_SOCKET) {
-        return false;
     }
     if (screenshotThread.joinable()) {
         screenshotThread.join();
     }
-    (void)set_nonblocking(videoSocket, true);
+    {
+        std::lock_guard<std::mutex> video_lock(video_socket_mutex_);
+        if (videoSocket == INVALID_SOCKET) {
+            return false;
+        }
+        if (!set_nonblocking(videoSocket, true)) {
+            BAAS_LOG_ERROR(kLog, "scrcpy.video_nonblocking_failed", "serial", client_serial_);
+            return false;
+        }
+    }
+    stopping_.store(false, std::memory_order_release);
     set_alive(true);
-    screenshotThread = std::thread(&BAASScrcpyClient::screenshot_loop, this);
+    try {
+        screenshotThread = std::thread(&BAASScrcpyClient::screenshot_loop, this);
+    } catch (...) {
+        set_alive(false);
+        throw;
+    }
     return true;
 }
 
 bool BAASScrcpyClient::stop()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    stopping_.store(true, std::memory_order_release);
     set_alive(false);
+
+    // Wake any blocked control recv (e.g., get_clipboard) before acquiring control_socket_mutex.
+    {
+        BAASSocket_t cs = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+            cs = controlSocket;
+        }
+        shutdown_socket_both(cs);
+    }
+    {
+        std::lock_guard<std::mutex> ctrl_lock(control_socket_mutex);
+        BAASSocket_t cs = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+            cs = std::exchange(controlSocket, INVALID_SOCKET);
+        }
+        if (cs != INVALID_SOCKET) {
+            close_socket(cs);
+        }
+    }
+
+    // Shut down and close videoSocket under video_socket_mutex_ BEFORE joining screenshotThread.
+    {
+        BAASSocket_t vs = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> video_lock(video_socket_mutex_);
+            vs = std::exchange(videoSocket, INVALID_SOCKET);
+        }
+        if (vs != INVALID_SOCKET) {
+            shutdown_socket_both(vs);
+            close_socket(vs);
+        }
+    }
+
+    serverStream.reset();
+    device.reset();
 
     if (screenshotThread.joinable()) {
         screenshotThread.join();
-    }
-
-    device.reset();
-    serverStream.reset();
-
-    if (videoSocket != INVALID_SOCKET) {
-        close_socket(videoSocket);
-        videoSocket = INVALID_SOCKET;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(control_socket_mutex);
-        if (controlSocket != INVALID_SOCKET) {
-            close_socket(controlSocket);
-            controlSocket = INVALID_SOCKET;
-        }
     }
 
     ffmpeg_release_resource();
@@ -615,8 +846,11 @@ std::shared_ptr<BAASScrcpyClient> BAASScrcpyClient::get_client(BAASConnection* c
     std::lock_guard<std::mutex> lock(clients_mutex);
     const std::string& key = connection->get_serial();
     auto it = clients.find(key);
-    if (it != clients.end() && it->second != nullptr) {
-        return it->second;
+    if (it != clients.end()) {
+        if (auto existing = it->second.lock()) {
+            return existing;
+        }
+        clients.erase(it);
     }
 
     auto created = std::make_shared<BAASScrcpyClient>(PassKey{}, connection);
@@ -639,27 +873,16 @@ void BAASScrcpyClient::try_release_client(std::shared_ptr<BAASScrcpyClient>& cli
         return;
     }
 
-    std::shared_ptr<BAASScrcpyClient> to_stop;
-    {
+    const std::string key = client->client_serial_;
+    // Dropping the last strong reference destroys BAASScrcpyClient and invokes stop() cleanly.
+    client.reset();
+
+    if (!key.empty()) {
         std::lock_guard<std::mutex> lock(clients_mutex);
-        const std::string key = client->client_serial_;
-        client.reset();
-
         auto it = clients.find(key);
-        if (it == clients.end()) {
-            return;
-        }
-        if (it->second.use_count() <= 1) {
-            to_stop = std::move(it->second);
+        if (it != clients.end() && it->second.expired()) {
             clients.erase(it);
-        } else if (it->second != nullptr) {
-            BAAS_LOG_DEBUG(kLog, "scrcpy.client_retained", "serial", key, "use_count", it->second.use_count());
         }
-    }
-
-    if (to_stop != nullptr) {
-        BAAS_LOG_INFO(kLog, "scrcpy.stopping_instance", "serial", to_stop->client_serial_);
-        to_stop->stop();
     }
 }
 
@@ -787,54 +1010,66 @@ void BAASScrcpyClient::collapse_panels()
 std::string BAASScrcpyClient::get_clipboard()
 {
     std::lock_guard<std::mutex> lock(control_socket_mutex);
-    if (controlSocket == INVALID_SOCKET) {
+    BAASSocket_t sock = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> fd_lock(control_fd_mutex_);
+        sock = controlSocket;
+    }
+    if (sock == INVALID_SOCKET || stopping_.load(std::memory_order_acquire)) {
         return {};
     }
 
-    (void)set_nonblocking(controlSocket, true);
+    (void)set_nonblocking(sock, true);
     char drain_buf[1024];
-    while (true) {
-        const int len = recv(controlSocket, drain_buf, sizeof(drain_buf), 0);
+    while (!stopping_.load(std::memory_order_acquire)) {
+        const int len = recv(sock, drain_buf, sizeof(drain_buf), 0);
         if (len <= 0) {
-#ifdef _WIN32
-            if (len < 0 && WSAGetLastError() == WSAEINTR) {
+            if (len < 0 && is_eintr_error()) {
                 continue;
             }
-#elif UNIX_LIKE_PLATFORM
-            if (len < 0 && errno == EINTR) {
-                continue;
-            }
-#endif
             break;
         }
     }
-    (void)set_nonblocking(controlSocket, false);
+    if (!set_nonblocking(sock, false) || !set_socket_recv_timeout_ms(sock, kClipboardRecvTimeoutMs)) {
+        return {};
+    }
+    if (stopping_.load(std::memory_order_acquire)) {
+        return {};
+    }
 
     const std::uint8_t inject = ScrcpyConst::TYPE_GET_CLIPBOARD;
     std::string msg;
     BAASStringUtil::append_big_endian(msg, inject);
-    control_socket_send_locked(msg);
+    if (!send_all_bytes(sock, msg.data(), msg.size())) {
+        return {};
+    }
 
+    const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(kClipboardRecvTimeoutMs * 2);
     unsigned char header[5] = {};
-    if (recv(controlSocket, reinterpret_cast<char*>(header), 1, 0) != 1 || header[0] != 0) {
+    if (!recv_exact_bounded(sock, reinterpret_cast<char*>(header), 1, stopping_, deadline) ||
+        header[0] != 0) {
         return {};
     }
-    if (recv(controlSocket, reinterpret_cast<char*>(header + 1), 4, 0) != 4) {
+    if (!recv_exact_bounded(sock, reinterpret_cast<char*>(header + 1), 4, stopping_, deadline)) {
         return {};
     }
-    const int size = (static_cast<int>(header[1]) << 24) |
-                     (static_cast<int>(header[2]) << 16) |
-                     (static_cast<int>(header[3]) << 8) |
-                     static_cast<int>(header[4]);
-    if (size <= 0) {
+    const std::uint32_t size =
+            (static_cast<std::uint32_t>(header[1]) << 24U) |
+            (static_cast<std::uint32_t>(header[2]) << 16U) |
+            (static_cast<std::uint32_t>(header[3]) << 8U) |
+            static_cast<std::uint32_t>(header[4]);
+    if (size == 0 || size > kMaxClipboardBytes) {
+        if (size > kMaxClipboardBytes) {
+            BAAS_LOG_WARN(kLog, "scrcpy.clipboard_too_large", "bytes", size);
+        }
         return {};
     }
+
     std::string payload(static_cast<std::size_t>(size), '\0');
-    const int received = recv(controlSocket, payload.data(), size, 0);
-    if (received < 0) {
+    if (!recv_exact_bounded(sock, payload.data(), payload.size(), stopping_, deadline)) {
         return {};
     }
-    payload.resize(static_cast<std::size_t>(received));
     return payload;
 }
 
@@ -882,11 +1117,18 @@ void BAASScrcpyClient::swipe(
     std::vector<std::pair<int, int>> points;
     insert_swipe(points, start_x, start_y, end_x, end_y, step_len);
 
-    const int sleep_time = static_cast<int>(step_delay * 1000.0);
+    const int sleep_time = (std::isfinite(step_delay) && step_delay > 0.0)
+            ? static_cast<int>((std::min)(
+                      step_delay * 1000.0,
+                      static_cast<double>((std::numeric_limits<int>::max)())
+              ))
+            : 0;
     touch(start_x, start_y, ScrcpyConst::ACTION_DOWN);
     for (std::size_t i = 1; i + 1 < points.size(); ++i) {
         touch(points[i].first, points[i].second, ScrcpyConst::ACTION_MOVE);
-        BAASChronoUtil::sleepMS(sleep_time);
+        if (sleep_time > 0) {
+            BAASChronoUtil::sleepMS(sleep_time);
+        }
     }
     touch(end_x, end_y, ScrcpyConst::ACTION_UP);
 }
