@@ -242,8 +242,35 @@ std::string format_win32_error(DWORD error_code)
     return "Win32 error " + std::to_string(error_code);
 }
 
+bool has_windows_batch_extension(std::wstring_view segment) noexcept
+{
+    // Trim trailing spaces and dots ignored by Win32 path resolution.
+    while (!segment.empty() && (segment.back() == L' ' || segment.back() == L'.')) {
+        segment.remove_suffix(1);
+    }
+
+    const std::size_t dot = segment.rfind(L'.');
+    if (dot == std::wstring_view::npos) {
+        return false;
+    }
+    const std::wstring_view ext = segment.substr(dot);
+    if (ext.size() != 4) {
+        return false;
+    }
+
+    auto ascii_lower = [](wchar_t ch) noexcept -> wchar_t {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
+    };
+    const wchar_t c1 = ascii_lower(ext[1]);
+    const wchar_t c2 = ascii_lower(ext[2]);
+    const wchar_t c3 = ascii_lower(ext[3]);
+    return (c1 == L'b' && c2 == L'a' && c3 == L't') ||
+           (c1 == L'c' && c2 == L'm' && c3 == L'd');
+}
+
 // Reject Windows batch scripts (.bat / .cmd) whose CreateProcessW invocation implicitly
-// spawns cmd.exe /c (CVE-2024-24576 "BatBadBut").
+// spawns cmd.exe /c (CVE-2024-24576 "BatBadBut"), including drive-relative paths and
+// NTFS alternate data streams (e.g. "C:evil.bat", "foo.bat::$DATA", "foo:bar.bat").
 bool is_windows_batch_path(std::wstring_view path_sv) noexcept
 {
     const std::size_t slash = path_sv.find_last_of(L"\\/");
@@ -257,34 +284,28 @@ bool is_windows_batch_path(std::wstring_view path_sv) noexcept
         filename.remove_prefix(2);
     }
 
-    // Strip any NTFS alternate data stream suffix before inspecting extension.
-    const std::size_t colon = filename.find(L':');
-    if (colon != std::wstring_view::npos) {
-        filename = filename.substr(0, colon);
+    if (has_windows_batch_extension(filename)) {
+        return true;
     }
 
-    // Trim trailing spaces and dots ignored by Win32 path resolution.
-    while (!filename.empty() && (filename.back() == L' ' || filename.back() == L'.')) {
-        filename.remove_suffix(1);
+    // Check every ':'-delimited NTFS ADS segment so neither "foo.bat::$DATA" nor
+    // "foo:bar.bat" / "foo:bar.cmd" / "foo:bar.bat:$DATA" can bypass the filter.
+    std::size_t start = 0;
+    while (start <= filename.size()) {
+        const std::size_t colon = filename.find(L':', start);
+        const std::wstring_view seg =
+                (colon == std::wstring_view::npos)
+                        ? filename.substr(start)
+                        : filename.substr(start, colon - start);
+        if (has_windows_batch_extension(seg)) {
+            return true;
+        }
+        if (colon == std::wstring_view::npos) {
+            break;
+        }
+        start = colon + 1;
     }
-
-    const std::size_t dot = filename.rfind(L'.');
-    if (dot == std::wstring_view::npos) {
-        return false;
-    }
-    const std::wstring_view ext = filename.substr(dot);
-    if (ext.size() != 4) {
-        return false;
-    }
-
-    auto ascii_lower = [](wchar_t ch) noexcept -> wchar_t {
-        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
-    };
-    const wchar_t c1 = ascii_lower(ext[1]);
-    const wchar_t c2 = ascii_lower(ext[2]);
-    const wchar_t c3 = ascii_lower(ext[3]);
-    return (c1 == L'b' && c2 == L'a' && c3 == L't') ||
-           (c1 == L'c' && c2 == L'm' && c3 == L'd');
+    return false;
 }
 
 bool search_path_win(

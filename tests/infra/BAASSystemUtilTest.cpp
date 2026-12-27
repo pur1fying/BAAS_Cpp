@@ -434,18 +434,47 @@ void test_cve_2024_24576_batch_and_embedded_nul_rejection(const std::filesystem:
                 "Rejected batch target must never execute shell payload");
     }
 
-    // CORE-S15-P1-01: Drive-relative batch paths without slash (e.g. "C:evil.bat" / "D:evil.cmd")
-    // must also be rejected (drive ':' must not be misread as NTFS ADS).
+    // CORE-S15-P1-01: Drive-relative batch paths (e.g. "C:evil.bat") AND NTFS ADS streams ending
+    // in .bat/.cmd (e.g. "foo:bar.bat", "foo:bar.cmd", "foo:bar.bat .", "C:foo:bar.bat") must all
+    // be rejected.
     {
+        const std::filesystem::path ads_host = tmp.path() / "ads_host";
+        {
+            std::ofstream ofs(ads_host);
+            ofs << "host";
+        }
+        for (const wchar_t* stream : {L":bar.bat", L":bar.cmd"}) {
+            std::ofstream s(std::filesystem::path(ads_host.native() + stream));
+            s << "@rem inert ads batch\r\n";
+        }
+
+        const std::vector<std::filesystem::path> ads_direct_targets = {
+                std::filesystem::path(ads_host.native() + L":bar.bat"),
+                std::filesystem::path(ads_host.native() + L":bar.cmd"),
+                std::filesystem::path(ads_host.native() + L":bar.bat ."),
+                std::filesystem::path(ads_host.native() + L":bar.bat:$DATA"),
+                std::filesystem::path(L".\\ads_host:bar.bat"),
+                std::filesystem::path(L"ads_host:bar.bat")
+        };
+        baas::BAASProcessOptions cwd_opts;
+        cwd_opts.working_directory = tmp.path();
+        for (const auto& target : ads_direct_targets) {
+            const auto res = baas::BAASSystemUtil::run_process(target, {payload}, cwd_opts);
+            REQUIRE(!res.launched && !res.ok() && !res.error_message.empty(),
+                    "NTFS ADS .bat/.cmd stream target must be rejected (CORE-S15-P1-01)");
+            REQUIRE(!std::filesystem::exists(canary),
+                    "Rejected ADS batch target must never execute shell payload");
+        }
+
         const std::wstring drive_prefix = tmp.path().root_name().native();
         if (drive_prefix.size() == 2 && drive_prefix[1] == L':') {
-            baas::BAASProcessOptions cwd_opts;
-            cwd_opts.working_directory = tmp.path();
             const std::vector<std::filesystem::path> drive_rel_targets = {
                     std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat"),
                     std::filesystem::path(drive_prefix + L"baas_inert_probe_cmd.CMD"),
                     std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat::$DATA"),
-                    std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat .")
+                    std::filesystem::path(drive_prefix + L"baas_inert_probe_bat.bat ."),
+                    std::filesystem::path(drive_prefix + L"ads_host:bar.bat"),
+                    std::filesystem::path(drive_prefix + L"ads_host:bar.cmd")
             };
             for (const auto& target : drive_rel_targets) {
                 const auto res = baas::BAASSystemUtil::run_process(target, {payload}, cwd_opts);

@@ -389,12 +389,13 @@ struct BAASProcessControl::Impl {
                 return;
             }
             if (tag == 2) {
+                // Reset BEFORE checking g_sig_epoch so a fresh signal arriving concurrently is
+                // either observed by the load below or re-sets the event for the next wait.
+                (void)ResetEvent(signal_event);
                 if (g_sig_epoch.load(std::memory_order_acquire) != start_signal_epoch) {
                     trigger_stop(signal_reason_from_kind(g_sig_kind.load(std::memory_order_acquire)));
                     return;
                 }
-                // Stale signal event from a prior lifecycle reusing this slot; reset and keep watching.
-                (void)ResetEvent(signal_event);
             }
         }
 #else
