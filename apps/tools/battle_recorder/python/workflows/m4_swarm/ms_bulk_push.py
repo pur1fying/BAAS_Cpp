@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -113,6 +114,24 @@ def _sample_candidate_files(sdir: Path, *, include_mcap: bool, include_ai_review
     return files
 
 
+def _assert_direct_non_tun_route(host: str = "www.modelscope.cn", port: int = 443) -> str:
+    """Fail closed if the OS routes ModelScope through Clash/FlClash TUN (198.18.x.x) or loopback proxy."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ip = socket.gethostbyname(host)
+        s.connect((ip, port))
+        local_ip = str(s.getsockname()[0])
+    finally:
+        s.close()
+    if local_ip.startswith("198.18.") or local_ip.startswith("198.19.") or local_ip.startswith("127."):
+        raise RuntimeError(
+            f"BLOCKED_PROXY_OR_TUN_ROUTE: outbound route to {host} ({ip}) uses virtual/proxy interface "
+            f"local_ip={local_ip}. Disable TUN mode or add modelscope.cn / aliyuncs.com / python.exe to DIRECT "
+            f"in FlClash before uploading 157 GB, or pass --allow-tun to override."
+        )
+    return local_ip
+
+
 def run_bulk_push(
     battle_root: Path,
     *,
@@ -122,10 +141,14 @@ def run_bulk_push(
     include_ai_review: bool = True,
     dry_run: bool = True,
     max_workers: int = 4,
+    require_direct: bool = True,
     stage_parent: Optional[Path] = None,
     receipt_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    if (not dry_run) and require_direct:
+        local_ip = _assert_direct_non_tun_route("www.modelscope.cn", 443)
+        print(f"[preflight] Verified direct physical outbound NIC: local_ip={local_ip} (non-TUN, non-proxy)", flush=True)
     ws = BattleDatasetWorkspace(battle_root)
     ms = ModelScopeSyncManager(ws, repo_id=repo_id, revision=revision)
     token_ok = ms.is_token_configured()
@@ -327,6 +350,7 @@ def main() -> None:
     ap.add_argument("--skip-mcap", action="store_true", help="Skip uploading .mcap video files (annotations & indexes only).")
     ap.add_argument("--no-ai-review", action="store_true", help="Do not upload ai_review.json alongside labels.pb.")
     ap.add_argument("--commit", action="store_true", help="Execute live ModelScope uploads (default is read-only dry-run).")
+    ap.add_argument("--allow-tun", action="store_true", help="Allow upload even if outbound socket binds to 198.18.x.x TUN.")
     ap.add_argument("--max-workers", type=int, default=4)
     ap.add_argument("--receipt", type=Path, default=None)
     args = ap.parse_args()
@@ -339,6 +363,7 @@ def main() -> None:
         include_ai_review=not args.no_ai_review,
         dry_run=not args.commit,
         max_workers=args.max_workers,
+        require_direct=not args.allow_tun,
         receipt_path=args.receipt,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
