@@ -18,7 +18,7 @@ cv::Mat makePadding(
 )
 {
     if (padding <= 0) {
-        return src.clone();
+        return src;
     }
     const cv::Scalar paddingScalar = {255, 255, 255};
     cv::Mat paddingSrc;

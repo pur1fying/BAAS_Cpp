@@ -556,6 +556,47 @@ void verify_accuracy_matrix()
         return baas::match_zncc_spatial_dispatch(sp, fx.assets[t].norm_half_r_inactive).score;
     });
 
+    // Verify production SkillNameUpdater achieves 26/26 Top-1 on both ACTIVE and INACTIVE frames
+    // when searching across all 26 skills in slot 1.
+    int prod_active_ok = 0;
+    int prod_inactive_ok = 0;
+    std::vector<int> all_candidates(static_cast<std::size_t>(n));
+    std::iota(all_candidates.begin(), all_candidates.end(), 0);
+    for (int q = 0; q < n; ++q) {
+        cv::Mat frame_a = make_deterministic_background(9000u + static_cast<std::uint32_t>(q));
+        active_slots[q].copyTo(frame_a(fx.slot_rects[1]));
+        baas::UpdaterRoundRequest req_a;
+        req_a.round_id = static_cast<std::uint64_t>(q + 1);
+        req_a.frame = baas::ScreenshotFrame::from_mat(frame_a);
+        req_a.prior_skills.assign(kSlotCount, baas::slot_skill{});
+        req_a.each_slot_possible_templates = {{}, all_candidates, {}};
+        const auto res_a = std::get<baas::SkillNameUpdateResult>(fx.real_updater->update(req_a));
+        if (res_a.entries.size() == 1 && res_a.entries[0].slot_idx == 1 &&
+            res_a.entries[0].skill_idx == q && res_a.entries[0].is_active) {
+            ++prod_active_ok;
+        }
+
+        cv::Mat frame_i = make_deterministic_background(9500u + static_cast<std::uint32_t>(q));
+        rinact_slots[q].copyTo(frame_i(fx.slot_rects[1]));
+        baas::UpdaterRoundRequest req_i;
+        req_i.round_id = static_cast<std::uint64_t>(q + 1);
+        req_i.frame = baas::ScreenshotFrame::from_mat(frame_i);
+        req_i.prior_skills.assign(kSlotCount, baas::slot_skill{});
+        req_i.each_slot_possible_templates = {{}, all_candidates, {}};
+        const auto res_i = std::get<baas::SkillNameUpdateResult>(fx.real_updater->update(req_i));
+        if (res_i.entries.size() == 1 && res_i.entries[0].slot_idx == 1 &&
+            res_i.entries[0].skill_idx == q && !res_i.entries[0].is_active) {
+            ++prod_inactive_ok;
+        }
+    }
+    std::cout << "  " << std::left << std::setw(42) << "PROD SkillNameUpdater: ACTIVE 26-way"
+              << " | Top1=" << prod_active_ok << "/" << n << "\n"
+              << "  " << std::left << std::setw(42) << "PROD SkillNameUpdater: INACTIVE 26-way"
+              << " | Top1=" << prod_inactive_ok << "/" << n << "\n";
+    if (prod_active_ok != n || prod_inactive_ok != n) {
+        throw std::runtime_error("Production SkillNameUpdater 26-way accuracy gate failed!");
+    }
+
     std::cout << "[Active-State Gate] BGR Channel Spread (max-min): "
               << "active_min=" << std::fixed << std::setprecision(2) << min_active_spread
               << " | l_inactive_max=" << max_linact_spread

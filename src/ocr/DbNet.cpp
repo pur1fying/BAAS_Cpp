@@ -173,10 +173,14 @@ std::vector<TextBox> DbNet::getTextBoxes(
     ensure_initialized();
 
     cv::Mat srcResize;
-    cv::resize(src, srcResize, cv::Size(s.dstWidth, s.dstHeight));
+    const cv::Mat* input_img = &src;
+    if (src.cols != s.dstWidth || src.rows != s.dstHeight) {
+        cv::resize(src, srcResize, cv::Size(s.dstWidth, s.dstHeight));
+        input_img = &srcResize;
+    }
     thread_local std::vector<float> input;
-    normalize_ocr_input(srcResize, meanValues, normValues, input);
-    const std::array<std::int64_t, 4> shape{1, 3, srcResize.rows, srcResize.cols};
+    normalize_ocr_input(*input_img, meanValues, normValues, input);
+    const std::array<std::int64_t, 4> shape{1, 3, input_img->rows, input_img->cols};
     auto memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
     auto tensor = Ort::Value::CreateTensor<float>(
             memory,
