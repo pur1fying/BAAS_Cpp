@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "config/BAASStaticConfig.h"
@@ -25,23 +24,12 @@ constexpr int kMinHalfScaleDim = 16;
 constexpr int kMinQuarterScaleDim = 32;
 constexpr int kHalfSearchRadius = 2;
 constexpr int kFineSearchRadius = 2;
-
-struct ZnccHit {
-    float score = -2.0f;
-    cv::Point loc{0, 0};
-};
-
-struct SlotGrayPyramid {
-    cv::Mat gray_u8;
-    cv::Mat gray_f32;
-    cv::Mat sum_f64;
-    cv::Mat sqsum_f64;
-};
+constexpr float kMinStageThreshold = 0.35f;
 
 struct SkillNameThreadWorkspace {
-    SlotGrayPyramid full;
-    SlotGrayPyramid half;
-    SlotGrayPyramid quarter;
+    ZnccSlotLevel full;
+    ZnccSlotLevel half;
+    ZnccSlotLevel quarter;
     std::vector<std::uint8_t> appeared_mask;
 };
 
@@ -49,6 +37,12 @@ SkillNameThreadWorkspace& thread_workspace() noexcept
 {
     thread_local SkillNameThreadWorkspace ws;
     return ws;
+}
+
+// Pre-filter threshold relaxed by delta and floored at kMinStageThreshold, but never above the final threshold.
+inline float relaxed_threshold(float thresh, float delta) noexcept
+{
+    return (std::min)(thresh, (std::max)(kMinStageThreshold, thresh - delta));
 }
 
 inline unsigned char clamp_mean_to_u8(double value) noexcept
@@ -62,255 +56,8 @@ inline unsigned char clamp_mean_to_u8(double value) noexcept
     return static_cast<unsigned char>(value);
 }
 
-inline cv::Rect clamp_search_bounds(
-        int slot_w,
-        int slot_h,
-        int tmpl_w,
-        int tmpl_h,
-        cv::Rect search_bounds
-) noexcept
-{
-    const int max_w = slot_w - tmpl_w + 1;
-    const int max_h = slot_h - tmpl_h + 1;
-    if (max_w <= 0 || max_h <= 0) {
-        return cv::Rect(0, 0, 0, 0);
-    }
-    if (search_bounds.width <= 0 || search_bounds.height <= 0) {
-        return cv::Rect(0, 0, max_w, max_h);
-    }
-    const int x0 = std::clamp(search_bounds.x, 0, max_w - 1);
-    const int y0 = std::clamp(search_bounds.y, 0, max_h - 1);
-    const int x1 = std::clamp(search_bounds.x + search_bounds.width, x0 + 1, max_w);
-    const int y1 = std::clamp(search_bounds.y + search_bounds.height, y0 + 1, max_h);
-    return cv::Rect(x0, y0, x1 - x0, y1 - y0);
-}
-
-inline double window_variance(
-        const cv::Mat& sum_f64,
-        const cv::Mat& sqsum_f64,
-        int x,
-        int y,
-        int w,
-        int h,
-        double inv_area
-) noexcept
-{
-    const double* sum_top = sum_f64.ptr<double>(y);
-    const double* sum_bot = sum_f64.ptr<double>(y + h);
-    const double s = sum_bot[x + w] - sum_top[x + w] - sum_bot[x] + sum_top[x];
-
-    const double* sq_top = sqsum_f64.ptr<double>(y);
-    const double* sq_bot = sqsum_f64.ptr<double>(y + h);
-    const double sq = sq_bot[x + w] - sq_top[x + w] - sq_bot[x] + sq_top[x];
-
-    return sq - (s * s) * inv_area;
-}
-
-inline float dot_patch_simd_1x(
-        const float* slot_base,
-        std::size_t slot_stride,
-        const float* tmpl_ptr,
-        int tmpl_w,
-        int tmpl_h
-) noexcept
-{
-    const int lanes = cv::VTraits<cv::v_float32>::vlanes();
-    cv::v_float32 acc0 = cv::vx_setzero_f32();
-    cv::v_float32 acc1 = cv::vx_setzero_f32();
-    float tail_sum = 0.0f;
-
-    for (int r = 0; r < tmpl_h; ++r) {
-        const float* s_row = slot_base + static_cast<std::size_t>(r) * slot_stride;
-        const float* t_row = tmpl_ptr + static_cast<std::size_t>(r) * static_cast<std::size_t>(tmpl_w);
-        int c = 0;
-        for (; c + 2 * lanes <= tmpl_w; c += 2 * lanes) {
-            acc0 = cv::v_fma(cv::vx_load(s_row + c), cv::vx_load(t_row + c), acc0);
-            acc1 = cv::v_fma(cv::vx_load(s_row + c + lanes), cv::vx_load(t_row + c + lanes), acc1);
-        }
-        for (; c + lanes <= tmpl_w; c += lanes) {
-            acc0 = cv::v_fma(cv::vx_load(s_row + c), cv::vx_load(t_row + c), acc0);
-        }
-        for (; c < tmpl_w; ++c) {
-            tail_sum += s_row[c] * t_row[c];
-        }
-    }
-    return cv::v_reduce_sum(cv::v_add(acc0, acc1)) + tail_sum;
-}
-
-inline void dot_patch_simd_2x(
-        const float* slot_base,
-        std::size_t slot_stride,
-        const float* tmpl_ptr,
-        int tmpl_w,
-        int tmpl_h,
-        float& out_dot0,
-        float& out_dot1
-) noexcept
-{
-    const int lanes = cv::VTraits<cv::v_float32>::vlanes();
-    cv::v_float32 a0 = cv::vx_setzero_f32();
-    cv::v_float32 a1 = cv::vx_setzero_f32();
-    cv::v_float32 b0 = cv::vx_setzero_f32();
-    cv::v_float32 b1 = cv::vx_setzero_f32();
-    float tail0 = 0.0f;
-    float tail1 = 0.0f;
-
-    for (int r = 0; r < tmpl_h; ++r) {
-        const float* s_row = slot_base + static_cast<std::size_t>(r) * slot_stride;
-        const float* t_row = tmpl_ptr + static_cast<std::size_t>(r) * static_cast<std::size_t>(tmpl_w);
-        int c = 0;
-        for (; c + 2 * lanes <= tmpl_w; c += 2 * lanes) {
-            const cv::v_float32 tv0 = cv::vx_load(t_row + c);
-            const cv::v_float32 tv1 = cv::vx_load(t_row + c + lanes);
-            a0 = cv::v_fma(cv::vx_load(s_row + c), tv0, a0);
-            b0 = cv::v_fma(cv::vx_load(s_row + c + 1), tv0, b0);
-            a1 = cv::v_fma(cv::vx_load(s_row + c + lanes), tv1, a1);
-            b1 = cv::v_fma(cv::vx_load(s_row + c + lanes + 1), tv1, b1);
-        }
-        for (; c + lanes <= tmpl_w; c += lanes) {
-            const cv::v_float32 tv0 = cv::vx_load(t_row + c);
-            a0 = cv::v_fma(cv::vx_load(s_row + c), tv0, a0);
-            b0 = cv::v_fma(cv::vx_load(s_row + c + 1), tv0, b0);
-        }
-        for (; c < tmpl_w; ++c) {
-            const float tv = t_row[c];
-            tail0 += s_row[c] * tv;
-            tail1 += s_row[c + 1] * tv;
-        }
-    }
-    out_dot0 = cv::v_reduce_sum(cv::v_add(a0, a1)) + tail0;
-    out_dot1 = cv::v_reduce_sum(cv::v_add(b0, b1)) + tail1;
-}
-
-inline void consider_zncc_candidate(
-        float dot,
-        const SlotGrayPyramid& slot,
-        int x,
-        int y,
-        int tmpl_w,
-        int tmpl_h,
-        double inv_area,
-        double& min_score_sq,
-        ZnccHit& best
-) noexcept
-{
-    if (dot <= 0.0f) {
-        return;
-    }
-    const double var = window_variance(slot.sum_f64, slot.sqsum_f64, x, y, tmpl_w, tmpl_h, inv_area);
-    if (var <= 1e-6) {
-        return;
-    }
-    const double d_dot = static_cast<double>(dot);
-    if (d_dot * d_dot <= min_score_sq * var) {
-        return;
-    }
-    const float score = static_cast<float>(d_dot / std::sqrt(var));
-    if (score > best.score) {
-        best.score = score;
-        best.loc = cv::Point(x, y);
-        const double d_score = static_cast<double>(score);
-        if (d_score * d_score > min_score_sq) {
-            min_score_sq = d_score * d_score;
-        }
-    }
-}
-
-ZnccHit match_zncc_simd(
-        const SlotGrayPyramid& slot,
-        int tmpl_w,
-        int tmpl_h,
-        const float* tmpl_data,
-        cv::Rect search_bounds,
-        float min_score_hint
-) noexcept
-{
-    const cv::Rect bounds = clamp_search_bounds(
-            slot.gray_f32.cols, slot.gray_f32.rows, tmpl_w, tmpl_h, search_bounds
-    );
-    if (bounds.width <= 0 || bounds.height <= 0) {
-        return {};
-    }
-
-    const std::size_t stride = slot.gray_f32.step1();
-    const float* slot_data = slot.gray_f32.ptr<float>(0);
-    const double inv_area = 1.0 / static_cast<double>(tmpl_w * tmpl_h);
-
-    ZnccHit best;
-    const double hint = min_score_hint > 0.0f ? static_cast<double>(min_score_hint) : 0.0;
-    double min_score_sq = hint * hint;
-
-    const int x_end = bounds.x + bounds.width;
-    const int y_end = bounds.y + bounds.height;
-    for (int y = bounds.y; y < y_end; ++y) {
-        int x = bounds.x;
-        for (; x + 1 < x_end; x += 2) {
-            const float* patch = slot_data + static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
-            float dot0 = 0.0f;
-            float dot1 = 0.0f;
-            dot_patch_simd_2x(patch, stride, tmpl_data, tmpl_w, tmpl_h, dot0, dot1);
-            consider_zncc_candidate(dot0, slot, x, y, tmpl_w, tmpl_h, inv_area, min_score_sq, best);
-            consider_zncc_candidate(dot1, slot, x + 1, y, tmpl_w, tmpl_h, inv_area, min_score_sq, best);
-        }
-        if (x < x_end) {
-            const float* patch = slot_data + static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
-            const float dot = dot_patch_simd_1x(patch, stride, tmpl_data, tmpl_w, tmpl_h);
-            consider_zncc_candidate(dot, slot, x, y, tmpl_w, tmpl_h, inv_area, min_score_sq, best);
-        }
-    }
-    cv::vx_cleanup();
-    return best;
-}
-
-bool build_gray_template(
-        const cv::Mat& gray_u8,
-        int& out_w,
-        int& out_h,
-        std::vector<float>& out_vec
-)
-{
-    if (gray_u8.empty() || gray_u8.type() != CV_8UC1) {
-        return false;
-    }
-    out_w = gray_u8.cols;
-    out_h = gray_u8.rows;
-    const std::size_t area = static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h);
-    out_vec.resize(area);
-
-    double sum = 0.0;
-    for (int r = 0; r < out_h; ++r) {
-        const auto* src = gray_u8.ptr<std::uint8_t>(r);
-        float* dst = out_vec.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(out_w);
-        for (int c = 0; c < out_w; ++c) {
-            const float v = static_cast<float>(src[c]);
-            dst[c] = v;
-            sum += static_cast<double>(v);
-        }
-    }
-
-    const double mean = sum / static_cast<double>(area);
-    double sq_sum = 0.0;
-    for (float& v : out_vec) {
-        const double centered = static_cast<double>(v) - mean;
-        v = static_cast<float>(centered);
-        sq_sum += centered * centered;
-    }
-
-    if (sq_sum <= 1e-12) {
-        out_vec.clear();
-        return false;
-    }
-    const float inv_norm = static_cast<float>(1.0 / std::sqrt(sq_sum));
-    for (float& v : out_vec) {
-        v *= inv_norm;
-    }
-    return true;
-}
-
 bool build_bgr_template(
         const cv::Mat& bgr_u8,
-        int& out_w,
-        int& out_h,
         double& out_inv_norm,
         std::vector<float>& out_vec
 )
@@ -318,17 +65,17 @@ bool build_bgr_template(
     if (bgr_u8.empty() || bgr_u8.type() != CV_8UC3) {
         return false;
     }
-    out_w = bgr_u8.cols;
-    out_h = bgr_u8.rows;
-    const std::size_t area = static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h);
+    const int w = bgr_u8.cols;
+    const int h = bgr_u8.rows;
+    const std::size_t area = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     out_vec.resize(area * 3);
 
     std::uint64_t sum_b = 0;
     std::uint64_t sum_g = 0;
     std::uint64_t sum_r = 0;
-    for (int r = 0; r < out_h; ++r) {
+    for (int r = 0; r < h; ++r) {
         const auto* src = bgr_u8.ptr<std::uint8_t>(r);
-        for (int c = 0; c < out_w; ++c) {
+        for (int c = 0; c < w; ++c) {
             sum_b += src[c * 3 + 0];
             sum_g += src[c * 3 + 1];
             sum_r += src[c * 3 + 2];
@@ -341,10 +88,10 @@ bool build_bgr_template(
     const double mean_r = static_cast<double>(sum_r) / d_area;
 
     double sq_sum = 0.0;
-    for (int r = 0; r < out_h; ++r) {
+    for (int r = 0; r < h; ++r) {
         const auto* src = bgr_u8.ptr<std::uint8_t>(r);
-        float* dst = out_vec.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(out_w) * 3;
-        for (int c = 0; c < out_w; ++c) {
+        float* dst = out_vec.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(w) * 3;
+        for (int c = 0; c < w; ++c) {
             const double db = static_cast<double>(src[c * 3 + 0]) - mean_b;
             const double dg = static_cast<double>(src[c * 3 + 1]) - mean_g;
             const double dr = static_cast<double>(src[c * 3 + 2]) - mean_r;
@@ -411,7 +158,7 @@ double eval_bgr_zncc_point(
         cov += row_cov;
     }
 
-    const double area = static_cast<double>(tmpl_w * tmpl_h);
+    const double area = static_cast<double>(tmpl_w) * static_cast<double>(tmpl_h);
     const double mean_b = static_cast<double>(sum_b) / area;
     const double mean_g = static_cast<double>(sum_g) / area;
     const double mean_r = static_cast<double>(sum_r) / area;
@@ -465,14 +212,12 @@ struct SkillNameUpdater::SlotPreparedContext {
         if (gray_u8_ready) {
             return;
         }
+        // Always write into the thread-owned buffer: aliasing the slot would let later frames
+        // overwrite an immutable ScreenshotFrame in place and pin its FramePool slot.
         if (slot_img.type() == CV_8UC3) {
             cv::cvtColor(slot_img, ws.full.gray_u8, cv::COLOR_BGR2GRAY);
         } else if (slot_img.type() == CV_8UC1) {
-            if (slot_img.isContinuous()) {
-                ws.full.gray_u8 = slot_img;
-            } else {
-                slot_img.copyTo(ws.full.gray_u8);
-            }
+            slot_img.copyTo(ws.full.gray_u8);
         }
         gray_u8_ready = true;
     }
@@ -496,8 +241,7 @@ struct SkillNameUpdater::SlotPreparedContext {
         ensure_half_u8();
         const cv::Size quarter_sz(ws.half.gray_u8.cols / 2, ws.half.gray_u8.rows / 2);
         cv::resize(ws.half.gray_u8, ws.quarter.gray_u8, quarter_sz, 0.0, 0.0, cv::INTER_AREA);
-        ws.quarter.gray_u8.convertTo(ws.quarter.gray_f32, CV_32F);
-        cv::integral(ws.quarter.gray_u8, ws.quarter.sum_f64, ws.quarter.sqsum_f64, CV_64F, CV_64F);
+        zncc_finalize_level(ws.quarter);
         quarter_ready = true;
     }
 
@@ -507,8 +251,7 @@ struct SkillNameUpdater::SlotPreparedContext {
             return;
         }
         ensure_half_u8();
-        ws.half.gray_u8.convertTo(ws.half.gray_f32, CV_32F);
-        cv::integral(ws.half.gray_u8, ws.half.sum_f64, ws.half.sqsum_f64, CV_64F, CV_64F);
+        zncc_finalize_level(ws.half);
         half_ready = true;
     }
 
@@ -518,8 +261,7 @@ struct SkillNameUpdater::SlotPreparedContext {
             return;
         }
         ensure_gray_u8();
-        ws.full.gray_u8.convertTo(ws.full.gray_f32, CV_32F);
-        cv::integral(ws.full.gray_u8, ws.full.sum_f64, ws.full.sqsum_f64, CV_64F, CV_64F);
+        zncc_finalize_level(ws.full);
         full_ready = true;
     }
 };
@@ -539,9 +281,12 @@ SkillNameUpdater::SkillNameUpdater(BattleCatalog& catalog)
         BAAS_LOG_ERROR(kLog, "slot_region_count_mismatch",
                 "region_count", each_skill_match_template_region.size(),
                 "slot_count", catalog.slot_count);
+        // Leave the updater inert: update() never touches templates without regions.
+        each_skill_match_template_region.clear();
         return;
     }
-    _threshold = cfg->getDouble("/BAAS/auto_fight/Skill/threshold");
+    const double threshold = cfg->getDouble("/BAAS/auto_fight/Skill/threshold");
+    _threshold = std::isfinite(threshold) ? std::clamp(threshold, 0.0, 1.0) : 0.8;
     _rgb_diff = static_cast<std::uint8_t>(cfg->getUInt("/BAAS/auto_fight/Skill/rgb_diff"));
     _init_skill_estimated_match_template_cost(catalog);
     _init_prepared_templates(catalog);
@@ -554,12 +299,17 @@ UpdaterResult SkillNameUpdater::update(const UpdaterRoundRequest& req)
         return out;
     }
 
+    // Only skills prepared at construction are matchable; later catalog growth is ignored safely.
+    const std::size_t skill_count = (std::min)(catalog_.all_possible_skills.size(), prepared_skills_.size());
+    if (skill_count == 0 || each_skill_match_template_region.empty()) {
+        return out;
+    }
+
     const cv::Mat& canonical = req.frame.canonical_1280();
     if (canonical.empty() || (canonical.type() != CV_8UC3 && canonical.type() != CV_8UC1)) {
         return out;
     }
 
-    const std::size_t skill_count = catalog_.all_possible_skills.size();
     auto& ws = thread_workspace();
     ws.appeared_mask.assign(skill_count, 0);
     for (const auto& skill : req.prior_skills) {
@@ -775,8 +525,6 @@ void SkillNameUpdater::_init_prepared_templates(const BattleCatalog& catalog)
             cv::cvtColor(raw.template_image, gray_u8, cv::COLOR_BGR2GRAY);
             out.has_bgr = build_bgr_template(
                     raw.template_image,
-                    out.full_bgr.width,
-                    out.full_bgr.height,
                     out.full_bgr.inv_norm,
                     out.full_bgr.zero_mean_bgr
             );
@@ -784,22 +532,12 @@ void SkillNameUpdater::_init_prepared_templates(const BattleCatalog& catalog)
             gray_u8 = raw.template_image;
         }
 
-        out.has_full_gray = build_gray_template(
-                gray_u8,
-                out.full_gray.width,
-                out.full_gray.height,
-                out.full_gray.zero_mean_unit_norm
-        );
+        out.has_full_gray = zncc_build_gray_template(gray_u8, out.full_gray);
 
         if (out.has_full_gray && out.width >= kMinHalfScaleDim && out.height >= kMinHalfScaleDim) {
             cv::Mat half_gray_u8;
             cv::resize(gray_u8, half_gray_u8, cv::Size(out.width / 2, out.height / 2), 0.0, 0.0, cv::INTER_AREA);
-            out.has_half = build_gray_template(
-                    half_gray_u8,
-                    out.half_gray.width,
-                    out.half_gray.height,
-                    out.half_gray.zero_mean_unit_norm
-            );
+            out.has_half = zncc_build_gray_template(half_gray_u8, out.half_gray);
             if (out.has_half && out.width >= kMinQuarterScaleDim && out.height >= kMinQuarterScaleDim) {
                 cv::Mat quarter_gray_u8;
                 cv::resize(
@@ -810,12 +548,7 @@ void SkillNameUpdater::_init_prepared_templates(const BattleCatalog& catalog)
                         0.0,
                         cv::INTER_AREA
                 );
-                out.has_quarter = build_gray_template(
-                        quarter_gray_u8,
-                        out.quarter_gray.width,
-                        out.quarter_gray.height,
-                        out.quarter_gray.zero_mean_unit_norm
-                );
+                out.has_quarter = zncc_build_gray_template(quarter_gray_u8, out.quarter_gray);
             }
         }
 
@@ -852,6 +585,9 @@ bool SkillNameUpdater::_template_appear(
         return false;
     }
 
+    // _threshold is sanitized to [0, 1] at construction.
+    const float thresh = static_cast<float>(_threshold);
+
     // Pure-chromatic fallback: template has non-zero BGR variance but zero grayscale variance.
     if (!prepared.has_full_gray) {
         if (raw_tmp.template_image.empty()) {
@@ -862,7 +598,7 @@ bool SkillNameUpdater::_template_appear(
         double max_val = 0.0;
         cv::Point max_loc;
         cv::minMaxLoc(match_result, nullptr, &max_val, nullptr, &max_loc);
-        if (max_val < _threshold) {
+        if (!std::isfinite(max_val) || max_val < _threshold) {
             return false;
         }
         if (max_loc.x < 0 || max_loc.y < 0 ||
@@ -883,18 +619,9 @@ bool SkillNameUpdater::_template_appear(
         slot_ctx.ensure_quarter();
         if (prepared.quarter_gray.width <= slot_ctx.ws.quarter.gray_f32.cols &&
             prepared.quarter_gray.height <= slot_ctx.ws.quarter.gray_f32.rows) {
-            const float quarter_thresh = std::clamp(
-                    static_cast<float>(_threshold) - 0.30f,
-                    0.35f,
-                    static_cast<float>(_threshold)
-            );
-            const ZnccHit quarter = match_zncc_simd(
-                    slot_ctx.ws.quarter,
-                    prepared.quarter_gray.width,
-                    prepared.quarter_gray.height,
-                    prepared.quarter_gray.zero_mean_unit_norm.data(),
-                    cv::Rect{},
-                    quarter_thresh
+            const float quarter_thresh = relaxed_threshold(thresh, 0.30f);
+            const ZnccHit quarter = zncc_match_pruned(
+                    slot_ctx.ws.quarter, prepared.quarter_gray, cv::Rect{}, quarter_thresh
             );
             if (quarter.score < quarter_thresh) {
                 return false;
@@ -916,18 +643,9 @@ bool SkillNameUpdater::_template_appear(
         slot_ctx.ensure_half();
         if (prepared.half_gray.width <= slot_ctx.ws.half.gray_f32.cols &&
             prepared.half_gray.height <= slot_ctx.ws.half.gray_f32.rows) {
-            const float coarse_thresh = std::clamp(
-                    static_cast<float>(_threshold) - 0.25f,
-                    0.35f,
-                    static_cast<float>(_threshold)
-            );
-            const ZnccHit coarse = match_zncc_simd(
-                    slot_ctx.ws.half,
-                    prepared.half_gray.width,
-                    prepared.half_gray.height,
-                    prepared.half_gray.zero_mean_unit_norm.data(),
-                    half_bounds,
-                    coarse_thresh
+            const float coarse_thresh = relaxed_threshold(thresh, 0.25f);
+            const ZnccHit coarse = zncc_match_pruned(
+                    slot_ctx.ws.half, prepared.half_gray, half_bounds, coarse_thresh
             );
             if (coarse.score < coarse_thresh) {
                 return false;
@@ -945,17 +663,8 @@ bool SkillNameUpdater::_template_appear(
 
     // Stage B: localized 1.0x grayscale SIMD ZNCC refinement.
     slot_ctx.ensure_full();
-    const float fine_gray_thresh = prepared.has_bgr
-            ? (std::max)(0.35f, static_cast<float>(_threshold) - 0.08f)
-            : static_cast<float>(_threshold);
-    const ZnccHit fine = match_zncc_simd(
-            slot_ctx.ws.full,
-            prepared.full_gray.width,
-            prepared.full_gray.height,
-            prepared.full_gray.zero_mean_unit_norm.data(),
-            fine_bounds,
-            fine_gray_thresh
-    );
+    const float fine_gray_thresh = prepared.has_bgr ? relaxed_threshold(thresh, 0.08f) : thresh;
+    const ZnccHit fine = zncc_match_pruned(slot_ctx.ws.full, prepared.full_gray, fine_bounds, fine_gray_thresh);
     if (fine.score < fine_gray_thresh) {
         return false;
     }

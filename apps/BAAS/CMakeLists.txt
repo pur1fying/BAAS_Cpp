@@ -74,6 +74,7 @@ set(
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/ObjectPositionUpdater.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/SkillCostUpdater.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/SkillNameUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/module/auto_fight/screenshot_data/ZnccTemplateMatcher.cpp"
 )
 
 add_library(

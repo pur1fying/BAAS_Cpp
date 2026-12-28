@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -934,6 +935,94 @@ void test_ort_and_yolo_safety()
     }
 }
 
+void test_rotate_crop_huge_box_edge_cap()
+{
+    // Huge or int-overflowing box edges must be capped (32768 px) instead of allocating GBs or casting UB.
+    const cv::Mat src(720, 1280, CV_8UC3, cv::Scalar(1, 2, 3));
+    const cv::Mat wide = baas::getRotateCropImage(src, {{0, 0}, {500000000, 0}, {500000000, 10}, {0, 10}});
+    require_true(wide.cols == 32768 && wide.rows == 10, "getRotateCropImage must cap a 5e8 px edge at 32768");
+    const cv::Mat overflow = baas::getRotateCropImage(
+            src, {{-2000000000, 0}, {2000000000, 0}, {2000000000, 10}, {-2000000000, 10}}
+    );
+    require_true(overflow.cols == 32768 && overflow.rows == 10,
+                 "getRotateCropImage must cap a 4e9 px edge at 32768 without int overflow");
+}
+
+void test_yolo_letterbox_external_buffer_and_fused_blob_parity()
+{
+    BAAS_Yolo_v8 yolo;
+
+    // An external-memory Out (u == nullptr) overlapping In must never be reused as the canvas.
+    {
+        std::vector<unsigned char> raw(static_cast<std::size_t>(640) * 640 * 3, 0);
+        cv::Mat ext_out(640, 640, CV_8UC3, raw.data());
+        cv::Mat ext_in(320, 640, CV_8UC3, raw.data() + static_cast<std::size_t>(320) * 640 * 3);
+        cv::randu(ext_in, cv::Scalar::all(1), cv::Scalar::all(256));
+        const cv::Mat in_before = ext_in.clone();
+        (void)yolo.preprocess_input_image_with_scale(ext_in, ext_out);
+        require_true(cv::norm(ext_in, in_before, cv::NORM_INF) == 0.0,
+                     "letterbox must not write through an external Out buffer that overlaps In");
+        require_true(ext_out.data != raw.data() && ext_out.rows == 640 && ext_out.cols == 640,
+                     "letterbox must allocate its own canvas for external-memory Out");
+    }
+
+    // Fused run_session packing must equal preprocess_input_image_with_scale + fill_yolo_blob, bit for bit.
+    cv::RNG rng(20261231);
+    cv::Mat storage(402, 650, CV_8UC3);
+    rng.fill(storage, cv::RNG::UNIFORM, 0, 256);
+    std::vector<cv::Mat> inputs = {storage(cv::Rect(3, 1, 640, 400))};
+    for (const cv::Size sz : {cv::Size(1280, 720), cv::Size(720, 1280), cv::Size(7, 3), cv::Size(1, 1), cv::Size(641, 2)}) {
+        for (const int type : {CV_8UC3, CV_8UC1}) {
+            cv::Mat img(sz, type);
+            rng.fill(img, cv::RNG::UNIFORM, 0, 256);
+            inputs.push_back(img);
+        }
+    }
+    for (const cv::Mat& input : inputs) {
+        cv::Mat canvas;
+        (void)yolo.preprocess_input_image_with_scale(input, canvas);
+        const float x_scale = static_cast<float>(input.cols) / 640.0f;
+        const float y_scale = static_cast<float>(input.rows) / 640.0f;
+        const float scale = (std::max)(x_scale, y_scale);
+        const int cols = x_scale >= y_scale
+                ? 640
+                : std::clamp(static_cast<int>(static_cast<float>(input.cols) / scale), 1, 640);
+        const int rows = y_scale >= x_scale
+                ? 640
+                : std::clamp(static_cast<int>(static_cast<float>(input.rows) / scale), 1, 640);
+        cv::Mat resized;
+        if (input.cols != cols || input.rows != rows) {
+            cv::resize(input, resized, cv::Size(cols, rows));
+        } else {
+            resized = input;
+        }
+
+        std::vector<float> ref32;
+        std::vector<float> got32;
+        std::vector<Ort::Float16_t> ref16;
+        std::vector<Ort::Float16_t> got16;
+        baas::fill_yolo_blob(canvas, ref32);
+        baas::fill_yolo_blob(canvas, ref16);
+        baas::fill_yolo_letterbox_blob(resized, 640, 640, got32);
+        baas::fill_yolo_letterbox_blob(resized, 640, 640, got16);
+        require_true(ref32.size() == got32.size() &&
+                     std::memcmp(ref32.data(), got32.data(), ref32.size() * sizeof(float)) == 0,
+                     "fused FP32 letterbox blob must be bit-exact vs preprocess + fill_yolo_blob");
+        require_true(ref16.size() == got16.size() &&
+                     std::memcmp(ref16.data(), got16.data(), ref16.size() * sizeof(Ort::Float16_t)) == 0,
+                     "fused FP16 letterbox blob must be bit-exact vs preprocess + fill_yolo_blob");
+    }
+
+    bool rejected_oversized = false;
+    try {
+        std::vector<float> blob;
+        baas::fill_yolo_letterbox_blob(cv::Mat(700, 10, CV_8UC3, cv::Scalar::all(0)), 640, 640, blob);
+    } catch (const ValueError&) {
+        rejected_oversized = true;
+    }
+    require_true(rejected_oversized, "fill_yolo_letterbox_blob must reject images larger than the target");
+}
+
 class ScopedTempDir {
 public:
     ScopedTempDir()
@@ -1494,6 +1583,8 @@ int main(int argc, char** argv)
     test_ort_shutdown_hook_guard_barrier();
     test_shared_model_cache_key_isolation();
     test_ort_and_yolo_safety();
+    test_rotate_crop_huge_box_edge_cap();
+    test_yolo_letterbox_external_buffer_and_fused_blob_parity();
 
     const std::filesystem::path ocr_models_dir = find_ocr_models_dir(argc > 0 ? argv[0] : nullptr);
     require_true(!ocr_models_dir.empty(), "failed to locate resource/ocr_models for lazy DbNet tests");

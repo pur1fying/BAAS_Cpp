@@ -54,9 +54,9 @@
    - 配置数据用公开字段普通 `struct`，算子类（`BaseFeature`、`BaseProcedure`、`BaseCondition`）初始化后不可变（执行方法标 `const`），循环计数、匹配缓存与临时帧放栈上或宿主缓存。
    - 只读判断算子接收纯数据快照（`FeatureContext`、`BattleSnapshot`）；有副作用算子接收窄接口（`ProcedureContext`、`BattleActionContext`）；`AutoFight` 经 `apps/BAAS/include/module/auto_fight/BattleSessionContext.h` 解耦，**零 `BAAS.h` 依赖**（`AutoFightExecutionTest.cpp` 编译期硬门禁）。
    - **严禁在 `feature/`、`procedure/`、`device/`、`ocr/`、`yolo/`、`conditions/` 或 `BattleSessionContext.h` 中 `#include "BAAS.h"`、前向声明 `class BAAS;` 或新增 `friend class`。**
-2. **四层单向 CMake 目标图（禁用根级单体 `GLOB_RECURSE`，全生产目标严格 `/W3`）**：
+2. **四层单向 CMake 目标图（禁用根级单体 `GLOB_RECURSE`，核心生产目标严格 `/W3`）**：
    - `Layer 0`（`BAAS::CoreTypes`、`BAAS::AutoFightWorkflowCore`、`BAAS::AutoFightAuthoringPure`）→ `Layer 1`（`BAAS::TextUtil` 零 OpenCV、`BAAS::ProcessUtil` 无 shell、原生 MPSC `BAAS::Logging`（`BAASLogSystem`/`BAASModuleLogger`，**构建与运行期零 `spdlog`**，支持 `STDERR_ONLY`/`FILE_ONLY`/`NULL_SINK`/`STDERR_AND_FILE` 与脱敏）、只读零 DOM SAX `BAAS::OcrRuntimeSettings`、`BAAS::ImageUtil`、`BAAS::ConfigAndResource`（不含 `<opencv2/opencv.hpp>` 的 `BAASConfig.h` 与不可变 `shared_ptr` `BAASStaticConfig`）、RAII `BAAS::Ipc`、`BAAS::OrtRuntime`/`OcrEngine`/`YoloEngine`）→ `Layer 2`（不可变 `shared_ptr` 快照 `BAAS::Feature`/`BAAS::Procedure`、RAII `BAAS::Device` 探测禁 `config->save()`、`BAAS::OcrServer`）→ `Layer 3/4`（`BAAS::Runtime`、`BAAS_auto_fight_runtime`、`BAAS::CliCore`、`BAAS::WorkflowCheckCli`、`BAAS::AppHost`、`BAAS_APP`）。
-   - 默认 **`BAAS_BUNDLE_ADB=OFF`**；全生产目标启用严格 **`/W3`**（GCC/Clang `-Wall -Wextra`，仅 vendored `clipper.cpp` 例外）；严禁生产目标链接 `benchmark` 或调用 `system("pause")`。
+   - 默认 **`BAAS_BUNDLE_ADB=OFF`**；核心/运行时/CLI 与 `BAAS_APP` 目标启用严格 **`/W3`**（GCC/Clang `-Wall -Wextra`；vendored `clipper.cpp` 为 `/W0`，`AutoFightWorkflow`/`Authoring` 系列、`BAAS_ocr_server`、`BAAS_battle_recorder` 暂未启用）；严禁生产目标链接 `benchmark` 或调用 `system("pause")`。
 3. **并发、不可变快照与跨线程生命周期**：
    - 停止标志用 `std::atomic<bool>`，`condition_variable::wait` 必带谓词；`ThreadPool`（`include/ThreadPool.h`）采用单互斥 `std::queue`（**`include/SafeQueue.h` 已移除**），构造即启线程、析构排空并拒绝 `shutdown()` 后提交。
    - `BAASFeature`、`BAASProcedure`、`BAASStaticConfig` 与 `BAAS::ocr_backend_` 统一以不可变 `shared_ptr` 快照发布并在锁外销毁旧对象；`AutoFight` 拆分为只读 `BattleCatalog`、单轮不可变 `UpdaterRoundRequest` 与主线程独占 `BattleSnapshot`，经 `BattleUpdaterScheduler` 汇合并由 `StateExitDrainGuard` 在状态退出/切换前排空在途任务，禁嵌套引擎子线程池。
@@ -66,7 +66,7 @@
 5. **统一图像帧存储与使用标准（`ScreenshotFrame` / `FramePool`，方案 B）**：
    - 全仓截图统一为**不可变 `ScreenshotFrame`**（L1 `BAAS::ImageUtil`，不污染 L0），行连续、top-down、`CV_8UC3` **BGR**；发布后禁就地改像素，跨模块/线程共享仅拷贝句柄（O(1) 引用计数，禁整帧 `.clone()`）。
    - 截图后端（`Nemu`/`LDOpenGL`/`Scrcpy`/`Adb`）禁持中转 `cv::Mat` 或 `.clone()`，统一从 `FramePool` 申槽直写并发布（归零自动回池，稳态零 `malloc/free`）；`Nemu` 在单趟融合核完成自底向上 RGBA→BGR 与垂直翻转。
-   - **双视图按需消费**：保留 `native()` 并经 `std::call_once` 懒生成长边 `1280` `canonical_1280()`（原生 1280 零拷贝直返）：`BAAS::ocr*`、`BossHealthUpdater`、`BattleTimeUpdater`、`SkillCostUpdater`、`JudgePointRGBRangeFeature` 及调试导出用 **`native()` / `crop_native_from_1280()`**；`MatchTemplateFeature`、`FilterRGBMatchTemplateFeature`、`CostUpdater`、`SkillNameUpdater`、`ObjectPositionUpdater`（YOLO，对齐 1280 逻辑坐标）用 **`canonical_1280()` / `crop_canonical_1280()`**；`Procedure` 仅经 `ProcedureContext` 驱动；局部 ROI 视图禁脱离 `ScreenshotFrame` 生命周期传递；`FeatureCache` 保持显式失效（`set_frame()` 不隐式清空）。
+   - **双视图按需消费**：保留 `native()` 并经 `std::call_once` 懒生成长边 `1280` `canonical_1280()`（原生 1280 零拷贝直返）：`IOcrBackend` 调用方、`BossHealthUpdater`、`BattleTimeUpdater`、`SkillCostUpdater`、`JudgePointRGBRangeFeature` 及调试导出用 **`native()` / `crop_native_from_1280()`**；`MatchTemplateFeature`、`FilterRGBMatchTemplateFeature`、`CostUpdater`、`SkillNameUpdater`、`ObjectPositionUpdater`（YOLO，对齐 1280 逻辑坐标）用 **`canonical_1280()` / `crop_canonical_1280()`**；`Procedure` 仅经 `ProcedureContext` 驱动；局部 ROI 视图禁脱离 `ScreenshotFrame` 生命周期传递；`FeatureCache` 保持显式失效（`set_frame()` 不隐式清空）。
 
 ---
 

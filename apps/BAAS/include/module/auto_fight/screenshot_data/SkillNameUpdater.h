@@ -2,13 +2,13 @@
 #define BAAS_CPP_MODULE_AUTO_FIGHT_SCREENSHOT_DATA_SKILLNAMEUPDATER_H_
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "BAASTypes.h"
 #include "module/auto_fight/screenshot_data/BaseDataUpdater.h"
+#include "module/auto_fight/screenshot_data/ZnccTemplateMatcher.h"
 
 BAAS_NAMESPACE_BEGIN
 
@@ -25,15 +25,7 @@ public:
     void display_data(const BattleSnapshot& snapshot) const override;
 
 private:
-    struct PreparedGrayTemplate {
-        int width = 0;
-        int height = 0;
-        std::vector<float> zero_mean_unit_norm;
-    };
-
     struct PreparedBgrTemplate {
-        int width = 0;
-        int height = 0;
         double inv_norm = 0.0;
         std::vector<float> zero_mean_bgr;
     };
@@ -48,9 +40,9 @@ private:
         bool has_half = false;
         bool has_full_gray = false;
         bool has_bgr = false;
-        PreparedGrayTemplate full_gray;
-        PreparedGrayTemplate half_gray;
-        PreparedGrayTemplate quarter_gray;
+        ZnccGrayTemplate full_gray;
+        ZnccGrayTemplate half_gray;
+        ZnccGrayTemplate quarter_gray;
         PreparedBgrTemplate full_bgr;
     };
 

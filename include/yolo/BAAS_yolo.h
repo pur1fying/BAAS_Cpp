@@ -19,6 +19,22 @@ void fill_yolo_blob(const cv::Mat& rgb, std::vector<float>& blob);
 
 void fill_yolo_blob(const cv::Mat& rgb, std::vector<Ort::Float16_t>& blob);
 
+// Packs an already-resized 8-bit BGR/gray image into a top-left aligned, zero-padded RGB CHW blob
+// (the fused run_session path; equals preprocess_input_image_with_scale + fill_yolo_blob).
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<float>& blob
+);
+
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Ort::Float16_t>& blob
+);
+
 void decode_yolo_output(
         const cv::Mat& output,
         std::size_t class_count,

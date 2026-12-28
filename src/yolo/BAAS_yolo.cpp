@@ -105,7 +105,7 @@ void pack_1ch_row(
         Scalar* dst0,
         Scalar* dst1,
         Scalar* dst2
-) noexcept
+)
 {
     if constexpr (std::is_same_v<Scalar, float>) {
         constexpr float kInv255 = static_cast<float>(1.0 / 255.0);
@@ -170,7 +170,7 @@ void pack_3ch_row_f16(
         Ort::Float16_t* dst0,
         Ort::Float16_t* dst1,
         Ort::Float16_t* dst2
-) noexcept
+)
 {
     // L1-resident tiled SIMD deinterleave (3 x 4 KiB = 12 KiB) + OpenCV F16C/NEON convertTo.
     constexpr std::size_t kTilePixels = 4096;
@@ -224,7 +224,6 @@ void pack_3ch_row_f16(
         );
         base += chunk;
     }
-    cv::vx_cleanup();
 }
 
 template <typename Scalar>
@@ -245,10 +244,10 @@ void pack_rgb_planes(const cv::Mat& rgb, std::vector<Scalar>& blob)
     if (rgb.isContinuous()) {
         if constexpr (std::is_same_v<Scalar, float>) {
             pack_3ch_row_f32<false>(rgb.ptr<std::uint8_t>(0), plane_size, dst0, dst1, dst2);
-            cv::vx_cleanup();
         } else {
             pack_3ch_row_f16<false>(rgb.ptr<std::uint8_t>(0), plane_size, dst0, dst1, dst2);
         }
+        cv::vx_cleanup();
         return;
     }
 
@@ -265,9 +264,7 @@ void pack_rgb_planes(const cv::Mat& rgb, std::vector<Scalar>& blob)
             );
         }
     }
-    if constexpr (std::is_same_v<Scalar, float>) {
-        cv::vx_cleanup();
-    }
+    cv::vx_cleanup();
 }
 
 template <typename Scalar>
@@ -322,10 +319,23 @@ void pack_letterbox_to_blob(
         std::fill_n(dst1 + bottom_off, bottom_count, zero_val);
         std::fill_n(dst2 + bottom_off, bottom_count, zero_val);
     }
+    cv::vx_cleanup();
+}
 
-    if constexpr (std::is_same_v<Scalar, float>) {
-        cv::vx_cleanup();
+template <typename Scalar>
+void checked_letterbox_to_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Scalar>& blob
+)
+{
+    if (resized.empty() || (resized.type() != CV_8UC3 && resized.type() != CV_8UC1) ||
+        target_height <= 0 || target_width <= 0 ||
+        resized.rows > target_height || resized.cols > target_width) {
+        throw ValueError("YOLO letterbox input must be a non-empty 8-bit BGR/gray image within the target size.");
     }
+    pack_letterbox_to_blob(resized, target_height, target_width, blob);
 }
 
 struct YoloThreadScratch {
@@ -420,6 +430,26 @@ void fill_yolo_blob(const cv::Mat& rgb, std::vector<Ort::Float16_t>& blob)
     pack_rgb_planes(rgb, blob);
 }
 
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<float>& blob
+)
+{
+    checked_letterbox_to_blob(resized, target_height, target_width, blob);
+}
+
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Ort::Float16_t>& blob
+)
+{
+    checked_letterbox_to_blob(resized, target_height, target_width, blob);
+}
+
 float BAAS_Yolo_v8::preprocess_input_image_with_scale(
         const cv::Mat& In,
         cv::Mat& Out
@@ -452,7 +482,7 @@ float BAAS_Yolo_v8::preprocess_input_image_with_scale(
     const bool can_reuse_out =
             Out.rows == height && Out.cols == width && Out.type() == CV_8UC3 &&
             Out.isContinuous() && Out.data != In.data &&
-            (Out.u == nullptr || Out.u->refcount == 1);
+            Out.u != nullptr && Out.u->refcount == 1;
     cv::Mat canvas = can_reuse_out ? Out : cv::Mat(height, width, CV_8UC3);
     cv::Mat region = canvas(cv::Rect(0, 0, cols, rows));
     cv::cvtColor(*resized_ptr, region, In.channels() == 3 ? cv::COLOR_BGR2RGB : cv::COLOR_GRAY2RGB);
@@ -815,8 +845,9 @@ void decode_yolo_output(
     scratch.cand_scores.clear();
     scratch.cand_boxes.clear();
     scratch.active_classes.clear();
-    if (mode == GROUP_NMS && scratch.class_counts.size() < class_count) {
-        scratch.class_counts.resize(class_count, 0);
+    if (mode == GROUP_NMS) {
+        // Re-zero on every call: a prior exception may have left stale per-class counts behind.
+        scratch.class_counts.assign(class_count, 0);
         scratch.class_offsets.resize(class_count, 0);
     }
 

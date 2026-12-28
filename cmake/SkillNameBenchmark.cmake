@@ -14,6 +14,7 @@ set(
         "${CMAKE_CURRENT_LIST_DIR}/../apps/benchmarks/skill_name/baas_skill_name_benchmark.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../apps/BAAS/src/module/auto_fight/screenshot_data/BaseDataUpdater.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../apps/BAAS/src/module/auto_fight/screenshot_data/SkillNameUpdater.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../apps/BAAS/src/module/auto_fight/screenshot_data/ZnccTemplateMatcher.cpp"
 )
 
 set(BAAS_SKILL_NAME_HAS_AVX2_TU OFF)

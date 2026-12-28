@@ -1,3 +1,11 @@
+// normalize_ocr_input must keep multiply and subtract as two separately rounded FP32 operations
+// (bit-exact with f77e92a); disable FMA contraction before any header, including OpenCV intrinsics.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include "ocr/OcrUtils.h"
 
 #include <algorithm>
@@ -134,8 +142,13 @@ cv::Mat getRotateCropImage(
     const double dy_w = static_cast<double>(box[0].y) - static_cast<double>(box[1].y);
     const double dx_h = static_cast<double>(box[0].x) - static_cast<double>(box[3].x);
     const double dy_h = static_cast<double>(box[0].y) - static_cast<double>(box[3].y);
-    const int imgCropWidth = (std::max)(1, static_cast<int>(std::sqrt(dx_w * dx_w + dy_w * dy_w)));
-    const int imgCropHeight = (std::max)(1, static_cast<int>(std::sqrt(dx_h * dx_h + dy_h * dy_h)));
+    // Cap output edges before the int cast: blocks multi-GB allocations and double->int overflow UB.
+    const auto crop_edge = [](double len) noexcept {
+        constexpr double kMaxCropEdge = 32768.0;
+        return static_cast<int>(std::isfinite(len) ? (std::min)((std::max)(len, 1.0), kMaxCropEdge) : 1.0);
+    };
+    const int imgCropWidth = crop_edge(std::sqrt(dx_w * dx_w + dy_w * dy_w));
+    const int imgCropHeight = crop_edge(std::sqrt(dx_h * dx_h + dy_h * dy_h));
 
     cv::Mat partImg;
     if (raw_left >= raw_right || raw_top >= raw_bottom) {
@@ -343,9 +356,6 @@ cv::RotatedRect unClip(
 
 namespace {
 
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
 inline void store_normalized_u8_vec(
         const cv::v_uint8& v,
         const cv::v_float32& v_scale,
@@ -381,9 +391,6 @@ inline void store_normalized_u8_vec(
     );
 }
 
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
 void normalize_bgr_row_to_chw(
         const std::uint8_t* src_row,
         std::size_t pixel_count,
