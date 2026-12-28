@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <utility>
+
+#include <opencv2/core/hal/intrin.hpp>
 
 #include "BAASExceptions.h"
 #include "log/BAASModuleLogger.h"
@@ -95,6 +99,70 @@ void CrnnNet::initModel(
     character2Index[" "] = keys.size() - 1;
 }
 
+namespace {
+
+// Deterministic finite argmax: ignores NaN/+Inf/-Inf, breaks ties by first index,
+// and falls back to blank (0) when no element in the row is finite.
+std::size_t argmax_finite_row(std::span<const float> row) noexcept
+{
+    const std::size_t n = row.size();
+    const float* ptr = row.data();
+    float best_val = -std::numeric_limits<float>::infinity();
+    std::size_t best_idx = 0;
+    bool found_finite = false;
+
+    const std::size_t lanes = static_cast<std::size_t>(cv::VTraits<cv::v_float32>::vlanes());
+    const std::size_t step = 8 * lanes;
+    cv::v_float32 v_best = cv::vx_setall_f32(best_val);
+
+    std::size_t i = 0;
+    for (; i + step <= n; i += step) {
+        // IEEE-754 ordered > naturally skips NaN and -Inf at zero cost;
+        // rare +Inf lanes enter the cold block where std::isfinite filters them out.
+        const cv::v_float32 g01 = cv::v_or(
+                cv::v_gt(cv::vx_load(ptr + i), v_best),
+                cv::v_gt(cv::vx_load(ptr + i + lanes), v_best)
+        );
+        const cv::v_float32 g23 = cv::v_or(
+                cv::v_gt(cv::vx_load(ptr + i + 2 * lanes), v_best),
+                cv::v_gt(cv::vx_load(ptr + i + 3 * lanes), v_best)
+        );
+        const cv::v_float32 g45 = cv::v_or(
+                cv::v_gt(cv::vx_load(ptr + i + 4 * lanes), v_best),
+                cv::v_gt(cv::vx_load(ptr + i + 5 * lanes), v_best)
+        );
+        const cv::v_float32 g67 = cv::v_or(
+                cv::v_gt(cv::vx_load(ptr + i + 6 * lanes), v_best),
+                cv::v_gt(cv::vx_load(ptr + i + 7 * lanes), v_best)
+        );
+        if (cv::v_check_any(cv::v_or(cv::v_or(g01, g23), cv::v_or(g45, g67)))) {
+            for (std::size_t k = i; k < i + step; ++k) {
+                const float val = ptr[k];
+                if (std::isfinite(val) && (!found_finite || val > best_val)) {
+                    best_val = val;
+                    best_idx = k;
+                    found_finite = true;
+                }
+            }
+            if (found_finite) {
+                v_best = cv::vx_setall_f32(best_val);
+            }
+        }
+    }
+
+    for (; i < n; ++i) {
+        const float val = ptr[i];
+        if (std::isfinite(val) && (!found_finite || val > best_val)) {
+            best_val = val;
+            best_idx = i;
+            found_finite = true;
+        }
+    }
+    return found_finite ? best_idx : 0;
+}
+
+} // namespace
+
 TextLine decode_ctc_scores(
         std::span<const float> scores,
         std::size_t class_count,
@@ -118,23 +186,31 @@ TextLine decode_ctc_scores(
         scores = scores.subspan(class_count);
         std::size_t best = 0;
         if (candidates.empty()) {
-            const auto peak = std::max_element(row.begin(), row.end());
-            best = static_cast<std::size_t>(peak - row.begin());
+            best = argmax_finite_row(row);
         } else {
-            // Scan the requested columns directly, keeping the first index on a tie.
-            best = *std::max_element(
-                    candidates.begin(),
-                    candidates.end(),
-                    [row](std::size_t a, std::size_t b) {
-                        return row[a] < row[b];
-                    }
-            );
+            // Scan requested columns directly, ignoring NaN/Inf and keeping first index on ties.
+            float best_val = -std::numeric_limits<float>::infinity();
+            bool found_finite = false;
+            for (const std::size_t idx : candidates) {
+                const float val = row[idx];
+                if (std::isfinite(val) && (!found_finite || val > best_val)) {
+                    best_val = val;
+                    best = idx;
+                    found_finite = true;
+                }
+            }
+            if (!found_finite) {
+                best = 0;
+            }
         }
         if (best != 0 && best < keys.size() && best != previous) {
             line.text.append(keys[best]);
             line.charScores.push_back(row[best]);
         }
         previous = best;
+    }
+    if (candidates.empty()) {
+        cv::vx_cleanup();
     }
     return line;
 }
@@ -166,11 +242,15 @@ TextLine CrnnNet::recognize_line(
     const float scale = static_cast<float>(dstHeight) / static_cast<float>(src.rows);
     const int dstWidth = (std::max)(1, static_cast<int>(static_cast<float>(src.cols) * scale));
     cv::Mat srcResize;
-    cv::resize(src, srcResize, cv::Size(dstWidth, dstHeight));
+    const cv::Mat* input_img = &src;
+    if (src.cols != dstWidth || src.rows != dstHeight) {
+        cv::resize(src, srcResize, cv::Size(dstWidth, dstHeight));
+        input_img = &srcResize;
+    }
 
     // Each synchronous Run borrows only its calling thread's scratch storage.
     thread_local std::vector<float> input;
-    normalize_ocr_input(srcResize, meanValues, normValues, input);
+    normalize_ocr_input(*input_img, meanValues, normValues, input);
     const std::array<std::int64_t, 4> shape{1, 3, dstHeight, dstWidth};
     auto memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
     auto tensor = Ort::Value::CreateTensor<float>(

@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <fstream>
 #include <limits>
-#include <map>
 #include <sstream>
 #include <type_traits>
 
+#include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "BAASExceptions.h"
@@ -28,6 +29,203 @@ double current_time_ms() noexcept
     return static_cast<double>(cv::getTickCount()) / cv::getTickFrequency() * 1000.0;
 }
 
+inline void store_scaled_u8_vec_f32(
+        const cv::v_uint8& v,
+        const cv::v_float32& v_scale,
+        float* dst,
+        int f_lanes
+) noexcept
+{
+    cv::v_uint16 lo16;
+    cv::v_uint16 hi16;
+    cv::v_expand(v, lo16, hi16);
+
+    cv::v_uint32 u0;
+    cv::v_uint32 u1;
+    cv::v_uint32 u2;
+    cv::v_uint32 u3;
+    cv::v_expand(lo16, u0, u1);
+    cv::v_expand(hi16, u2, u3);
+
+    cv::v_store(dst, cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u0)), v_scale));
+    cv::v_store(dst + f_lanes, cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u1)), v_scale));
+    cv::v_store(dst + 2 * f_lanes, cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u2)), v_scale));
+    cv::v_store(dst + 3 * f_lanes, cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u3)), v_scale));
+}
+
+template <bool SwapRB>
+void pack_3ch_row_f32(
+        const std::uint8_t* src_row,
+        std::size_t pixel_count,
+        float* dst0,
+        float* dst1,
+        float* dst2
+) noexcept
+{
+    constexpr float kInv255 = static_cast<float>(1.0 / 255.0);
+    const std::size_t u8_lanes = static_cast<std::size_t>(cv::VTraits<cv::v_uint8>::vlanes());
+    const int f_lanes = cv::VTraits<cv::v_float32>::vlanes();
+    const cv::v_float32 v_scale = cv::vx_setall_f32(kInv255);
+
+    std::size_t x = 0;
+    for (; x + u8_lanes <= pixel_count; x += u8_lanes) {
+        cv::v_uint8 v0;
+        cv::v_uint8 v1;
+        cv::v_uint8 v2;
+        cv::v_load_deinterleave(src_row + x * 3, v0, v1, v2);
+        if constexpr (SwapRB) {
+            store_scaled_u8_vec_f32(v2, v_scale, dst0 + x, f_lanes);
+            store_scaled_u8_vec_f32(v1, v_scale, dst1 + x, f_lanes);
+            store_scaled_u8_vec_f32(v0, v_scale, dst2 + x, f_lanes);
+        } else {
+            store_scaled_u8_vec_f32(v0, v_scale, dst0 + x, f_lanes);
+            store_scaled_u8_vec_f32(v1, v_scale, dst1 + x, f_lanes);
+            store_scaled_u8_vec_f32(v2, v_scale, dst2 + x, f_lanes);
+        }
+    }
+
+    for (; x < pixel_count; ++x) {
+        const std::size_t off = x * 3;
+        if constexpr (SwapRB) {
+            dst0[x] = static_cast<float>(src_row[off + 2]) * kInv255;
+            dst1[x] = static_cast<float>(src_row[off + 1]) * kInv255;
+            dst2[x] = static_cast<float>(src_row[off + 0]) * kInv255;
+        } else {
+            dst0[x] = static_cast<float>(src_row[off + 0]) * kInv255;
+            dst1[x] = static_cast<float>(src_row[off + 1]) * kInv255;
+            dst2[x] = static_cast<float>(src_row[off + 2]) * kInv255;
+        }
+    }
+}
+
+template <typename Scalar>
+void pack_1ch_row(
+        const std::uint8_t* src_row,
+        std::size_t pixel_count,
+        Scalar* dst0,
+        Scalar* dst1,
+        Scalar* dst2
+)
+{
+    if constexpr (std::is_same_v<Scalar, float>) {
+        constexpr float kInv255 = static_cast<float>(1.0 / 255.0);
+        const std::size_t u8_lanes = static_cast<std::size_t>(cv::VTraits<cv::v_uint8>::vlanes());
+        const int f_lanes = cv::VTraits<cv::v_float32>::vlanes();
+        const cv::v_float32 v_scale = cv::vx_setall_f32(kInv255);
+
+        std::size_t x = 0;
+        for (; x + u8_lanes <= pixel_count; x += u8_lanes) {
+            const cv::v_uint8 v = cv::vx_load(src_row + x);
+            cv::v_uint16 lo16;
+            cv::v_uint16 hi16;
+            cv::v_expand(v, lo16, hi16);
+
+            cv::v_uint32 u0;
+            cv::v_uint32 u1;
+            cv::v_uint32 u2;
+            cv::v_uint32 u3;
+            cv::v_expand(lo16, u0, u1);
+            cv::v_expand(hi16, u2, u3);
+
+            const cv::v_float32 f0 = cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u0)), v_scale);
+            const cv::v_float32 f1 = cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u1)), v_scale);
+            const cv::v_float32 f2 = cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u2)), v_scale);
+            const cv::v_float32 f3 = cv::v_mul(cv::v_cvt_f32(cv::v_reinterpret_as_s32(u3)), v_scale);
+
+            cv::v_store(dst0 + x, f0);
+            cv::v_store(dst0 + x + f_lanes, f1);
+            cv::v_store(dst0 + x + 2 * f_lanes, f2);
+            cv::v_store(dst0 + x + 3 * f_lanes, f3);
+
+            cv::v_store(dst1 + x, f0);
+            cv::v_store(dst1 + x + f_lanes, f1);
+            cv::v_store(dst1 + x + 2 * f_lanes, f2);
+            cv::v_store(dst1 + x + 3 * f_lanes, f3);
+
+            cv::v_store(dst2 + x, f0);
+            cv::v_store(dst2 + x + f_lanes, f1);
+            cv::v_store(dst2 + x + 2 * f_lanes, f2);
+            cv::v_store(dst2 + x + 3 * f_lanes, f3);
+        }
+
+        for (; x < pixel_count; ++x) {
+            const float val = static_cast<float>(src_row[x]) * kInv255;
+            dst0[x] = val;
+            dst1[x] = val;
+            dst2[x] = val;
+        }
+    } else {
+        cv::Mat src_mat(1, static_cast<int>(pixel_count), CV_8UC1, const_cast<std::uint8_t*>(src_row));
+        cv::Mat dst0_mat(1, static_cast<int>(pixel_count), CV_16F, dst0);
+        src_mat.convertTo(dst0_mat, CV_16F, 1.0 / 255.0);
+        std::copy_n(dst0, pixel_count, dst1);
+        std::copy_n(dst0, pixel_count, dst2);
+    }
+}
+
+template <bool SwapRB>
+void pack_3ch_row_f16(
+        const std::uint8_t* src_row,
+        std::size_t pixel_count,
+        Ort::Float16_t* dst0,
+        Ort::Float16_t* dst1,
+        Ort::Float16_t* dst2
+)
+{
+    // L1-resident tiled SIMD deinterleave (3 x 4 KiB = 12 KiB) + OpenCV F16C/NEON convertTo.
+    constexpr std::size_t kTilePixels = 4096;
+    alignas(32) std::uint8_t tile0[kTilePixels];
+    alignas(32) std::uint8_t tile1[kTilePixels];
+    alignas(32) std::uint8_t tile2[kTilePixels];
+    const std::size_t u8_lanes = static_cast<std::size_t>(cv::VTraits<cv::v_uint8>::vlanes());
+
+    std::size_t base = 0;
+    while (base < pixel_count) {
+        const std::size_t chunk = (std::min)(kTilePixels, pixel_count - base);
+        const std::uint8_t* src_chunk = src_row + base * 3;
+        std::size_t x = 0;
+        for (; x + u8_lanes <= chunk; x += u8_lanes) {
+            cv::v_uint8 v0;
+            cv::v_uint8 v1;
+            cv::v_uint8 v2;
+            cv::v_load_deinterleave(src_chunk + x * 3, v0, v1, v2);
+            if constexpr (SwapRB) {
+                cv::v_store(tile0 + x, v2);
+                cv::v_store(tile1 + x, v1);
+                cv::v_store(tile2 + x, v0);
+            } else {
+                cv::v_store(tile0 + x, v0);
+                cv::v_store(tile1 + x, v1);
+                cv::v_store(tile2 + x, v2);
+            }
+        }
+        for (; x < chunk; ++x) {
+            const std::size_t off = x * 3;
+            if constexpr (SwapRB) {
+                tile0[x] = src_chunk[off + 2];
+                tile1[x] = src_chunk[off + 1];
+                tile2[x] = src_chunk[off + 0];
+            } else {
+                tile0[x] = src_chunk[off + 0];
+                tile1[x] = src_chunk[off + 1];
+                tile2[x] = src_chunk[off + 2];
+            }
+        }
+
+        const int chunk_i = static_cast<int>(chunk);
+        cv::Mat(1, chunk_i, CV_8UC1, tile0).convertTo(
+                cv::Mat(1, chunk_i, CV_16F, dst0 + base), CV_16F, 1.0 / 255.0
+        );
+        cv::Mat(1, chunk_i, CV_8UC1, tile1).convertTo(
+                cv::Mat(1, chunk_i, CV_16F, dst1 + base), CV_16F, 1.0 / 255.0
+        );
+        cv::Mat(1, chunk_i, CV_8UC1, tile2).convertTo(
+                cv::Mat(1, chunk_i, CV_16F, dst2 + base), CV_16F, 1.0 / 255.0
+        );
+        base += chunk;
+    }
+}
+
 template <typename Scalar>
 void pack_rgb_planes(const cv::Mat& rgb, std::vector<Scalar>& blob)
 {
@@ -36,29 +234,141 @@ void pack_rgb_planes(const cv::Mat& rgb, std::vector<Scalar>& blob)
     }
     constexpr int depth = std::is_same_v<Scalar, float> ? CV_32F : CV_16F;
     static_assert(sizeof(Scalar) == CV_ELEM_SIZE1(depth));
-    std::array<cv::Mat, 3> planes;
-    cv::split(rgb, planes.data());
-    blob.resize(planes.size() * rgb.total());
-    for (std::size_t channel = 0; channel < planes.size(); ++channel) {
-        cv::Mat dst(rgb.size(), depth, blob.data() + channel * rgb.total());
-        planes[channel].convertTo(dst, depth, 1.0 / 255.0);
+
+    const std::size_t plane_size = rgb.total();
+    blob.resize(3 * plane_size);
+    Scalar* dst0 = blob.data();
+    Scalar* dst1 = dst0 + plane_size;
+    Scalar* dst2 = dst1 + plane_size;
+
+    if (rgb.isContinuous()) {
+        if constexpr (std::is_same_v<Scalar, float>) {
+            pack_3ch_row_f32<false>(rgb.ptr<std::uint8_t>(0), plane_size, dst0, dst1, dst2);
+        } else {
+            pack_3ch_row_f16<false>(rgb.ptr<std::uint8_t>(0), plane_size, dst0, dst1, dst2);
+        }
+        cv::vx_cleanup();
+        return;
     }
+
+    const std::size_t cols = static_cast<std::size_t>(rgb.cols);
+    for (int y = 0; y < rgb.rows; ++y) {
+        const std::size_t row_off = static_cast<std::size_t>(y) * cols;
+        if constexpr (std::is_same_v<Scalar, float>) {
+            pack_3ch_row_f32<false>(
+                    rgb.ptr<std::uint8_t>(y), cols, dst0 + row_off, dst1 + row_off, dst2 + row_off
+            );
+        } else {
+            pack_3ch_row_f16<false>(
+                    rgb.ptr<std::uint8_t>(y), cols, dst0 + row_off, dst1 + row_off, dst2 + row_off
+            );
+        }
+    }
+    cv::vx_cleanup();
 }
 
-struct NmsGroup {
-    std::vector<int> classes;
-    std::vector<float> scores;
-    std::vector<cv::Rect> boxes;
-};
+template <typename Scalar>
+void pack_letterbox_to_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Scalar>& blob
+)
+{
+    const std::size_t plane_size =
+            static_cast<std::size_t>(target_height) * static_cast<std::size_t>(target_width);
+    blob.resize(3 * plane_size);
+    Scalar* dst0 = blob.data();
+    Scalar* dst1 = dst0 + plane_size;
+    Scalar* dst2 = dst1 + plane_size;
+    const Scalar zero_val{};
+
+    const std::size_t cols = static_cast<std::size_t>(resized.cols);
+    const std::size_t stride = static_cast<std::size_t>(target_width);
+    const std::size_t right_pad = stride - cols;
+    const bool is_bgr = (resized.channels() == 3);
+
+    for (int y = 0; y < resized.rows; ++y) {
+        const std::size_t row_off = static_cast<std::size_t>(y) * stride;
+        const auto* src_row = resized.ptr<std::uint8_t>(y);
+        if constexpr (std::is_same_v<Scalar, float>) {
+            if (is_bgr) {
+                pack_3ch_row_f32<true>(src_row, cols, dst0 + row_off, dst1 + row_off, dst2 + row_off);
+            } else {
+                pack_1ch_row(src_row, cols, dst0 + row_off, dst1 + row_off, dst2 + row_off);
+            }
+        } else {
+            if (is_bgr) {
+                pack_3ch_row_f16<true>(src_row, cols, dst0 + row_off, dst1 + row_off, dst2 + row_off);
+            } else {
+                pack_1ch_row(src_row, cols, dst0 + row_off, dst1 + row_off, dst2 + row_off);
+            }
+        }
+        if (right_pad > 0) {
+            std::fill_n(dst0 + row_off + cols, right_pad, zero_val);
+            std::fill_n(dst1 + row_off + cols, right_pad, zero_val);
+            std::fill_n(dst2 + row_off + cols, right_pad, zero_val);
+        }
+    }
+
+    if (resized.rows < target_height) {
+        const std::size_t bottom_off = static_cast<std::size_t>(resized.rows) * stride;
+        const std::size_t bottom_count =
+                static_cast<std::size_t>(target_height - resized.rows) * stride;
+        std::fill_n(dst0 + bottom_off, bottom_count, zero_val);
+        std::fill_n(dst1 + bottom_off, bottom_count, zero_val);
+        std::fill_n(dst2 + bottom_off, bottom_count, zero_val);
+    }
+    cv::vx_cleanup();
+}
+
+template <typename Scalar>
+void checked_letterbox_to_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Scalar>& blob
+)
+{
+    if (resized.empty() || (resized.type() != CV_8UC3 && resized.type() != CV_8UC1) ||
+        target_height <= 0 || target_width <= 0 ||
+        resized.rows > target_height || resized.cols > target_width) {
+        throw ValueError("YOLO letterbox input must be a non-empty 8-bit BGR/gray image within the target size.");
+    }
+    pack_letterbox_to_blob(resized, target_height, target_width, blob);
+}
 
 struct YoloThreadScratch {
+    cv::Mat resized;
     std::vector<float> fp32_blob;
     std::vector<Ort::Float16_t> fp16_blob;
+};
+
+struct YoloDecodeScratch {
+    std::vector<float> best_scores;
+    std::vector<int> best_ids;
+    std::vector<int> cand_classes;
+    std::vector<float> cand_scores;
+    std::vector<cv::Rect> cand_boxes;
+    std::vector<std::size_t> class_counts;
+    std::vector<std::size_t> class_offsets;
+    std::vector<int> active_classes;
+    std::vector<cv::Rect> sorted_boxes;
+    std::vector<float> sorted_scores;
+    std::vector<cv::Rect> group_boxes;
+    std::vector<float> group_scores;
+    std::vector<int> kept;
 };
 
 YoloThreadScratch& thread_scratch() noexcept
 {
     thread_local YoloThreadScratch scratch;
+    return scratch;
+}
+
+YoloDecodeScratch& decode_scratch() noexcept
+{
+    thread_local YoloDecodeScratch scratch;
     return scratch;
 }
 
@@ -120,6 +430,26 @@ void fill_yolo_blob(const cv::Mat& rgb, std::vector<Ort::Float16_t>& blob)
     pack_rgb_planes(rgb, blob);
 }
 
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<float>& blob
+)
+{
+    checked_letterbox_to_blob(resized, target_height, target_width, blob);
+}
+
+void fill_yolo_letterbox_blob(
+        const cv::Mat& resized,
+        int target_height,
+        int target_width,
+        std::vector<Ort::Float16_t>& blob
+)
+{
+    checked_letterbox_to_blob(resized, target_height, target_width, blob);
+}
+
 float BAAS_Yolo_v8::preprocess_input_image_with_scale(
         const cv::Mat& In,
         cv::Mat& Out
@@ -142,11 +472,27 @@ float BAAS_Yolo_v8::preprocess_input_image_with_scale(
             ? height
             : std::clamp(static_cast<int>(static_cast<float>(In.rows) / scale), 1, height);
 
-    cv::Mat resized;
-    cv::resize(In, resized, cv::Size(cols, rows));
-    cv::Mat canvas = cv::Mat::zeros(height, width, CV_8UC3);
+    auto& scratch = thread_scratch();
+    const cv::Mat* resized_ptr = &In;
+    if (In.cols != cols || In.rows != rows) {
+        cv::resize(In, scratch.resized, cv::Size(cols, rows));
+        resized_ptr = &scratch.resized;
+    }
+
+    const bool can_reuse_out =
+            Out.rows == height && Out.cols == width && Out.type() == CV_8UC3 &&
+            Out.isContinuous() && Out.data != In.data &&
+            Out.u != nullptr && Out.u->refcount == 1;
+    cv::Mat canvas = can_reuse_out ? Out : cv::Mat(height, width, CV_8UC3);
     cv::Mat region = canvas(cv::Rect(0, 0, cols, rows));
-    cv::cvtColor(resized, region, In.channels() == 3 ? cv::COLOR_BGR2RGB : cv::COLOR_GRAY2RGB);
+    cv::cvtColor(*resized_ptr, region, In.channels() == 3 ? cv::COLOR_BGR2RGB : cv::COLOR_GRAY2RGB);
+    // Zero-fill only the actual letterbox padding border strips.
+    if (rows < height) {
+        canvas(cv::Rect(0, rows, width, height - rows)).setTo(cv::Scalar::all(0));
+    }
+    if (cols < width) {
+        canvas(cv::Rect(cols, 0, width - cols, rows)).setTo(cv::Scalar::all(0));
+    }
     Out = std::move(canvas);
     return scale;
 }
@@ -276,20 +622,43 @@ void BAAS_Yolo_v8::run_session(
     if (!runner_.is_loaded()) {
         throw RuntimeError("BAAS_Yolo_v8::run_session called before init_model.");
     }
+    if (In.empty() || (In.type() != CV_8UC3 && In.type() != CV_8UC1)) {
+        throw ValueError("YOLO expects an 8-bit BGR or grayscale image.");
+    }
+    const auto [height, width] = img_size;
+    if (height <= 0 || width <= 0) {
+        throw ValueError("Invalid YOLO image size.");
+    }
+
     Out.results.clear();
     Out.time_info.pre_t = current_time_ms();
-    cv::Mat processed_img;
-    const float resize_scale = preprocess_input_image_with_scale(In, processed_img);
+
+    const float x_scale = static_cast<float>(In.cols) / static_cast<float>(width);
+    const float y_scale = static_cast<float>(In.rows) / static_cast<float>(height);
+    const float resize_scale = (std::max)(x_scale, y_scale);
+    const int cols = x_scale >= y_scale
+            ? width
+            : std::clamp(static_cast<int>(static_cast<float>(In.cols) / resize_scale), 1, width);
+    const int rows = y_scale >= x_scale
+            ? height
+            : std::clamp(static_cast<int>(static_cast<float>(In.rows) / resize_scale), 1, height);
+
     auto& scratch = thread_scratch();
+    const cv::Mat* resized_ptr = &In;
+    if (In.cols != cols || In.rows != rows) {
+        cv::resize(In, scratch.resized, cv::Size(cols, rows));
+        resized_ptr = &scratch.resized;
+    }
+
     switch (type) {
         case YOLO_DETECT_V8: {
-            fill_yolo_blob(processed_img, scratch.fp32_blob);
+            pack_letterbox_to_blob(*resized_ptr, height, width, scratch.fp32_blob);
             _tensor_process(scratch.fp32_blob, resize_scale, Out, nms_op);
             break;
         }
         case YOLO_DETECT_V8_HALF: {
 #ifdef __CUDA__
-            fill_yolo_blob(processed_img, scratch.fp16_blob);
+            pack_letterbox_to_blob(*resized_ptr, height, width, scratch.fp16_blob);
             _tensor_process(scratch.fp16_blob, resize_scale, Out, nms_op);
             break;
 #else
@@ -304,13 +673,10 @@ void BAAS_Yolo_v8::warm_up() const
     if (!runner_.is_loaded()) {
         throw RuntimeError("BAAS_Yolo_v8::warm_up called before init_model.");
     }
-    cv::Mat In = cv::Mat::zeros(img_size.first, img_size.second, CV_8UC3);
-    cv::Mat processedImg;
-    (void)preprocess_input_image_with_scale(In, processedImg);
     auto& scratch = thread_scratch();
     switch (type) {
         case YOLO_DETECT_V8: {
-            fill_yolo_blob(processedImg, scratch.fp32_blob);
+            scratch.fp32_blob.assign(tensor_size, 0.0f);
             Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
                     memory_info_,
                     scratch.fp32_blob.data(),
@@ -323,7 +689,7 @@ void BAAS_Yolo_v8::warm_up() const
         }
         case YOLO_DETECT_V8_HALF: {
 #ifdef __CUDA__
-            fill_yolo_blob(processedImg, scratch.fp16_blob);
+            scratch.fp16_blob.assign(tensor_size, Ort::Float16_t{});
             Ort::Value input_tensor = Ort::Value::CreateTensor<Ort::Float16_t>(
                     memory_info_,
                     scratch.fp16_blob.data(),
@@ -425,36 +791,67 @@ void decode_yolo_output(
         output.convertTo(rows, CV_32F);
     }
 
-    // Scan contiguous class rows. Strict comparison preserves the first class on ties
-    // while excluding non-finite (+Inf / NaN) confidence scores.
-    cv::Mat scores(1, rows.cols, CV_32F, cv::Scalar(confidence_threshold));
-    cv::Mat classes(1, rows.cols, CV_32S, cv::Scalar(-1));
-    cv::Mat better;
-    cv::Mat finite_mask;
+    auto& scratch = decode_scratch();
+    const int cols = rows.cols;
+    const std::size_t col_count = static_cast<std::size_t>(cols);
+    scratch.best_scores.assign(col_count, confidence_threshold);
+    scratch.best_ids.assign(col_count, -1);
+
+    // Scan contiguous class rows via portable SIMD. Strict comparison preserves
+    // the first class on ties while excluding non-finite (+Inf / NaN) scores.
+    float* best_scores = scratch.best_scores.data();
+    int* best_ids = scratch.best_ids.data();
     const float pos_inf = std::numeric_limits<float>::infinity();
+    const cv::v_float32 v_pos_inf = cv::vx_setall_f32(pos_inf);
+    const int f_lanes = cv::VTraits<cv::v_float32>::vlanes();
+
     for (int row = 4; row < rows.rows; ++row) {
-        const cv::Mat values = rows.row(row);
-        cv::compare(values, scores, better, cv::CMP_GT);
-        if (cv::hasNonZero(better)) {
-            cv::compare(values, pos_inf, finite_mask, cv::CMP_LT);
-            cv::bitwise_and(better, finite_mask, better);
-            if (cv::hasNonZero(better)) {
-                values.copyTo(scores, better);
-                classes.setTo(row - 4, better);
+        const int cls_id = row - 4;
+        const float* values = rows.ptr<float>(row);
+        const cv::v_int32 v_cls = cv::vx_setall_s32(cls_id);
+        int i = 0;
+        for (; i + f_lanes <= cols; i += f_lanes) {
+            const cv::v_float32 v_val = cv::vx_load(values + i);
+            const cv::v_float32 v_cur = cv::vx_load(best_scores + i);
+            const cv::v_float32 v_mask = cv::v_and(cv::v_gt(v_val, v_cur), cv::v_lt(v_val, v_pos_inf));
+            if (cv::v_check_any(v_mask)) {
+                cv::v_store(best_scores + i, cv::v_select(v_mask, v_val, v_cur));
+                cv::v_store(
+                        best_ids + i,
+                        cv::v_select(cv::v_reinterpret_as_s32(v_mask), v_cls, cv::vx_load(best_ids + i))
+                );
+            }
+        }
+        for (; i < cols; ++i) {
+            const float val = values[i];
+            if (val > best_scores[i] && val < pos_inf) {
+                best_scores[i] = val;
+                best_ids[i] = cls_id;
             }
         }
     }
+    cv::vx_cleanup();
 
-    const auto* ids = classes.ptr<int>();
-    const auto* best = scores.ptr<float>();
+    const int* ids = best_ids;
+    const float* best = best_scores;
     const auto* xs = rows.ptr<float>(0);
     const auto* ys = rows.ptr<float>(1);
     const auto* widths = rows.ptr<float>(2);
     const auto* heights = rows.ptr<float>(3);
     // Keep coordinates and derived x+w / y+h well inside signed int32_t bounds (2^28 = INT_MAX/8 + 0.125).
     constexpr float kMaxCoord = 268435456.0f;
-    std::map<int, NmsGroup> groups;
-    for (int i = 0; i < rows.cols; ++i) {
+
+    scratch.cand_classes.clear();
+    scratch.cand_scores.clear();
+    scratch.cand_boxes.clear();
+    scratch.active_classes.clear();
+    if (mode == GROUP_NMS) {
+        // Re-zero on every call: a prior exception may have left stale per-class counts behind.
+        scratch.class_counts.assign(class_count, 0);
+        scratch.class_offsets.resize(class_count, 0);
+    }
+
+    for (int i = 0; i < cols; ++i) {
         const int id = ids[i];
         if (id < 0 || !std::isfinite(best[i])) {
             continue;
@@ -490,21 +887,105 @@ void decode_yolo_output(
             results.push_back({id, best[i], box});
             continue;
         }
-        auto& group = groups[mode == GROUP_NMS ? id : 0];
-        group.classes.push_back(id);
-        group.scores.push_back(best[i]);
-        group.boxes.push_back(box);
+        scratch.cand_classes.push_back(id);
+        scratch.cand_scores.push_back(best[i]);
+        scratch.cand_boxes.push_back(box);
+        if (mode == GROUP_NMS) {
+            const auto cls_idx = static_cast<std::size_t>(id);
+            if (scratch.class_counts[cls_idx] == 0) {
+                scratch.active_classes.push_back(id);
+            }
+            ++scratch.class_counts[cls_idx];
+        }
     }
 
-    std::vector<int> kept;
-    for (const auto& entry : groups) {
-        const auto& group = entry.second;
+    if (mode == NO_NMS || scratch.cand_boxes.empty()) {
+        return;
+    }
+
+    if (mode == WHOLE_NMS) {
         BAASImageUtil::nms_boxes(
-                group.boxes, group.scores, confidence_threshold, iou_threshold, kept
+                scratch.cand_boxes,
+                scratch.cand_scores,
+                confidence_threshold,
+                iou_threshold,
+                scratch.kept
         );
-        for (const int index : kept) {
+        results.reserve(scratch.kept.size());
+        for (const int index : scratch.kept) {
             const auto pos = static_cast<std::size_t>(index);
-            results.push_back({group.classes[pos], group.scores[pos], group.boxes[pos]});
+            results.push_back({scratch.cand_classes[pos], scratch.cand_scores[pos], scratch.cand_boxes[pos]});
+        }
+        return;
+    }
+
+    // GROUP_NMS: preserve exact ascending class_id order and within-class proposal order.
+    std::sort(scratch.active_classes.begin(), scratch.active_classes.end());
+    if (scratch.active_classes.size() == 1) {
+        const int cls = scratch.active_classes[0];
+        scratch.class_counts[static_cast<std::size_t>(cls)] = 0;
+        BAASImageUtil::nms_boxes(
+                scratch.cand_boxes,
+                scratch.cand_scores,
+                confidence_threshold,
+                iou_threshold,
+                scratch.kept
+        );
+        results.reserve(scratch.kept.size());
+        for (const int index : scratch.kept) {
+            const auto pos = static_cast<std::size_t>(index);
+            results.push_back({cls, scratch.cand_scores[pos], scratch.cand_boxes[pos]});
+        }
+        return;
+    }
+
+    const std::size_t total_cands = scratch.cand_boxes.size();
+    scratch.sorted_boxes.resize(total_cands);
+    scratch.sorted_scores.resize(total_cands);
+
+    struct ClassSlice {
+        int cls;
+        std::size_t start;
+        std::size_t count;
+    };
+    std::vector<ClassSlice> slices;
+    slices.reserve(scratch.active_classes.size());
+    std::size_t running_offset = 0;
+    for (const int cls : scratch.active_classes) {
+        const auto cls_idx = static_cast<std::size_t>(cls);
+        const std::size_t count = scratch.class_counts[cls_idx];
+        scratch.class_offsets[cls_idx] = running_offset;
+        scratch.class_counts[cls_idx] = 0;
+        slices.push_back(ClassSlice{cls, running_offset, count});
+        running_offset += count;
+    }
+
+    for (std::size_t k = 0; k < total_cands; ++k) {
+        const auto cls_idx = static_cast<std::size_t>(scratch.cand_classes[k]);
+        const std::size_t dst_pos = scratch.class_offsets[cls_idx]++;
+        scratch.sorted_boxes[dst_pos] = scratch.cand_boxes[k];
+        scratch.sorted_scores[dst_pos] = scratch.cand_scores[k];
+    }
+
+    for (const auto& slice : slices) {
+        scratch.group_boxes.assign(
+                scratch.sorted_boxes.begin() + static_cast<std::ptrdiff_t>(slice.start),
+                scratch.sorted_boxes.begin() + static_cast<std::ptrdiff_t>(slice.start + slice.count)
+        );
+        scratch.group_scores.assign(
+                scratch.sorted_scores.begin() + static_cast<std::ptrdiff_t>(slice.start),
+                scratch.sorted_scores.begin() + static_cast<std::ptrdiff_t>(slice.start + slice.count)
+        );
+        BAASImageUtil::nms_boxes(
+                scratch.group_boxes,
+                scratch.group_scores,
+                confidence_threshold,
+                iou_threshold,
+                scratch.kept
+        );
+        for (const int index : scratch.kept) {
+            const auto pos = static_cast<std::size_t>(index);
+            results.push_back({slice.cls, scratch.group_scores[pos], scratch.group_boxes[pos]});
         }
     }
 }

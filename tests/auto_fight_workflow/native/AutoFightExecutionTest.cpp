@@ -1794,9 +1794,111 @@ void test_yolo_statelessness_and_skill_name_cost(
             decode_yolo_output(rows, 2, 1e30f, 0.5f, 0.5f, GROUP_NMS, scaled_out);
             require(scaled_out.empty(), "decode_yolo_output must skip proposals overflowing int bounds under huge scale");
         }
+
+        // Stage 4 SIMD equivalence: fill_yolo_blob (FP32 & FP16), preprocess_input_image_with_scale,
+        // and decode_yolo_output (flat-bucket GROUP_NMS / WHOLE_NMS / NO_NMS + CV_16F + ties).
+        {
+            cv::RNG rng(20261229);
+            for (const cv::Size sz : {cv::Size(1, 1), cv::Size(3, 5), cv::Size(7, 4),
+                                      cv::Size(15, 3), cv::Size(17, 6), cv::Size(33, 5),
+                                      cv::Size(64, 48)}) {
+                cv::Mat storage(sz.height + 2, sz.width + 9, CV_8UC3);
+                rng.fill(storage, cv::RNG::UNIFORM, 0, 256);
+                const cv::Mat noncontig = storage(cv::Rect(2, 1, sz.width, sz.height));
+                const cv::Mat contig = noncontig.clone();
+
+                for (const cv::Mat& rgb : {noncontig, contig}) {
+                    std::vector<float> got_f32;
+                    std::vector<Ort::Float16_t> got_f16;
+                    fill_yolo_blob(rgb, got_f32);
+                    fill_yolo_blob(rgb, got_f16);
+
+                    std::array<cv::Mat, 3> ref_planes;
+                    cv::split(rgb, ref_planes.data());
+                    std::vector<float> ref_f32(3 * rgb.total());
+                    std::vector<Ort::Float16_t> ref_f16(3 * rgb.total());
+                    for (std::size_t ch = 0; ch < 3; ++ch) {
+                        cv::Mat d32(rgb.size(), CV_32F, ref_f32.data() + ch * rgb.total());
+                        cv::Mat d16(rgb.size(), CV_16F, ref_f16.data() + ch * rgb.total());
+                        ref_planes[ch].convertTo(d32, CV_32F, 1.0 / 255.0);
+                        ref_planes[ch].convertTo(d16, CV_16F, 1.0 / 255.0);
+                    }
+                    for (std::size_t i = 0; i < ref_f32.size(); ++i) {
+                        require(std::abs(got_f32[i] - ref_f32[i]) <= 1e-6f,
+                                "SIMD fill_yolo_blob FP32 must match OpenCV split+convertTo");
+                        require(got_f16[i].val == ref_f16[i].val,
+                                "SIMD fill_yolo_blob FP16 must be bit-exact vs OpenCV split+convertTo");
+                    }
+                }
+            }
+
+            // Letterbox padding-strip equivalence across square, wide, tall, tiny, and grayscale frames.
+            BAAS_Yolo_v8 lb_yolo;
+            const std::vector<cv::Mat> lb_inputs = {
+                    cv::Mat(640, 640, CV_8UC3, cv::Scalar(12, 34, 56)),
+                    cv::Mat(720, 1280, CV_8UC3, cv::Scalar(78, 90, 112)),
+                    cv::Mat(1280, 720, CV_8UC3, cv::Scalar(200, 100, 50)),
+                    cv::Mat(3, 7, CV_8UC3, cv::Scalar(15, 25, 35)),
+                    cv::Mat(1, 1, CV_8UC1, cv::Scalar(180))
+            };
+            cv::Mat reused_out;
+            for (const cv::Mat& inp : lb_inputs) {
+                const float sc = lb_yolo.preprocess_input_image_with_scale(inp, reused_out);
+                const float x_sc = static_cast<float>(inp.cols) / 640.0f;
+                const float y_sc = static_cast<float>(inp.rows) / 640.0f;
+                const float exp_sc = (std::max)(x_sc, y_sc);
+                const int exp_cols = x_sc >= y_sc ? 640 : std::clamp(static_cast<int>(static_cast<float>(inp.cols) / exp_sc), 1, 640);
+                const int exp_rows = y_sc >= x_sc ? 640 : std::clamp(static_cast<int>(static_cast<float>(inp.rows) / exp_sc), 1, 640);
+                cv::Mat resized;
+                cv::resize(inp, resized, cv::Size(exp_cols, exp_rows));
+                cv::Mat ref_canvas = cv::Mat::zeros(640, 640, CV_8UC3);
+                cv::cvtColor(resized, ref_canvas(cv::Rect(0, 0, exp_cols, exp_rows)),
+                             inp.channels() == 3 ? cv::COLOR_BGR2RGB : cv::COLOR_GRAY2RGB);
+                require(std::abs(sc - exp_sc) <= 1e-6f &&
+                        cv::norm(reused_out, ref_canvas, cv::NORM_INF) == 0.0,
+                        "padding-strip letterbox must be bit-exact across square/wide/tall/tiny/gray frames");
+            }
+
+            // Multi-class dense decode_yolo_output equivalence (ascending class order + ties + FP16).
+            constexpr int kClasses = 8;
+            constexpr int kCols = 73; // odd width exercising SIMD + scalar tail
+            cv::Mat dense(4 + kClasses, kCols, CV_32F, cv::Scalar(0.1f));
+            for (int col = 0; col < kCols; ++col) {
+                dense.at<float>(0, col) = 50.0f + static_cast<float>((col % 9) * 40);
+                dense.at<float>(1, col) = 60.0f + static_cast<float>((col / 9) * 35);
+                dense.at<float>(2, col) = 36.0f;
+                dense.at<float>(3, col) = 28.0f;
+                if (col % 2 == 0) {
+                    const int cls = (kClasses - 1) - ((col / 2) % kClasses);
+                    dense.at<float>(4 + cls, col) = 0.65f + 0.01f * static_cast<float>(col % 17);
+                    // Tie on a later class must lose to earlier class index.
+                    if (cls + 1 < kClasses && col % 6 == 0) {
+                        dense.at<float>(4 + cls + 1, col) = dense.at<float>(4 + cls, col);
+                    }
+                }
+            }
+            // Inject NaN/+Inf/-Inf on non-winning classes and one pure-Inf column.
+            dense.at<float>(4 + 0, 2) = std::numeric_limits<float>::infinity();
+            dense.at<float>(4 + 1, 4) = std::numeric_limits<float>::quiet_NaN();
+            dense.at<float>(4 + 2, 6) = -std::numeric_limits<float>::infinity();
+
+            std::vector<yolo_single_res> group_res;
+            decode_yolo_output(dense, kClasses, 1.5f, 0.5f, 0.45f, GROUP_NMS, group_res);
+            require(!group_res.empty(), "dense multi-class GROUP_NMS must produce detections");
+            for (std::size_t i = 1; i < group_res.size(); ++i) {
+                require(group_res[i - 1].class_id <= group_res[i].class_id,
+                        "GROUP_NMS must preserve ascending class_id order matching std::map");
+            }
+
+            cv::Mat dense_f16;
+            dense.convertTo(dense_f16, CV_16F);
+            std::vector<yolo_single_res> group_res_f16;
+            decode_yolo_output(dense_f16, kClasses, 1.5f, 0.5f, 0.45f, GROUP_NMS, group_res_f16);
+            require(group_res_f16.size() == group_res.size(), "CV_16F decode_yolo_output parity");
+        }
     }
 
-    // SkillNameUpdater::estimated_time_cost tmp_cnt += regression check.
+    // SkillNameUpdater::estimated_time_cost tmp_cnt += regression check + Stage 4 SIMD matching & edge cases.
     {
         baas::init_path(repo_root);
         baas::static_config = BAASStaticConfig::getStaticConfig();
@@ -1826,6 +1928,94 @@ void test_yolo_statelessness_and_skill_name_cost(
         const double actual_cost = updater.estimated_time_cost(flags);
         require(std::abs(actual_cost - expected_cost) <= 1e-6 * (1.0 + std::abs(expected_cost)),
                 "SkillNameUpdater::estimated_time_cost must accumulate tmp_cnt across all skills in slot");
+
+        // Stage 4 SkillNameUpdater equivalence, empty/missing template safety, and odd/OOB frame dimensions.
+        const auto slot_regions = baas::static_config->get<std::vector<BAASRectangle>>(
+                "/BAAS/auto_fight/Skill/slot/match_template_regions"
+        );
+        cv::RNG rng(20261230);
+        auto make_textured = [&](int w, int h, int seed_bias, bool desaturated) {
+            cv::Mat img(h, w, CV_8UC3);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const int v = (x * 7 + y * 11 + seed_bias * 37) % 180 + 30;
+                    if (desaturated) {
+                        const unsigned char g = static_cast<unsigned char>(v);
+                        img.at<cv::Vec3b>(y, x) = cv::Vec3b(g, g, g);
+                    } else {
+                        img.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                                static_cast<unsigned char>((v + seed_bias * 19) % 240),
+                                static_cast<unsigned char>((v * 2 + 40) % 240),
+                                static_cast<unsigned char>((255 - v) % 240)
+                        );
+                    }
+                }
+            }
+            return img;
+        };
+
+        BattleCatalog rich_cat;
+        rich_cat.slot_count = 3;
+        // Skill 0: standard 80x61 active + 41x61 inactive (uses 0.5x coarse -> 1.0x fine -> BGR verify).
+        skill_template rs0;
+        rs0.name = "Rich0";
+        const cv::Mat act0 = make_textured(80, 61, 1, false);
+        const cv::Mat inact0 = make_textured(41, 61, 2, true);
+        rs0.skill_active_templates.push_back(template_info{act0, BAASImageUtil::get_mean_rgb(act0), {}});
+        rs0.skill_inactive_templates.push_back(template_info{inact0, BAASImageUtil::get_mean_rgb(inact0), {}});
+        // Skill 1: tiny 12x12 active (<16px -> direct 1.0x SIMD path) + empty & oversized templates.
+        skill_template rs1;
+        rs1.name = "Rich1";
+        const cv::Mat act1 = make_textured(12, 12, 3, false);
+        rs1.skill_active_templates.push_back(template_info{cv::Mat(), {0, 0, 0}, {}});
+        rs1.skill_active_templates.push_back(template_info{cv::Mat(200, 200, CV_8UC3, cv::Scalar(10, 20, 30)), {30, 20, 10}, {}});
+        rs1.skill_active_templates.push_back(template_info{act1, BAASImageUtil::get_mean_rgb(act1), {}});
+        // Skill 2: flat zero-variance template (must never false-positive).
+        skill_template rs2;
+        rs2.name = "Rich2";
+        rs2.skill_active_templates.push_back(template_info{cv::Mat(40, 40, CV_8UC3, cv::Scalar(100, 100, 100)), {100, 100, 100}, {}});
+        rich_cat.all_possible_skills.push_back(std::move(rs0));
+        rich_cat.all_possible_skills.push_back(std::move(rs1));
+        rich_cat.all_possible_skills.push_back(std::move(rs2));
+
+        SkillNameUpdater rich_updater(rich_cat);
+
+        // Compose 1280x720 frame: slot 0 has Skill 0 active at odd offset (5, 7), slot 1 has Skill 1 tiny active, slot 2 has miss.
+        cv::Mat frame(720, 1280, CV_8UC3);
+        rng.fill(frame, cv::RNG::UNIFORM, 10, 120);
+        act0.copyTo(frame(cv::Rect(slot_regions[0].ul.x + 5, slot_regions[0].ul.y + 7, act0.cols, act0.rows)));
+        act1.copyTo(frame(cv::Rect(slot_regions[1].ul.x + 15, slot_regions[1].ul.y + 11, act1.cols, act1.rows)));
+
+        UpdaterRoundRequest req;
+        req.round_id = 1;
+        req.frame = ScreenshotFrame::from_mat(frame);
+        req.prior_skills.assign(3, slot_skill{});
+        req.each_slot_possible_templates = {{2, 1, 0}, {0, 1, 2}, {0, 1, 2}};
+        const auto res = std::get<SkillNameUpdateResult>(rich_updater.update(req));
+        require(res.entries.size() == 2 &&
+                res.entries[0].slot_idx == 0 && res.entries[0].skill_idx == 0 && res.entries[0].is_active &&
+                res.entries[1].slot_idx == 1 && res.entries[1].skill_idx == 1 && res.entries[1].is_active,
+                "SkillNameUpdater must match 80x61 + tiny 12x12 templates while rejecting empty/oversized/flat");
+
+        // Non-1280x720 1920x1080 frame scaling must also match Skill 0 active cleanly.
+        cv::Mat frame_1080;
+        cv::resize(frame, frame_1080, cv::Size(1920, 1080), 0.0, 0.0, cv::INTER_LINEAR);
+        req.frame = ScreenshotFrame::from_mat(frame_1080);
+        const auto res_1080 = std::get<SkillNameUpdateResult>(rich_updater.update(req));
+        require(!res_1080.entries.empty() && res_1080.entries[0].slot_idx == 0 &&
+                res_1080.entries[0].skill_idx == 0 && res_1080.entries[0].is_active,
+                "SkillNameUpdater must match on scaled 1920x1080 frames via canonical_1280");
+
+        // Odd/OOB frame dimensions (1280x400 where y=670 is OOB, tiny 16x16, grayscale) must return empty cleanly without throwing.
+        for (const cv::Mat& odd_frame : {
+                     cv::Mat(400, 1280, CV_8UC3, cv::Scalar(50, 60, 70)),
+                     cv::Mat(16, 16, CV_8UC3, cv::Scalar(50, 60, 70)),
+                     cv::Mat(720, 1280, CV_8UC1, cv::Scalar(80))
+             }) {
+            req.frame = ScreenshotFrame::from_mat(odd_frame);
+            const auto odd_res = std::get<SkillNameUpdateResult>(rich_updater.update(req));
+            require(odd_res.entries.empty(), "SkillNameUpdater must safely ignore odd/OOB/type-mismatched frames");
+        }
     }
 
     // Real ONNX model class-count validation and concurrent const run_session() test (when model is available).
@@ -2345,6 +2535,199 @@ void test_persistent_feature_cache_in_updaters(const std::filesystem::path& repo
     baas::apply_runtime_paths(prev_paths);
 }
 
+// Points the process-wide static config at another root for one scope, then restores the original root.
+class ScopedStaticConfigRoot {
+public:
+    ScopedStaticConfigRoot(const std::filesystem::path& scoped_root, std::filesystem::path restore_root)
+        : restore_root_(std::move(restore_root))
+    {
+        BAASStaticConfig::reset();
+        baas::init_path(scoped_root);
+        baas::static_config = BAASStaticConfig::getStaticConfig();
+    }
+
+    ~ScopedStaticConfigRoot()
+    {
+        BAASStaticConfig::reset();
+        baas::init_path(restore_root_);
+        baas::static_config = BAASStaticConfig::getStaticConfig();
+    }
+
+    ScopedStaticConfigRoot(const ScopedStaticConfigRoot&) = delete;
+    ScopedStaticConfigRoot& operator=(const ScopedStaticConfigRoot&) = delete;
+
+private:
+    std::filesystem::path restore_root_;
+};
+
+// 13. SkillNameUpdater safety regressions: inert on slot-count mismatch and post-construction catalog growth,
+//     never writes into an immutable ScreenshotFrame, tolerates thresholds below the 0.35 stage floor,
+//     and matches pure-chromatic (zero luma variance) templates through the BGR fallback.
+void test_skill_name_updater_safety_regressions(const std::filesystem::path& repo_root)
+{
+    baas::init_path(repo_root);
+    baas::static_config = BAASStaticConfig::getStaticConfig();
+    const auto slot_regions = baas::static_config->get<std::vector<BAASRectangle>>(
+            "/BAAS/auto_fight/Skill/slot/match_template_regions"
+    );
+    require(slot_regions.size() == 3, "repository static.json must define 3 skill slot regions");
+
+    auto textured = [](int w, int h, int seed, int type) {
+        cv::Mat img(h, w, type);
+        cv::RNG rng(static_cast<std::uint64_t>(seed) * 7919u + 17u);
+        rng.fill(img, cv::RNG::UNIFORM, 20, 236);
+        return img;
+    };
+    auto make_skill = [](const std::string& name, const cv::Mat& active) {
+        skill_template s;
+        s.name = name;
+        s.skill_active_templates.push_back(template_info{active, BAASImageUtil::get_mean_rgb(active), {}});
+        return s;
+    };
+    auto run_update = [](SkillNameUpdater& updater,
+                         const ScreenshotFrame& frame,
+                         std::vector<std::vector<int>> possible) {
+        UpdaterRoundRequest req;
+        req.round_id = 1;
+        req.frame = frame;
+        req.prior_skills.assign(possible.size(), slot_skill{});
+        req.each_slot_possible_templates = std::move(possible);
+        return std::get<SkillNameUpdateResult>(updater.update(req));
+    };
+
+    // Slot-count mismatch: the constructor bails out before preparing templates, so update() must stay inert.
+    {
+        BattleCatalog cat;
+        cat.slot_count = 4;
+        cat.all_possible_skills.push_back(make_skill("Mismatch", textured(80, 61, 1, CV_8UC3)));
+        SkillNameUpdater updater(cat);
+        const auto res = run_update(
+                updater,
+                ScreenshotFrame::from_mat(cv::Mat(720, 1280, CV_8UC3, cv::Scalar(40, 50, 60))),
+                {{0}, {0}, {0}}
+        );
+        require(res.entries.empty(), "SkillNameUpdater must stay inert after a slot-count mismatch");
+    }
+
+    // Skills appended after construction have no prepared templates and must be ignored, not indexed.
+    {
+        BattleCatalog cat;
+        cat.slot_count = 3;
+        cat.all_possible_skills.push_back(make_skill("Prepared", textured(80, 61, 2, CV_8UC3)));
+        SkillNameUpdater updater(cat);
+        const cv::Mat late = textured(80, 61, 3, CV_8UC3);
+        cat.all_possible_skills.push_back(make_skill("Late", late));
+
+        cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(30, 40, 50));
+        late.copyTo(frame(cv::Rect(slot_regions[0].ul.x + 5, slot_regions[0].ul.y + 7, late.cols, late.rows)));
+        UpdaterRoundRequest req;
+        req.round_id = 1;
+        req.frame = ScreenshotFrame::from_mat(frame);
+        req.prior_skills.assign(3, slot_skill{});
+        req.prior_skills[2].index = 1;
+        req.prior_skills[2].is_active = false;
+        req.stop_when_skill_is_activate[1] = true;
+        req.each_slot_possible_templates = {{1}, {1, 0}, {}};
+        const auto res = std::get<SkillNameUpdateResult>(updater.update(req));
+        require(res.entries.empty(), "SkillNameUpdater must ignore skills appended after construction");
+    }
+
+    // Pure-chromatic template: two colors with identical BGR2GRAY luma form a zero-variance gray image.
+    {
+        auto luma = [](const cv::Vec3b& bgr) {
+            cv::Mat px(1, 1, CV_8UC3, cv::Scalar(bgr[0], bgr[1], bgr[2]));
+            cv::Mat gray;
+            cv::cvtColor(px, gray, cv::COLOR_BGR2GRAY);
+            return static_cast<int>(gray.at<std::uint8_t>(0, 0));
+        };
+        const cv::Vec3b color_a(40, 60, 200);
+        const int target_luma = luma(color_a);
+        std::optional<cv::Vec3b> color_b;
+        for (int b = 255; b >= 0 && !color_b.has_value(); --b) {
+            for (int g = 0; g < 256; ++g) {
+                const cv::Vec3b cand(static_cast<std::uint8_t>(b), static_cast<std::uint8_t>(g), 20);
+                if (luma(cand) == target_luma) {
+                    color_b = cand;
+                    break;
+                }
+            }
+        }
+        require(color_b.has_value(), "failed to find an isoluminant color pair");
+
+        cv::Mat chroma(40, 40, CV_8UC3);
+        for (int y = 0; y < chroma.rows; ++y) {
+            for (int x = 0; x < chroma.cols; ++x) {
+                chroma.at<cv::Vec3b>(y, x) = ((x / 8 + y / 8) % 2 == 0) ? color_a : *color_b;
+            }
+        }
+        cv::Mat chroma_gray;
+        cv::cvtColor(chroma, chroma_gray, cv::COLOR_BGR2GRAY);
+        cv::Scalar gray_mean;
+        cv::Scalar gray_std;
+        cv::meanStdDev(chroma_gray, gray_mean, gray_std);
+        require(gray_std[0] == 0.0, "pure-chromatic template must have zero grayscale variance");
+
+        BattleCatalog cat;
+        cat.slot_count = 3;
+        cat.all_possible_skills.push_back(make_skill("Chroma", chroma));
+        SkillNameUpdater updater(cat);
+        cv::Mat frame = textured(1280, 720, 4, CV_8UC3);
+        chroma.copyTo(frame(cv::Rect(slot_regions[0].ul.x + 5, slot_regions[0].ul.y + 7, chroma.cols, chroma.rows)));
+        const auto res = run_update(updater, ScreenshotFrame::from_mat(frame), {{0}, {}, {}});
+        require(res.entries.size() == 1 && res.entries[0].slot_idx == 0 && res.entries[0].skill_idx == 0 &&
+                res.entries[0].is_active,
+                "SkillNameUpdater must match pure-chromatic templates via the BGR fallback");
+    }
+
+    // Full-width continuous slot + threshold below the 0.35 stage floor (scoped temporary static config).
+    {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto temp_root = std::filesystem::temp_directory_path() /
+                               ("baas_skill_name_safety_" + std::to_string(stamp));
+        std::filesystem::create_directories(temp_root / "resource");
+        struct TempRootCleanup {
+            std::filesystem::path root;
+            ~TempRootCleanup()
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        } cleanup{temp_root};
+        {
+            std::ofstream ofs(temp_root / "resource" / "static.json", std::ios::binary);
+            ofs << R"({"BAAS":{"auto_fight":{"Skill":{"threshold":0.2,"rgb_diff":20,)"
+                   R"("slot":{"match_template_regions":[[0,0,1280,64]]}}}}})";
+        }
+        ScopedStaticConfigRoot scoped_config(temp_root, repo_root);
+
+        const cv::Mat gray_tmpl = textured(40, 40, 5, CV_8UC1);
+        const cv::Mat bgr_tmpl = textured(40, 40, 6, CV_8UC3);
+        BattleCatalog cat;
+        cat.slot_count = 1;
+        cat.all_possible_skills.push_back(make_skill("Gray", gray_tmpl));
+        cat.all_possible_skills.push_back(make_skill("Bgr", bgr_tmpl));
+        SkillNameUpdater updater(cat);
+
+        // A full-width crop of a continuous CV_8UC1 frame is itself continuous.
+        cv::Mat gray_frame = textured(1280, 720, 7, CV_8UC1);
+        gray_tmpl.copyTo(gray_frame(cv::Rect(300, 10, gray_tmpl.cols, gray_tmpl.rows)));
+        const ScreenshotFrame gray_sf = ScreenshotFrame::from_mat(gray_frame);
+        const cv::Mat gray_before = gray_sf.native().clone();
+        const auto gray_res = run_update(updater, gray_sf, {{0}});
+        require(gray_res.entries.size() == 1 && gray_res.entries[0].skill_idx == 0,
+                "SkillNameUpdater must match a gray template with a threshold below the stage floor");
+
+        // Same-thread BGR frame with an identically sized slot reuses the thread-local gray buffer.
+        cv::Mat bgr_frame(720, 1280, CV_8UC3, cv::Scalar(240, 240, 240));
+        bgr_tmpl.copyTo(bgr_frame(cv::Rect(500, 12, bgr_tmpl.cols, bgr_tmpl.rows)));
+        const auto bgr_res = run_update(updater, ScreenshotFrame::from_mat(bgr_frame), {{1}});
+        require(bgr_res.entries.size() == 1 && bgr_res.entries[0].skill_idx == 1,
+                "SkillNameUpdater must match a BGR template with a threshold below the stage floor");
+        require(cv::norm(gray_sf.native(), gray_before, cv::NORM_INF) == 0.0,
+                "SkillNameUpdater must never write into an immutable ScreenshotFrame");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2365,6 +2748,7 @@ int main(int argc, char** argv)
         test_yolo_statelessness_and_skill_name_cost(repo_root, argc > 0 ? argv[0] : nullptr);
         test_battle_session_context_and_state_transition_drain();
         test_persistent_feature_cache_in_updaters(repo_root);
+        test_skill_name_updater_safety_regressions(repo_root);
         std::cout << "AutoFightExecutionTest PASSED all checks.\n";
         return 0;
     } catch (const std::exception& e) {

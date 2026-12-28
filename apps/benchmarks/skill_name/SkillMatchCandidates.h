@@ -7,26 +7,14 @@
 #include <opencv2/core.hpp>
 
 #include "core_defines.h"
+#include "module/auto_fight/screenshot_data/ZnccTemplateMatcher.h"
 
 BAAS_NAMESPACE_BEGIN
 
-struct NormalizedTemplate {
-    int width = 0;
-    int height = 0;
-    std::vector<float> zero_mean_unit_norm;
-};
-
-struct SlotPreparedGray {
-    cv::Mat gray_u8;
-    cv::Mat gray_f32;
-    cv::Mat sum_f64;
-    cv::Mat sqsum_f64;
-};
-
-struct ZnccMatchResult {
-    float score = -1.0f;
-    cv::Point loc{0, 0};
-};
+// Benchmark names for the production ZNCC core types (ZnccTemplateMatcher.h).
+using NormalizedTemplate = ZnccGrayTemplate;
+using SlotPreparedGray = ZnccSlotLevel;
+using ZnccMatchResult = ZnccHit;
 
 struct PreFftSlotWorkspace {
     cv::Mat slot_pad;

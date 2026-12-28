@@ -73,6 +73,12 @@ else()
             PROPERTIES
             COMPILE_OPTIONS "-Wall;-Wextra"
     )
+    # GCC ignores STDC FP_CONTRACT; keep normalize_ocr_input two-rounding bit-exact on every compiler.
+    set_source_files_properties(
+            "${BAAS_PROJECT_PATH}/src/ocr/OcrUtils.cpp"
+            PROPERTIES
+            COMPILE_OPTIONS "-Wall;-Wextra;-ffp-contract=off"
+    )
     set_source_files_properties(
             "${BAAS_PROJECT_PATH}/src/ocr/clipper.cpp"
             PROPERTIES

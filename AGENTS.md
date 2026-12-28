@@ -6,12 +6,12 @@
 
 ## 1. 多仓库职责、统一口径与权威边界
 
-1. **cpp自动战斗（`BAAS_Cpp`，本仓 `.`）**：自动战斗工作流（轴文件 / Axis File）解析器、校验器、WASM/`--mcp`/`--check` 契约与战斗运行时（`BAAS_APP`）的**唯一语义权威**。桌面预编译包仅分发单一 `BAAS_APP`（不再随本仓 CI 构建 `BAAS_ocr_server`）；历史 `BAAS_ocr_server` 保持独立保留在 Python 端 `core/ocr/baas_ocr_client/bin` 不动。
-2. **BAAS Python 后端（`blue_archive_auto_script`，`../blue_archive_auto_script`）**：Python 外围编排核心、无头 FastAPI `service/`（四通道，修改前须读 `backend-service.mdx`）、本地轴库管理与历史轴文档（用户向文档逐步迁入 `../baas-tauri/docs`，均须遵循本仓 C++ 实现）。
-3. **BAAS Raid 与 tauri 更新器（`baas-tauri`，`../baas-tauri`）**：主力桌面 / Android / WebUI 客户端、自动战斗前端工作区 **BAAS Raid**（`pur1fy_dev` 开发线 `src/features/auto-fight/`，承接 `baas-auto-fight-webui` 后续功能；独立 WebUI 仓保留供迁移参考）、**tauri 更新器（BAAS 安装器）**（`crates/baas-updater`，负责把 `cpp自动战斗` 独立安装更新到 `environment/baas_cpp`）及**权威文档站**（`docs/` → `https://baas.wiki`）。前端消费 `GO_BAAS` 版本化 API 类型与锁定的 `BAAS_Cpp` WASM/`--mcp` 契约，严禁自建服务端字段、权限生命周期或独立语义校验器。
-4. **GO BAAS（`../GO_BAAS`）**：轴仓库/分发与实例编排服务端（产品网络 API 以版本化 OpenAPI 文档为准，不拥有轴编写 MCP、Schema 或校验器；须无损保留原始轴 JSON 字节并遵循 C++ 语义；校验层规划由独立 CLI 升级为 CGO 静态链接本仓无 OpenCV 校验库实现零 IPC 单二进制）。
+1. **cpp自动战斗（`BAAS_Cpp`，本仓 `.`）**：自动战斗工作流（轴文件）解析器、校验器、WASM/`--mcp`/`--check` 契约与战斗运行时（`BAAS_APP`）的**唯一语义权威**。桌面包仅发单一 `BAAS_APP`（不再构建 `BAAS_ocr_server`）；历史 `BAAS_ocr_server` 保留在 Python 端 `core/ocr/baas_ocr_client/bin` 不动。
+2. **BAAS Python 后端（`blue_archive_auto_script`，`../blue_archive_auto_script`）**：外围编排核心、无头 FastAPI `service/`（四通道，改前读 `backend-service.mdx`）、本地轴库与历史轴文档（用户向文档逐步迁入 `../baas-tauri/docs`，均须遵循本仓 C++ 实现）。
+3. **BAAS Raid 与 tauri 更新器（`baas-tauri`，`../baas-tauri`）**：主力桌面/Android/WebUI 客户端、自动战斗工作区 **BAAS Raid**（`pur1fy_dev` 线 `src/features/auto-fight/`，承接 `baas-auto-fight-webui`）、**tauri 更新器**（`crates/baas-updater`，将 `cpp自动战斗` 装到 `environment/baas_cpp`）及**权威文档站**（`docs/` → `https://baas.wiki`）。前端消费 `GO_BAAS` 版本化 API 与锁定 WASM/`--mcp` 契约，禁自建服务端字段或独立语义校验器。
+4. **GO BAAS（`../GO_BAAS`）**：轴分发与实例编排服务端（API 以版本化 OpenAPI 为准，不拥有 MCP/Schema/校验器；须无损保留原始轴 JSON 字节并遵循 C++ 语义；校验规划由独立 CLI 升为 CGO 静态链接本仓无 OpenCV 校验库）。
 
-当文档、后端模型或前端假设与当前 C++ 解析器及可执行运行时不一致时，**以当前可执行 C++ 代码为准**（修文档/后端/前端，不为迁就过期假设改 C++）。修改轴字段、解析器、校验器、Schema 或示例前，须同时核对 C++ 解析点与运行时消费点，从真实执行路径推导可接受类型、必填/可选、默认值、范围、枚举、求值顺序、转移优先级与终态行为，严禁仅凭示例推断更严限制。
+文档、后端或前端与可执行 C++ 冲突时，**以当前 C++ 代码为准**（修文档/后端/前端）。改轴字段、解析、校验、Schema 或示例前，须同时核对 C++ 解析点与运行时消费点，从真实路径推导类型/范围/枚举/求值顺序/转移优先级与终态行为，禁凭示例臆造更严限制。
 
 ### BAAS_APP 与 CLI 组织
 
@@ -24,9 +24,8 @@
 | `ocr run`、`ocr test`、`ocr serve` | 单图识别、模型自检、常驻 OCR 服务 |
 | `mcp` | 显式工作区内的轴编写服务，不启动战斗 |
 
-- `apps/BAAS/main.cpp` 分派命令并映射退出码，`apps/BAAS/src/cli/CliParser.cpp` 解析命令与选项。`check` 和 `mcp` 分别交由 `WorkflowCheckCli.cpp` 和 `McpServer.cpp` 处理，轴语义归 Workflow Core。
-- 新示例优先用显式子命令，保留 `--check`、`--mcp` 和旧式战斗入口的兼容边界。`mcp` 与 `--mcp` 的 HTTP 认证和状态通知有差异。
-- 变更时核对参数、分层帮助、退出码与调用方。stdout 按命令传递结果、逐行事件或 MCP 协议帧，诊断走 stderr。同步检查 `tests/infra/cli_parser_test.py`、`tests/auto_fight_workflow/native/` 和下列双语 CLI 文档。
+- `apps/BAAS/main.cpp` 经 `BAAS::CliCore`（`apps/BAAS/{include,src}/cli/BAASCli{Core,Args,Commands,HelpFormatter,InfoVersion}.*`）分派命令并映射退出码，进程生命周期交 `BAAS::AppHost`（`apps/BAAS/{include,src}/host/`，含 `BAASControlChannel`、`BAASNdjsonLineFramer`、`BAASBattleControlToken`、`BAASProcessControl`、`BAASCrashReport`、`BAASRuntimeInstanceLock`）。`check` 交 L4 `BAAS::WorkflowCheckCli`（`WorkflowCheckCli.{h,cpp}`），`mcp` 交 `McpServer.cpp` 及 4 拆分单元（`McpInternal.h`、`McpDiagnostics.cpp`、`McpStdioTransport.cpp`、`McpHttpTransport.cpp`），轴语义归 L0 Workflow Core。
+- 新示例优先用显式子命令，保留 `--check`、`--mcp` 与旧式战斗入口兼容边界。`mcp` 与 `--mcp` 的 HTTP 认证和状态通知有差异；变更时核对参数、分层帮助、退出码与调用方，stdout 仅传结果/事件/MCP 帧，诊断走 stderr，同步检视 `tests/infra/cli_parser_test.py`、`tests/auto_fight_workflow/native/` 与双语 CLI 文档。
 
 ---
 
@@ -52,24 +51,22 @@
 ## 3. Execution Context 架构、分层 CMake 与并发红线
 
 1. **Execution Context 模式与无状态算子（严禁传递上帝类 `BAAS`）**：
-   - 配置数据用公开字段的普通 `struct`，行为归类或函数（不为包装配置字段堆砌 getter/setter、继承、注册表或初始化服务）。算子类（`BaseFeature`、`BaseProcedure`、`BaseCondition`）初始化后不可变（执行方法标 `const`），单次循环计数、匹配缓存与临时图像放栈上或宿主缓存，严禁存为算子成员。
-   - 只读判断算子（`BaseFeature`、`BaseCondition`）接收本模块头文件定义的纯数据快照 `struct`（如 `FeatureContext`、`BattleSnapshot`）；有副作用算子（`BaseProcedure`、`base_handler`）接收本模块头文件定义的窄能力接口（如 `ProcedureContext`、`BattleActionContext`）。
-   - **严禁在 `feature/`、`procedure/`、`device/`、`ocr/`、`yolo/` 或 `conditions/` 中 `#include "BAAS.h"`、前向声明 `class BAAS;` 或在 `BAAS.h` 中新增 `friend class`。**
-2. **四层单向 CMake 目标图（禁用根级单体 `GLOB_RECURSE`）**：
-   - `Layer 0`（纯数据/解析：`CoreTypes`、`AutoFightWorkflowCore`）→ `Layer 1`（基础设施/推理：进程唯一 `Ort::Env`、`std::shared_mutex` 保护的 `OcrEngine`/`YoloEngine`/`BAASImageResource`、不含 `<opencv2/opencv.hpp>` 的 `BAASConfig.h`、支持 `StderrOnly`/`Null` 的 `BAASLogger`、加锁 RAII `Ipc`）→ `Layer 2`（自动化原语：`Feature`、`Procedure`、输入 `DeviceConnectConfig` 输出 `ResolvedDeviceInfo` 且严禁探测时调 `config->save()` 的 RAII `Device`）→ `Layer 3/4`（`Runtime`、`AutoFightRuntime`、薄可执行入口；生产目标严禁链接 `benchmark` 或调用 `system("pause")`）。
-3. **并发与跨线程生命周期**：
-   - 停止标志统一用 `std::atomic<bool>`；`condition_variable::wait` 必须携带显式谓词。
-   - `AutoFight` 状态拆分为只读 `BattleCatalog`、单轮只读 `UpdaterRoundRequest` 与仅主线程可写的 `BattleSnapshot`；跨线程结果经 `SafeQueue` 汇合，状态转移或退出本轮前须由 RAII 守卫排空在途任务，严禁在更新线程池内嵌套引擎子线程池。
+   - 配置数据用公开字段普通 `struct`，算子类（`BaseFeature`、`BaseProcedure`、`BaseCondition`）初始化后不可变（执行方法标 `const`），循环计数、匹配缓存与临时帧放栈上或宿主缓存。
+   - 只读判断算子接收纯数据快照（`FeatureContext`、`BattleSnapshot`）；有副作用算子接收窄接口（`ProcedureContext`、`BattleActionContext`）；`AutoFight` 经 `apps/BAAS/include/module/auto_fight/BattleSessionContext.h` 解耦，**零 `BAAS.h` 依赖**（`AutoFightExecutionTest.cpp` 编译期硬门禁）。
+   - **严禁在 `feature/`、`procedure/`、`device/`、`ocr/`、`yolo/`、`conditions/` 或 `BattleSessionContext.h` 中 `#include "BAAS.h"`、前向声明 `class BAAS;` 或新增 `friend class`。**
+2. **四层单向 CMake 目标图（禁用根级单体 `GLOB_RECURSE`，核心生产目标严格 `/W3`）**：
+   - `Layer 0`（`BAAS::CoreTypes`、`BAAS::AutoFightWorkflowCore`、`BAAS::AutoFightAuthoringPure`）→ `Layer 1`（`BAAS::TextUtil` 零 OpenCV、`BAAS::ProcessUtil` 无 shell、原生 MPSC `BAAS::Logging`（`BAASLogSystem`/`BAASModuleLogger`，**构建与运行期零 `spdlog`**，支持 `STDERR_ONLY`/`FILE_ONLY`/`NULL_SINK`/`STDERR_AND_FILE` 与脱敏）、只读零 DOM SAX `BAAS::OcrRuntimeSettings`、`BAAS::ImageUtil`、`BAAS::ConfigAndResource`（不含 `<opencv2/opencv.hpp>` 的 `BAASConfig.h` 与不可变 `shared_ptr` `BAASStaticConfig`）、RAII `BAAS::Ipc`、`BAAS::OrtRuntime`/`OcrEngine`/`YoloEngine`）→ `Layer 2`（不可变 `shared_ptr` 快照 `BAAS::Feature`/`BAAS::Procedure`、RAII `BAAS::Device` 探测禁 `config->save()`、`BAAS::OcrServer`）→ `Layer 3/4`（`BAAS::Runtime`、`BAAS_auto_fight_runtime`、`BAAS::CliCore`、`BAAS::WorkflowCheckCli`、`BAAS::AppHost`、`BAAS_APP`）。
+   - 默认 **`BAAS_BUNDLE_ADB=OFF`**；核心/运行时/CLI 与 `BAAS_APP` 目标启用严格 **`/W3`**（GCC/Clang `-Wall -Wextra`；vendored `clipper.cpp` 为 `/W0`，`AutoFightWorkflow`/`Authoring` 系列、`BAAS_ocr_server`、`BAAS_battle_recorder` 暂未启用）；严禁生产目标链接 `benchmark` 或调用 `system("pause")`。
+3. **并发、不可变快照与跨线程生命周期**：
+   - 停止标志用 `std::atomic<bool>`，`condition_variable::wait` 必带谓词；`ThreadPool`（`include/ThreadPool.h`）采用单互斥 `std::queue`（**`include/SafeQueue.h` 已移除**），构造即启线程、析构排空并拒绝 `shutdown()` 后提交。
+   - `BAASFeature`、`BAASProcedure`、`BAASStaticConfig` 与 `BAAS::ocr_backend_` 统一以不可变 `shared_ptr` 快照发布并在锁外销毁旧对象；`AutoFight` 拆分为只读 `BattleCatalog`、单轮不可变 `UpdaterRoundRequest` 与主线程独占 `BattleSnapshot`，经 `BattleUpdaterScheduler` 汇合并由 `StateExitDrainGuard` 在状态退出/切换前排空在途任务，禁嵌套引擎子线程池。
 4. **效率改造强制前后对比门禁与 SIMD 热路径向量化**：
-   - **每一项效率/性能优化改造**（无论涉及 SIMD、内存池/去 `clone`、减少 IPC、缓存预计算、解码复用还是并发/数据结构改造）合入前，都**必须**通过正确性等价单测，并在**同一锁定的 CPU（禁睿频锁基频、绑物理核）、DDR（固定速率/通道/分频）及相关计算设备（GPU/NPU/模拟器渲染模式与帧率上限）工况**下完成**改造前（Before）vs 改造后（After）**效率对比测试（纯 C++ 路径走 Google Benchmark + `run_windows_benchmark.ps1` 分测 Hot/Cold Cache 并经 `compare.py` 验证统计显著性，留档原始 JSON 与环境元数据；跨进程/设备路径同工况实测 p50/p95/mean），禁止凭直觉或未锁频跑分宣称提速。
-   - 默认保持 SIMD 开启（`cv::useOptimized() == true`、ORT CPU SIMD、`BAAS::simdutf`），可向量化热路径（像素/RGB 滤波与差分、模板匹配点积、OCR/YOLO 前后处理、批量 NMS 等）须优先使用向量化原语、`opencv2/core/hal/intrin.hpp` 或独立编译单元的运行时分发 intrinsics（保留标量回退，禁对发行包全局加 `-march=native` / `/arch:AVX512`；Layer 0 `WorkflowCore` 保持 ISA 无关）。
+   - **每一项性能改造**合入前必过正确性等价单测，并在**同一锁定 CPU（禁睿频锁基频、绑物理核）、DDR 及计算设备工况**下完成 Before vs. After 对比（纯 C++ 走 Google Benchmark + `run_windows_benchmark.ps1` 分测 Hot/Cold Cache 并经 `compare.py` 验统计显著性，留档 JSON 与元数据；跨进程/设备同工况测 p50/p95/mean），禁未锁频宣称提速。
+   - 默认保持 SIMD 开启（`cv::useOptimized() == true`、ORT CPU SIMD、`BAAS::simdutf`），热路径（RGB 滤波/差分、模板点积、OCR/YOLO 前后处理、批量 NMS）优先用向量化原语、`opencv2/core/hal/intrin.hpp` 或独立编译单元运行时分发 intrinsics（保留标量回退，禁发行包全局 `-march=native` / `/arch:AVX512`；L0 `WorkflowCore` 保持 ISA 无关）。
 5. **统一图像帧存储与使用标准（`ScreenshotFrame` / `FramePool`，方案 B）**：
-   - 全仓截图统一为 **不可变 `ScreenshotFrame`**（Layer 1 `BAAS::Util`，不污染 Layer 0 `WorkflowCore`），像素格式强制为行连续、top-down、`CV_8UC3` **BGR**；发布后严禁任何生产者或消费者就地修改像素，跨模块/跨线程共享一律拷贝 `ScreenshotFrame` 句柄（O(1) 原子引用计数，严禁整帧 `.clone()`）。
-   - 所有截图后端（`Nemu` / `LDOpenGL` / `Scrcpy` / `Adb`）禁止持有中转 `cv::Mat image` 或调用 `.clone()` 隔离，统一从 `FramePool` 申请独占缓冲槽写入原生帧并发布为不可变 `ScreenshotFrame`（引用归零自动回池，稳态零 `malloc/free`）；`Nemu` 须在单趟融合核内直接完成自底向上 RGBA→BGR 转换与垂直翻转并写入独占槽。
-   - **双视图按需消费（保留原图 + 懒生成 1280）**：`ScreenshotFrame` 始终保留原生分辨率 `native()`，并经 `std::call_once` 线程安全懒生成长边 `1280` 的 `canonical_1280()`（原生已为 1280 时零拷贝同址直返，否则每帧至多缩放一次并池化复用）：
-     - `BAAS::ocr*`、`BossHealthUpdater`、`BattleTimeUpdater`、`SkillCostUpdater`、`JudgePointRGBRangeFeature` 及调试原图导出使用 **`native()` / `crop_native_from_1280()`**；
-     - `MatchTemplateFeature`、`FilterRGBMatchTemplateFeature`、`CostUpdater`、`SkillNameUpdater`、`ObjectPositionUpdater`（YOLO，确保检测框与 `BAASControl` 的 1280 逻辑坐标一致）使用 **`canonical_1280()` / `crop_canonical_1280()`**；
-     - `Procedure` 严禁直接访问图像，仅经 `ProcedureContext` 驱动；局部零拷贝 ROI 视图严禁脱离所属 `ScreenshotFrame` 生命周期保存或跨线程传递；`FeatureCache` 保持显式缓存失效契约（`set_frame()` 不隐式清空缓存）。
+   - 全仓截图统一为**不可变 `ScreenshotFrame`**（L1 `BAAS::ImageUtil`，不污染 L0），行连续、top-down、`CV_8UC3` **BGR**；发布后禁就地改像素，跨模块/线程共享仅拷贝句柄（O(1) 引用计数，禁整帧 `.clone()`）。
+   - 截图后端（`Nemu`/`LDOpenGL`/`Scrcpy`/`Adb`）禁持中转 `cv::Mat` 或 `.clone()`，统一从 `FramePool` 申槽直写并发布（归零自动回池，稳态零 `malloc/free`）；`Nemu` 在单趟融合核完成自底向上 RGBA→BGR 与垂直翻转。
+   - **双视图按需消费**：保留 `native()` 并经 `std::call_once` 懒生成长边 `1280` `canonical_1280()`（原生 1280 零拷贝直返）：`IOcrBackend` 调用方、`BossHealthUpdater`、`BattleTimeUpdater`、`SkillCostUpdater`、`JudgePointRGBRangeFeature` 及调试导出用 **`native()` / `crop_native_from_1280()`**；`MatchTemplateFeature`、`FilterRGBMatchTemplateFeature`、`CostUpdater`、`SkillNameUpdater`、`ObjectPositionUpdater`（YOLO，对齐 1280 逻辑坐标）用 **`canonical_1280()` / `crop_canonical_1280()`**；`Procedure` 仅经 `ProcedureContext` 驱动；局部 ROI 视图禁脱离 `ScreenshotFrame` 生命周期传递；`FeatureCache` 保持显式失效（`set_frame()` 不隐式清空）。
 
 ---
 
@@ -77,7 +74,7 @@
 
 1. **文件、职责归属与头文件保护宏**：
    - C++20，`.h` 声明与同名 `.cpp` 实现配对且归属清晰（禁止跨无关 `.cpp` 塞主体实现）；纯数据头无需空 `.cpp`，程序/测试入口无需空头。
-   - 通用基础设施带 `BAAS` 前缀（`BAASConfig.h`、`BAASLogger.h`）；领域模块按职责命名（`WorkflowParser.h`、`ActionConfig.h`、`CostCondition.h`——Native/MCP/WASM 共用不等于通用基础设施）。保留既有业务文件名（`auto_handler.h/.cpp`、`skip_ani_handler.h/.cpp`）及未改旧模块、第三方头与冻结历史测试源码；改文件名时同步更新 include、CMake 与测试引用（不强制改既有 C++ 类型名）。
+   - 通用基础设施带 `BAAS` 前缀（`BAASConfig.h`、`BAASLogSystem.h`、`BAASModuleLogger.h`）；领域模块按职责命名（`WorkflowParser.h`、`ActionConfig.h`、`CostCondition.h`——Native/MCP/WASM 共用不等于通用基础设施）。保留既有业务文件名（`auto_handler.h/.cpp`、`skip_ani_handler.h/.cpp`）及未改旧模块、第三方头与冻结历史测试源码；改文件名时同步更新 include、CMake 与测试引用（不强制改既有 C++ 类型名）。
    - 使用唯一 `#ifndef` / `#define` / `#endif` 宏（**禁用 `#pragma once`**），统一按 `BAAS_CPP_<PATH>_<FILE>_H_` 派生并在 `#endif // ...` 重复注释（如 `BAAS_CPP_MODULE_AUTO_FIGHT_WORKFLOW_WORKFLOWPARSER_H_`、`BAAS_CPP_MODULE_AUTO_FIGHT_ACTIONS_ACC_HANDLER_H_`；与文件名是否含 `BAAS` 无关）。
 2. **命名与数据类型**：
    - 新类/结构体/枚举用 `UpperCamelCase`（保留 `WorkflowParseOptions`、`WorkflowParseErrorMode`）；枚举值用 `UPPER_SNAKE_CASE`（`FIRST`、`ALL`、`ACC`、`SKILL`、`IN_RANGE`）；函数、参数、局部变量与普通结构体成员用指明业务数据的 `lower_snake_case`（如 `parse_ocr_region` 而非 `read_region`；保留 `EmulatorServer`、`EmulatorLanguage` 与 `WorkflowModel::Errors` 例外）。保留既有运行时类型名与私有成员风格（`acc_handler`、`CostCondition`、`state_info`、`_op`），不做无关全仓重命名。
@@ -97,7 +94,7 @@
 
 - **归属与纯净边界**：Workflow Core 位于 `apps/BAAS/{include,src}/module/auto_fight/workflow`、构建在 `apps/BAAS/cmake`、独立入口在 `apps/BAAS/workflow_core`（公共头 `module/auto_fight/workflow/...`，非显式请求时其他应用不构建/不链接）。依赖方向 `BAAS runtime -> native file adapter -> Workflow Core`（Core 仅依赖 C++20 标准库、`nlohmann_json`、自身纯模块、`core_defines.h` 与构建生成的嵌入资源元数据；严禁引入 `BAAS.h`、`BAASConfig.h`、日志/异常、`auto_fight_d`、handlers、运行时条件/更新器、OpenCV、ONNX、OCR、ADB、截图/控制、网络或编写/恢复服务）。`parse_workflow_file` 隔离在独立 Native 头/源与目标中，纯解析头禁含文件适配层或 `<filesystem>`。
 - **单配置模型与直接返回**：统一用 `ActionConfig`、`ActionStepConfig`、`ConditionConfig`、`StateConfig` 聚合至 `WorkflowModel`（不拆子类型 Config 或 `RuntimeConfig`/`Snapshot` 转换链）。`parse_workflow` / `parse_workflow_file` 接收 `WorkflowParseOptions`（`EmulatorServer`、`EmulatorLanguage`、默认 `WorkflowParseErrorMode::FIRST`、`ALL` 收集独立错误；`"auto"` 在 Core 外解析）并**直接返回 `WorkflowModel`**（含 `std::vector<WorkflowErrors> Errors` 与 `has_errors()`，无外层包装；语法/根类型/读文件失败返回空配置加错误；保留独立成功单元、缺失项名称与下标占位、引用失败局部配置及告警；`has_errors()` 为真时 `BAAS` 必须在构造执行对象前整轴拒绝）。
-- **单通解析、嵌入资源与语义保持**：Core 只解析校验，不改写原始 JSON（移除无损往返字段、反向序列化、`ValidationContext`、请求预算、取消回调与输入输出计量；保留语义校验、条件环检测与图遍历）。运行时单次解析直消费配置，严禁二次解析或悬挂引用。嵌入资源元数据构建期从锁定部署输入生成（含服/语言模板与有序 YOLO 类别列表，同版发布，不加动态目录覆盖或监听）。结构重写期间保持既有可执行语义（未接线的 `action_fail_transition` 与 `BattleTime` 读路径缺陷须立项单修）。待迁移的 `authoring` / `SchemaService` / `RuleCatalog` 保持源码态排除在构建外，恢复开发时迁入 `apps/BAAS` 适配扁平 Core（绝不恢复旧 Core 接口）。
+- **单通解析、嵌入资源与语义保持**：Core 只解析校验，不改写原始 JSON（保留语义校验、条件环检测与图遍历），运行时单次解析直消费配置。嵌入资源元数据构建期从锁定部署输入生成（含服/语言模板与有序 YOLO 类别，同版发布，不加动态目录覆盖）。`BAAS::AutoFightAuthoringPure`/`Native`（含 `SchemaService`、`RuleCatalog`）已适配扁平 Core 并由 `AutoFightAuthoring.cmake` 构建；`action_fail_transition` 接线与 `BattleTime` 读路径缺陷已修复，剩余冻结 `base_oracle` 语义演进（求值器、`is_first_frame`、统一失败策略）须经 Standard RFC 审批后推进。
 
 ---
 
